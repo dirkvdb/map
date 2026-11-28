@@ -56,7 +56,7 @@ in
   };
 
   # Replace devenv's default SDK instead of adding a second one to the profile.
-  apple.sdk = if pkgs.stdenv.isDarwin then pkgs.apple-sdk_15 else null;
+  apple.sdk = if pkgs.stdenv.hostPlatform.isDarwin then pkgs.apple-sdk_15 else null;
 
   packages =
     with pkgs;
@@ -79,7 +79,7 @@ in
       pkg-mod-libjpeg
       pkg-mod-libwebp
     ]
-    ++ lib.optionals pkgs.stdenv.isLinux [
+    ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
       pkg-mod-libuv
       linuxLibuvPkgConfig
       fontconfig
@@ -90,7 +90,7 @@ in
       libglvnd
       libglvnd.dev
     ]
-    ++ lib.optionals pkgs.stdenv.isDarwin [
+    ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
       cargo-bundle
     ];
 
@@ -103,7 +103,7 @@ in
     CC = "${pkgs.llvmPackages.clang}/bin/clang";
     CXX = "${pkgs.llvmPackages.clang}/bin/clang++";
   }
-  // lib.optionalAttrs pkgs.stdenv.isDarwin {
+  // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
     # cc-rs uses macosx where Nix expects darwin for the same native target.
     NIX_CC_WRAPPER_SUPPRESS_TARGET_WARNING = "1";
     MAP_PACKAGE_PKG_CONFIG_PATH = lib.makeSearchPathOutput "dev" "lib/pkgconfig" packageLibraries;
@@ -114,7 +114,7 @@ in
       map (package: package // { outputSpecified = false; }) packageLibraries
     );
   }
-  // lib.optionalAttrs pkgs.stdenv.isLinux {
+  // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
     MAP_PACKAGE_HOST_LINKER = "${linuxHostLinker}";
     BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${pkgs.stdenv.cc.libc.dev}/include";
     LD_LIBRARY_PATH = lib.makeLibraryPath [
@@ -128,7 +128,7 @@ in
   outputs = {
     maplibre-native = maplibreNative;
   }
-  // lib.optionalAttrs pkgs.stdenv.isLinux {
+  // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
     linux-package = import ./dist/linux-package.nix {
       inherit inputs pkgs lib;
       hostLinker = linuxHostLinker;

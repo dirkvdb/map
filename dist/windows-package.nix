@@ -65,7 +65,7 @@ let
   gpuiWindows = patchWindowsCrate "gpui-fast-windows" ./gpui-windows-shaders.patch;
   gpuiPreWindows = patchWindowsCrate "gpui-pre-windows" ./gpui-pre-windows-shaders.patch;
 in
-assert lib.assertMsg pkgs.stdenv.isLinux "Windows cross-compilation requires Linux";
+assert lib.assertMsg pkgs.stdenv.hostPlatform.isLinux "Windows cross-compilation requires Linux";
 pkgs.writeText "map-windows-package.json" (
   builtins.toJSON {
     target = "x86_64-pc-windows-gnu";

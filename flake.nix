@@ -77,7 +77,7 @@
             pkgs.python3
             pkgs.llvmPackages.clang
           ]
-          ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.makeWrapper
             pkgs.imagemagick
           ];
@@ -96,14 +96,14 @@
               fontconfig.dev
               vulkan-headers
             ]
-            ++ pkgs.lib.optionals pkgs.stdenv.isLinux (
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
               [
                 pkgs.pkg-mod-libuv
                 libuvPkgConfig
               ]
               ++ linuxRuntimeDeps
             )
-            ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [ pkgs.apple-sdk_15 ];
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk_15 ];
 
           MLN_NATIVE_BUILD = "${maplibreNative}";
           MLN_STATIC_DEPS = "1";
@@ -118,13 +118,13 @@
             export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
           '';
 
-          postInstall = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+          postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
             install -Dm644 dist/map.desktop $out/share/applications/map.desktop
             install -d $out/share/icons/hicolor/512x512/apps
             magick data/icon.png -resize 512x512 $out/share/icons/hicolor/512x512/apps/map.png
           '';
 
-          postFixup = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+          postFixup = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
             wrapProgram $out/bin/map \
               --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath linuxRuntimeDeps}
           '';
