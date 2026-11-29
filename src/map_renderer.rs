@@ -14,7 +14,15 @@ use crate::vector_source::VectorSource;
 #[path = "map_renderer/mln.rs"]
 mod mln;
 
+#[path = "map_renderer/surface.rs"]
+mod surface;
+
+#[path = "map_renderer/presentation.rs"]
+pub(crate) mod presentation;
+
 use mln::RustMap;
+use surface::NativeTarget;
+use surface::PreparedTarget;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Viewport {
@@ -37,11 +45,37 @@ pub struct MapFrame {
     pub raster_layer_id: Option<tiler::LayerId>,
     /// Requested source identity, not evidence that this frame contains its geometry.
     pub vector_layer_id: Option<u64>,
-    /// Current-request image with map resources, render work, and raster fades idle.
-    /// Source identity or a successful readback alone does not establish readiness.
+    /// Current-request frame with map resources, render work, and raster fades idle.
     pub settled: bool,
     pub playback: Option<PlaybackFrame>,
-    pub image: Result<Arc<RenderImage>>,
+    pub output: Result<FrameOutput>,
+}
+
+#[derive(Clone)]
+pub enum FrameOutput {
+    Image(Arc<RenderImage>),
+    Presented,
+}
+
+impl FrameOutput {
+    pub(crate) fn from_pixels(pixels: image::RgbaImage) -> Self {
+        Self::Image(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+    }
+
+    pub fn into_image(self) -> Result<Arc<RenderImage>> {
+        match self {
+            Self::Image(image) => Ok(image),
+            Self::Presented => anyhow::bail!("Presented map frames have no CPU image"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image(&self) -> Option<&Arc<RenderImage>> {
+        match self {
+            Self::Image(image) => Some(image),
+            Self::Presented => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -108,6 +142,12 @@ impl FeatureQueryResult {
     }
 }
 
+#[derive(Default)]
+struct RendererOptions {
+    style_json: Option<String>,
+    target: Option<NativeTarget>,
+}
+
 pub struct MapRenderer {
     sender: Option<mpsc::Sender<RenderRequest>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -121,7 +161,14 @@ pub struct MapRenderer {
 
 impl MapRenderer {
     pub fn new() -> Result<Self> {
-        Self::start_worker(None)
+        Self::start_worker(RendererOptions::default())
+    }
+
+    pub(crate) fn for_surface(target: NativeTarget) -> Result<Self> {
+        Self::start_worker(RendererOptions {
+            target: Some(target),
+            ..Default::default()
+        })
     }
 
     pub fn set_globe(&mut self, globe: bool) {
@@ -140,10 +187,13 @@ impl MapRenderer {
     /// local (a background-only style needs no network).
     #[cfg(test)]
     pub fn with_test_style(json: &str) -> Result<Self> {
-        Self::start_worker(Some(json.to_owned()))
+        Self::start_worker(RendererOptions {
+            style_json: Some(json.to_owned()),
+            ..Default::default()
+        })
     }
 
-    fn start_worker(style_json: Option<String>) -> Result<Self> {
+    fn start_worker(options: RendererOptions) -> Result<Self> {
         let (sender, receiver) = mpsc::channel::<RenderRequest>();
         let (frame_sender, frames) = async_channel::bounded(1);
         let pending_frame = frames.clone();
@@ -155,17 +205,7 @@ impl MapRenderer {
         // the worker so it releases map resources before process teardown.
         let worker = std::thread::Builder::new()
             .name("map-renderer".into())
-            .spawn(move || {
-                run_renderer(
-                    receiver,
-                    frame_sender,
-                    pending_frame,
-                    query_receiver,
-                    feature_sender,
-                    pending_result,
-                    style_json,
-                )
-            })
+            .spawn(move || run_renderer(receiver, frame_sender, pending_frame, query_receiver, feature_sender, pending_result, options))
             .context("Could not start the map rendering thread")?;
         Ok(Self {
             sender: Some(sender),
@@ -280,8 +320,11 @@ fn run_renderer(
     queries: async_channel::Receiver<Option<FeatureQuery>>,
     feature_results: async_channel::Sender<FeatureQueryResult>,
     pending_result: async_channel::Receiver<FeatureQueryResult>,
-    style_json: Option<String>,
+    options: RendererOptions,
 ) {
+    let surface_failure = options.target.as_ref().map(NativeTarget::failure);
+    let mut target = options.target.map(NativeTarget::prepare);
+    let presenting = target.is_some();
     let mut map = None;
     let mut current_request: Option<RenderRequest> = None;
     let mut next_frame = Instant::now();
@@ -309,9 +352,18 @@ fn run_renderer(
         let Some(current_request) = &mut current_request else { continue };
 
         let frame_started = Instant::now();
-        let image = poll_map_image(&mut map, current_request, request_changed, next_frame, style_json.as_deref());
-        query_progress.update(map.as_mut(), matches!(&image, Ok(Some(_))));
-        let Some((image, settled)) = progress.update_result(&mut map, image) else {
+        let output = poll_map_frame(
+            &mut map,
+            current_request,
+            request_changed,
+            next_frame,
+            options.style_json.as_deref(),
+            &mut target,
+        );
+        let output = surface_failure.as_ref().map_or(Ok(()), surface::SurfaceFailure::check).and(output);
+        let stop = presenting && output.is_err();
+        query_progress.update(map.as_mut(), matches!(&output, Ok(Some(_))));
+        let Some((output, settled)) = progress.update_result(&mut map, output) else {
             // Poll for resource and fade updates without busy-waiting.
             if Instant::now() >= next_frame {
                 next_frame = Instant::now() + Duration::from_millis(16);
@@ -327,12 +379,15 @@ fn run_renderer(
             vector_layer_id: current_request.vector.as_ref().map(|source| source.id()),
             settled,
             playback: current_request.playback_frame(map.as_ref().and_then(RustMap::playback_frame)),
-            image,
+            output,
         };
         if let Err(async_channel::TrySendError::Full(frame)) = frames.try_send(frame) {
             // Keep one newest completed frame if GPUI is still busy.
             let _ = pending_frame.try_recv();
             let _ = frames.try_send(frame);
+        }
+        if stop {
+            break;
         }
         next_frame = frame_started + Duration::from_millis(16);
     }
@@ -358,7 +413,7 @@ struct FeatureQueryProgress {
 }
 
 impl FeatureQueryProgress {
-    fn update(&mut self, map: Option<&mut RustMap>, image_changed: bool) {
+    fn update(&mut self, map: Option<&mut RustMap>, frame_changed: bool) {
         let mut query_changed = false;
         while let Ok(latest) = self.queries.try_recv() {
             self.query = latest;
@@ -366,7 +421,7 @@ impl FeatureQueryProgress {
             query_changed = true;
         }
         // Re-query after streamed tiles repaint, even if the pointer is stationary.
-        if !query_changed && !image_changed {
+        if !query_changed && !frame_changed {
             return;
         }
         let (Some(map), Some(query)) = (map, &self.query) else { return };
@@ -389,11 +444,11 @@ impl FeatureQueryProgress {
     }
 }
 
-// Retain only the newest image for this request, sharing its pixels with GPUI.
-// An idle callback can arrive on a later tick without producing another texture.
+// Retain only the newest output for this request. An idle callback can arrive
+// without another render; re-publish readiness without re-reading any pixels.
 #[derive(Default)]
 struct FrameProgress {
-    latest: Option<Arc<RenderImage>>,
+    latest: Option<FrameOutput>,
     settled: bool,
 }
 
@@ -403,11 +458,11 @@ impl FrameProgress {
         self.settled = false;
     }
 
-    fn update_result(&mut self, map: &mut Option<RustMap>, image: Result<Option<Arc<RenderImage>>>) -> Option<(Result<Arc<RenderImage>>, bool)> {
-        match image {
-            Ok(image) => self
-                .update(image, map.as_ref().is_some_and(RustMap::is_settled))
-                .map(|(image, settled)| (Ok(image), settled)),
+    fn update_result(&mut self, map: &mut Option<RustMap>, output: Result<Option<FrameOutput>>) -> Option<(Result<FrameOutput>, bool)> {
+        match output {
+            Ok(output) => self
+                .update(output, map.as_ref().is_some_and(RustMap::is_settled))
+                .map(|(output, settled)| (Ok(output), settled)),
             Err(error) => {
                 *map = None;
                 self.reset();
@@ -416,12 +471,12 @@ impl FrameProgress {
         }
     }
 
-    fn update(&mut self, image: Option<Arc<RenderImage>>, settled: bool) -> Option<(Arc<RenderImage>, bool)> {
+    fn update(&mut self, output: Option<FrameOutput>, settled: bool) -> Option<(FrameOutput, bool)> {
         let became_settled = settled && !self.settled;
         self.settled = settled;
-        if let Some(image) = image {
-            self.latest = Some(image.clone());
-            return Some((image, settled));
+        if let Some(output) = output {
+            self.latest = Some(output.clone());
+            return Some((output, settled));
         }
         if became_settled {
             return self.latest.clone().map(|image| (image, true));
@@ -446,16 +501,25 @@ fn receive_latest_request(requests: &mpsc::Receiver<RenderRequest>, timeout: Opt
     Ok(request)
 }
 
-fn poll_map_image(
+fn poll_map_frame(
     map: &mut Option<RustMap>,
     request: &mut RenderRequest,
     mut request_changed: bool,
     next_frame: Instant,
     style_json: Option<&str>,
-) -> Result<Option<Arc<RenderImage>>> {
+    target: &mut Option<Result<PreparedTarget>>,
+) -> Result<Option<FrameOutput>> {
     request.resume_playback(map.as_ref().and_then(RustMap::playback_frame));
-    if map.as_ref().is_none_or(|map| map.viewport().scale != request.map.viewport.scale) {
-        *map = Some(initialize_map(request, style_json)?);
+    if map
+        .as_ref()
+        .is_none_or(|map| !map.is_presenting() && map.viewport().scale != request.map.viewport.scale)
+    {
+        drop(map.take());
+        *map = Some(initialize_map(
+            request,
+            style_json,
+            target.take().transpose().context("GPU presentation unavailable")?,
+        )?);
         request_changed = true;
     }
     let map = map.as_mut().context("Map renderer unavailable")?;
@@ -465,12 +529,12 @@ fn poll_map_image(
     if Instant::now() < next_frame {
         return Ok(None);
     }
-    Ok(map.poll_image()?.map(|pixels| Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))))
+    map.poll_frame()
 }
 
-fn initialize_map(request: &RenderRequest, style_json: Option<&str>) -> Result<RustMap> {
+fn initialize_map(request: &RenderRequest, style_json: Option<&str>, target: Option<PreparedTarget>) -> Result<RustMap> {
     let started = request.enqueued_at.map(|_| Instant::now());
-    let map = RustMap::new(request, style_json)?;
+    let map = RustMap::new(request, style_json, target)?;
     if let (Some(source), Some(started)) = (&request.vector, started) {
         log::info!(target: "map::vector_load", "source={} renderer initialization and basemap style load: elapsed={:?}",
             source.id(), started.elapsed());

@@ -1,3 +1,4 @@
+use crate::map_renderer::FrameOutput;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
@@ -390,9 +391,14 @@ fn wait_for_frame(renderer: &MapRenderer, operation: &str, mut accept: impl FnMu
     let deadline = Instant::now() + FRAME_TIMEOUT;
     loop {
         let frame = receive_until(&frames, deadline).with_context(|| format!("waiting for {operation}"))?;
-        let image = frame.image.as_ref().map_err(|error| anyhow::anyhow!("{operation}: {error:#}"))?;
+        let image = frame
+            .output
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{operation}: {error:#}"))?
+            .image()
+            .context("Expected an offscreen image")?;
         if accept(&frame, image)? {
-            return frame.image;
+            return frame.output.and_then(FrameOutput::into_image);
         }
     }
 }

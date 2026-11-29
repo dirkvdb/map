@@ -58,8 +58,9 @@ impl ExtentPreview {
     /// Progressive frames replace each other; a failure keeps any frame already shown.
     /// Returns whether the render is finished: settled, or failed.
     fn apply_frame(&mut self, frame: MapFrame, cx: &mut Context<Self>) -> bool {
-        let finished = frame.settled || frame.image.is_err();
-        match frame.image {
+        let output = frame.output.and_then(crate::map_renderer::FrameOutput::into_image);
+        let finished = frame.settled || output.is_err();
+        match output {
             Ok(image) => self.replace_image(image, cx),
             Err(error) => {
                 log::warn!("Could not render the extent preview basemap ({:?}): {error:#}", frame.basemap);
@@ -131,7 +132,7 @@ mod tests {
             vector_layer_id: None,
             settled,
             playback: None,
-            image,
+            output: image.map(crate::map_renderer::FrameOutput::Image),
         }
     }
 

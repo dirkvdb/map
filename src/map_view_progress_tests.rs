@@ -48,7 +48,7 @@ fn deliver_frame(view: &Entity<MapView>, source: u64, settled: bool, image: anyh
                 raster_layer_id: None,
                 vector_layer_id: Some(source),
                 settled,
-                image,
+                output: image.map(FrameOutput::Image),
             },
             window,
             cx,

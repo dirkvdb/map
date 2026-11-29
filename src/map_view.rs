@@ -12,13 +12,14 @@ use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Sizable, Theme, T
 use gpui_kit::{
     Anchor, App, AppContext, Bounds, Context, CursorStyle, DispatchPhase, Entity, ExternalPaths, FocusHandle, HoverListenerMode, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, TestSupportExt, Window, canvas, div, img, rems,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, TestSupportExt, Window, canvas, deferred, div, img, rems,
 };
 
 use crate::background::BackgroundChoice;
 use crate::feature_info::FeatureInfo;
 use crate::map_camera::MapCamera;
-use crate::map_renderer::{BasemapStyle, MapFrame, MapRenderer, MapRequest, MapSource, Viewport};
+use crate::map_renderer::presentation::NativePresentation;
+use crate::map_renderer::{BasemapStyle, FrameOutput, MapFrame, MapRenderer, MapRequest, MapSource, Viewport};
 use crate::pixel_info::PixelInfo;
 use crate::raster_panel::{ClearRasters, FitRaster, OpenDataset, RasterPanel, ToggleRasterControls};
 use crate::raster_playback::{PlaybackFrame, PlaybackRequest, PlaybackStyle};
@@ -196,7 +197,10 @@ pub struct MapView {
     _raster_subscription: Subscription,
     _raster_observation: Subscription,
     _theme_observation: Subscription,
+    // Shutdown joins the renderer before releasing the native surface.
     renderer: Option<MapRenderer>,
+    native_surface: Option<NativePresentation>,
+    has_presented: bool,
     drag: Option<MapDrag>,
     coast: Option<MapCoast>,
     coast_frame_pending: bool,
@@ -209,8 +213,28 @@ pub struct MapView {
 
 impl MapView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let renderer = MapRenderer::new().expect("Failed to create the map renderer");
-        Self::with_renderer(Some(renderer), window, cx)
+        match crate::map_renderer::presentation::open(window) {
+            Ok(Some((renderer, child))) => {
+                let mut view = Self::with_renderer(Some(renderer), window, cx);
+                view.native_surface = Some(child);
+                let entity = cx.entity().downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    let _ = entity.update(cx, |view, _| view.stop_native_renderer(window));
+                    true
+                });
+                return view;
+            }
+            Ok(None) => {}
+            Err(error) => log::warn!("Native map presentation unavailable; using readback: {error:#}"),
+        }
+        match MapRenderer::new() {
+            Ok(renderer) => Self::with_renderer(Some(renderer), window, cx),
+            Err(error) => {
+                let mut view = Self::with_renderer(None, window, cx);
+                view.error = Some(format!("Couldn’t load the map. {error}").into());
+                view
+            }
+        }
     }
 
     fn with_renderer(renderer: Option<MapRenderer>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -229,6 +253,7 @@ impl MapView {
         })
         .detach();
         cx.on_release_in(window, |view, window, cx| {
+            view.stop_native_renderer(window);
             if let Some(image) = view.image.take() {
                 cx.drop_image(image, Some(window));
             }
@@ -264,6 +289,8 @@ impl MapView {
             _raster_observation: raster_observation,
             _theme_observation: theme_observation,
             renderer,
+            native_surface: None,
+            has_presented: false,
             drag: None,
             coast: None,
             coast_frame_pending: false,
@@ -342,6 +369,7 @@ impl MapView {
             while let Ok(frame) = frames.recv().await
                 && this.update_in(cx, |view, window, cx| view.apply_frame(frame, window, cx)).is_ok()
             {}
+            let _ = this.update_in(cx, |view, window, cx| view.native_renderer_stopped(window, cx));
         })
     }
 
@@ -390,6 +418,10 @@ impl MapView {
     }
 
     fn apply_frame(&mut self, frame: MapFrame, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.check_native_frame(&frame) {
+            self.fall_back(&error, window, cx);
+            return;
+        }
         if !self.frame_is_current(&frame, cx) {
             return;
         }
@@ -398,16 +430,18 @@ impl MapView {
             self.raster_panel.update(cx, |panel, cx| panel.apply_playback_frame(playback, window, cx));
             self.update_pixel_info(cx);
         }
-        match frame.image {
-            Ok(image) => {
+        let needs_repaint = match frame.output {
+            Ok(output) => {
                 self.trace_vector_frame(frame.vector_layer_id, cx);
-                self.replace_image(image, window, cx);
+                let recovered = self.error.take().is_some();
+                let changed = self.apply_output(output, window, cx);
+
                 if frame.settled
                     && let Some(source) = frame.vector_layer_id
                 {
                     self.raster_panel.update(cx, |panel, cx| panel.complete_vector_render(source, cx));
                 }
-                self.error = None;
+                changed || recovered
             }
             Err(error) => {
                 log::error!("Map rendering failed (background {:?}): {error:#}", frame.basemap);
@@ -415,9 +449,31 @@ impl MapView {
                 if let Some(source) = frame.vector_layer_id {
                     self.raster_panel.update(cx, |panel, cx| panel.complete_vector_render(source, cx));
                 }
+                true
             }
+        };
+        if needs_repaint {
+            cx.notify();
         }
-        cx.notify();
+    }
+
+    fn check_native_frame(&mut self, frame: &MapFrame) -> anyhow::Result<()> {
+        let Some(child) = &mut self.native_surface else { return Ok(()) };
+        match &frame.output {
+            Err(error) => Err(anyhow::anyhow!("{error:#}")),
+            Ok(FrameOutput::Presented) if self.viewport == Some(frame.viewport) => child.frame_presented(),
+            _ => Ok(()),
+        }
+    }
+
+    fn apply_output(&mut self, output: FrameOutput, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match output {
+            FrameOutput::Image(image) => {
+                self.replace_image(image, window, cx);
+                true
+            }
+            FrameOutput::Presented => !std::mem::replace(&mut self.has_presented, true),
+        }
     }
 
     fn frame_is_current(&self, frame: &MapFrame, cx: &App) -> bool {
@@ -504,8 +560,35 @@ impl MapView {
         cx.notify();
     }
 
+    fn native_renderer_stopped(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.native_surface.is_some() && self.renderer.is_some() {
+            self.fall_back(&anyhow::anyhow!("Native map renderer stopped"), window, cx);
+        }
+    }
+
+    fn stop_native_renderer(&mut self, window: &Window) {
+        if let Some(child) = self.native_surface.take() {
+            self.renderer.take();
+            child.remove(window);
+            self.has_presented = false;
+        }
+    }
+
+    fn fall_back(&mut self, error: &anyhow::Error, window: &Window, cx: &mut Context<Self>) {
+        log::warn!("Native map presentation failed; using readback: {error:#}");
+        self.stop_native_renderer(window);
+        self.retry(cx);
+    }
+
     fn retry(&mut self, cx: &mut Context<Self>) {
-        let renderer = MapRenderer::new().expect("Failed to create the map renderer");
+        let renderer = match MapRenderer::new() {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                self.error = Some(format!("Couldn’t load the map. {error}").into());
+                cx.notify();
+                return;
+            }
+        };
         self._frames_task = Some(Self::watch_frames(&renderer, cx));
         self._feature_task = Some(Self::watch_feature_results(&renderer, cx));
         self.vector_hover = None;
@@ -741,10 +824,19 @@ impl MapView {
             scale: window.scale_factor(),
         };
         if previous_viewport != Some(viewport) || previous_bounds != Some(bounds) {
-            window.defer(cx, move |_, cx| {
-                let _ = view.update(cx, |view, cx| view.apply_viewport(bounds, viewport, cx));
+            window.defer(cx, move |window, cx| {
+                let _ = view.update(cx, |view, cx| view.update_map_layout(bounds, viewport, window, cx));
             });
         }
+    }
+
+    fn update_map_layout(&mut self, bounds: Bounds<Pixels>, viewport: Viewport, window: &Window, cx: &mut Context<Self>) {
+        if let Some(child) = &mut self.native_surface
+            && let Err(error) = child.set_bounds(bounds.to_device_pixels(viewport.scale))
+        {
+            self.fall_back(&error, window, cx);
+        }
+        self.apply_viewport(bounds, viewport, cx);
     }
 
     fn apply_viewport(&mut self, bounds: Bounds<Pixels>, viewport: Viewport, cx: &mut Context<Self>) {
@@ -771,6 +863,11 @@ impl MapView {
                 drag_end(event, window, cx)
             }
         });
+    }
+
+    fn drop_files(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
+        log::info!(target: "map::vector_load", "stage=file-drop paths={:?}", paths.0);
+        self.open_paths(paths.0.to_vec(), cx);
     }
 
     fn render_surface(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -820,10 +917,15 @@ impl MapView {
                 }
             }))
             .child(self.render_map_canvas(cx));
+        if self.native_surface.is_some() {
+            // The workspace hitbox is behind the native view. Accept drops
+            // on the map hitbox as well when it is on the overlay surface.
+            surface = surface.on_drop(cx.listener(Self::drop_files));
+        }
         if let Some(image) = &self.image {
             surface = surface.child(img(image.clone()).absolute().size_full().object_fit(ObjectFit::Fill));
         }
-        if self.error.is_none() && self.image.is_none() {
+        if self.error.is_none() && self.image.is_none() && !self.has_presented {
             surface = surface.child(
                 div()
                     .absolute()
@@ -1009,35 +1111,59 @@ impl MapView {
     }
 
     fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        TitleBar::new().child(
-            div()
-                .flex()
-                .items_center()
-                .flex_1()
-                .min_w_0()
-                // Let the shared row shrink within TitleBar's native controls,
-                // rather than sizing its non-shrinking content lane intrinsically.
-                .w_0()
-                .child(
-                    div()
-                        .id("application-menu-container")
-                        .mr_2()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(self.render_app_menu()),
-                )
-                .child(self.render_title_sources(window, cx))
-                .child(self.render_title_actions(window, cx)),
-        )
+        TitleBar::new()
+            .on_close_window(cx.listener(|view, _, window, _| {
+                view.stop_native_renderer(window);
+                window.remove_window();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    // Let the shared row shrink within TitleBar's native controls,
+                    // rather than sizing its non-shrinking content lane intrinsically.
+                    .w_0()
+                    .child(
+                        div()
+                            .id("application-menu-container")
+                            .mr_2()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.render_app_menu()),
+                    )
+                    .child(self.render_title_sources(window, cx))
+                    .child(self.render_title_actions(window, cx)),
+            )
     }
 
     fn render_map_content(&self, surface: impl IntoElement, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let controls = self.render_map_overlays(window, cx);
         div()
             .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(surface)
+            // Native surfaces occlude the base GPUI hitboxes, even where
+            // their visual content could be left alone. Stack the map's
+            // own input above the swapchain and below the floating controls.
+            .child(self.above_map(surface))
+            .child(self.above_map(controls))
+    }
+
+    fn above_map(&self, element: impl IntoElement) -> gpui_kit::AnyElement {
+        if self.native_surface.is_some() {
+            deferred(element).into_any_element()
+        } else {
+            element.into_any_element()
+        }
+    }
+
+    fn render_map_overlays(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .absolute()
+            .size_full()
             .child(div().absolute().bottom_3().left_3().max_w_full().child(self.pixel_info.clone()))
             .children(self.vector.is_some().then(|| {
                 div()
@@ -1083,7 +1209,7 @@ impl MapView {
 impl Render for MapView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let surface = self.render_surface(cx);
-        let alerts = self.render_alerts(cx);
+        let alerts = self.above_map(self.render_alerts(cx));
         div()
             .id("raster-workspace")
             .key_context("RasterWorkspace")
@@ -1116,10 +1242,7 @@ impl Render for MapView {
             .on_action(cx.listener(|view, _: &ToggleTileBoundaries, _, cx| view.toggle_tile_boundaries(cx)))
             .on_action(cx.listener(|view, _: &ToggleGlobe, _, cx| view.toggle_globe(cx)))
             .on_action(cx.listener(|view, _: &crate::log_output::ToggleLogs, window, cx| view.toggle_logs(window, cx)))
-            .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
-                log::info!(target: "map::vector_load", "stage=file-drop paths={:?}", paths.0);
-                view.open_paths(paths.0.to_vec(), cx);
-            }))
+            .on_drop(cx.listener(Self::drop_files))
             .flex()
             .flex_col()
             .relative()
@@ -1959,16 +2082,7 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("raster-controls").is_none());
-            let banner = window.find("raster-error-banner");
-            assert!(banner.visible());
-            let inset = window.rem_size() * 0.75;
-            assert_eq!(banner.bounds().left(), inset);
-            assert_eq!(banner.bounds().right(), px(640.0) - inset);
-            assert_eq!(banner.bounds().bottom(), px(400.0) - inset);
-            let map_bounds = window.find("map-surface").bounds();
-            assert_eq!(map_bounds.top(), window.find("title-bar").bounds().bottom());
-            assert_eq!(map_bounds.bottom(), px(400.0));
-            assert!(banner.bounds().top() > map_bounds.top());
+            let (map_bounds, inset) = assert_raster_error_bounds(window);
 
             view.update(cx, |view, cx| {
                 view.apply_frame(
@@ -1981,7 +2095,7 @@ mod tests {
                         settled: false,
                         tile_boundaries: false,
                         globe: false,
-                        image: Err(anyhow::anyhow!("Network unavailable")),
+                        output: Err(anyhow::anyhow!("Network unavailable")),
                     },
                     window,
                     cx,
@@ -2007,7 +2121,7 @@ mod tests {
                         settled: false,
                         tile_boundaries: false,
                         globe: false,
-                        image: Ok(Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(32, 32))]))),
+                        output: Ok(FrameOutput::from_pixels(image::RgbaImage::new(32, 32))),
                     },
                     window,
                     cx,
@@ -2023,6 +2137,20 @@ mod tests {
             assert_eq!(window.find("map-surface").bounds().bottom(), px(400.0));
         })
         .unwrap();
+    }
+
+    fn assert_raster_error_bounds(window: &Window) -> (Bounds<Pixels>, Pixels) {
+        let banner = window.find("raster-error-banner");
+        assert!(banner.visible());
+        let inset = window.rem_size() * 0.75;
+        assert_eq!(banner.bounds().left(), inset);
+        assert_eq!(banner.bounds().right(), px(640.0) - inset);
+        assert_eq!(banner.bounds().bottom(), px(400.0) - inset);
+        let map_bounds = window.find("map-surface").bounds();
+        assert_eq!(map_bounds.top(), window.find("title-bar").bounds().bottom());
+        assert_eq!(map_bounds.bottom(), px(400.0));
+        assert!(banner.bounds().top() > map_bounds.top());
+        (map_bounds, inset)
     }
 
     #[gpui_kit::test]
@@ -3250,7 +3378,7 @@ mod tests {
                                 settled: false,
                                 tile_boundaries: false,
                                 globe: false,
-                                image: Ok(image.clone()),
+                                output: Ok(FrameOutput::Image(image.clone())),
                             },
                             window,
                             cx,
@@ -4553,7 +4681,7 @@ mod tests {
                         settled: false,
                         tile_boundaries: false,
                         globe: false,
-                        image: Ok(obsolete),
+                        output: Ok(FrameOutput::Image(obsolete)),
                     },
                     window,
                     cx,
@@ -4610,7 +4738,7 @@ mod tests {
                 raster_layer_id: None,
                 vector_layer_id: None,
                 settled: false,
-                image: Ok(image.clone()),
+                output: Ok(FrameOutput::Image(image.clone())),
             },
             window,
             cx,
@@ -4627,7 +4755,7 @@ mod tests {
                 raster_layer_id: None,
                 vector_layer_id: None,
                 settled: false,
-                image: Err(anyhow::anyhow!("Obsolete basemap failed")),
+                output: Err(anyhow::anyhow!("Obsolete basemap failed")),
                 tile_boundaries: false,
                 globe: false,
             },
@@ -4675,7 +4803,7 @@ mod tests {
                 settled: false,
                 tile_boundaries: map.tile_boundaries,
                 globe: map.globe,
-                image: Ok(image.clone()),
+                output: Ok(FrameOutput::Image(image.clone())),
             },
             window,
             cx,
@@ -4691,7 +4819,7 @@ mod tests {
                 settled: false,
                 tile_boundaries: map.tile_boundaries,
                 globe: map.globe,
-                image: Ok(image.clone()),
+                output: Ok(FrameOutput::Image(image.clone())),
             },
             window,
             cx,
@@ -4917,7 +5045,7 @@ mod tests {
                 settled: false,
                 tile_boundaries: false,
                 globe: false,
-                image: Ok(image.clone()),
+                output: Ok(FrameOutput::Image(image.clone())),
             },
             window,
             cx,

@@ -1,3 +1,4 @@
+use crate::map_renderer::FrameOutput;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
@@ -106,7 +107,7 @@ fn assert_archive_pixels(renderer: &MapRenderer, source_id: u64) -> Result<()> {
     let deadline = Instant::now() + TIMEOUT;
     let image = loop {
         let frame = receive_until(&frames, deadline).context("Waiting for settled vector archive frame")?;
-        let image = frame.image.context("Rendering vector archive")?;
+        let image = frame.output.and_then(FrameOutput::into_image).context("Rendering vector archive")?;
         if frame.settled && frame.vector_layer_id == Some(source_id) {
             break image;
         }

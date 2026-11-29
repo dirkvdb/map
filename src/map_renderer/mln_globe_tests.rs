@@ -195,7 +195,7 @@ fn render(worker: &mut MapRenderer, view: MapRequest, source: Option<&Arc<Raster
         if frame.viewport != view.viewport || frame.globe != globe || frame.raster_layer_id != layer_id {
             continue;
         }
-        let image = frame.image?;
+        let image = frame.output?.into_image()?;
         if frame.settled {
             return Ok(image);
         }

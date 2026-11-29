@@ -5304,6 +5304,7 @@ dependencies = [
  "futures-lite",
  "gdal",
  "geo 2026.10.29",
+ "gpui-fast-wgpu",
  "gpui-fps",
  "gpui-kit",
  "image",
@@ -5318,6 +5319,7 @@ dependencies = [
  "tiler",
  "url",
  "wgpu",
+ "windows 0.62.2",
 ]
 
 [[package]]

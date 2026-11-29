@@ -15,7 +15,7 @@ use mln_rs::{
 };
 use serde_json::{Value, json};
 
-use super::{BasemapStyle, FeatureQuery, MapRequest, PlaybackFrame, RasterSource, RenderRequest, VectorSource, Viewport};
+use super::{BasemapStyle, FeatureQuery, FrameOutput, MapRequest, PlaybackFrame, PreparedTarget, RasterSource, RenderRequest, VectorSource, Viewport};
 use crate::raster_layer::RasterLayer;
 use crate::raster_playback::PlaybackRequest;
 
@@ -57,7 +57,7 @@ pub(super) struct RustMap {
 }
 
 impl RustMap {
-    pub(super) fn new(request: &RenderRequest, json: Option<&str>) -> Result<Self> {
+    pub(super) fn new(request: &RenderRequest, json: Option<&str>, target: Option<PreparedTarget>) -> Result<Self> {
         let viewport = request.map.viewport;
         let size = viewport_size(viewport);
         let registry = numeric::registry()?;
@@ -70,8 +70,8 @@ impl RustMap {
         options.map.constrain_mode = constrain_mode(request.unconstrained_camera);
         let (map, created) = runtime.create_map(options)?;
         created.wait()?;
-        let (frames, options) = Frames::new();
-        let (session, numeric) = attach(&map, viewport, options)?;
+        let (frames, options) = Frames::new(target.is_some());
+        let (session, numeric) = attach(&map, viewport, options, target)?;
         load_style(&map, request.basemap, json)?;
         Ok(Self {
             session,
@@ -138,8 +138,22 @@ impl RustMap {
         if self.viewport != viewport {
             let extent = LogicalExtent::new(viewport_size(viewport), f64::from(viewport.scale));
             bounded(self.session.resize(extent)?)?;
+            if self.viewport.scale != viewport.scale {
+                self.update_raster_scale(viewport.scale)?;
+            }
             self.viewport = viewport;
         }
+        Ok(())
+    }
+
+    fn update_raster_scale(&mut self, scale: f32) -> Result<()> {
+        self.remove_raster_attachment()?;
+        self.raster = None;
+        self.raster_style = None;
+        self.numeric
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Numeric raster lock poisoned"))?
+            .set_pixel_ratio(scale);
         Ok(())
     }
 
@@ -262,7 +276,7 @@ impl RustMap {
         Ok(())
     }
 
-    pub(super) fn poll_image(&mut self) -> Result<Option<RgbaImage>> {
+    pub(super) fn poll_frame(&mut self) -> Result<Option<FrameOutput>> {
         {
             let mut numeric = self.numeric.lock().map_err(|_| anyhow::anyhow!("Numeric raster lock poisoned"))?;
             if numeric.poll_tiles() {
@@ -273,6 +287,10 @@ impl RustMap {
             }
         }
         self.frames.poll(&self.session, &self.numeric)
+    }
+
+    pub(super) fn is_presenting(&self) -> bool {
+        self.frames.presentation
     }
 
     pub(super) fn is_settled(&self) -> bool {
@@ -307,7 +325,8 @@ impl RustMap {
 
 struct Frames {
     request: u64,
-    in_flight: Option<u64>,
+    in_flight: Option<(u64, Instant)>,
+    presentation: bool,
     redraw: Arc<AtomicBool>,
     ready: mpsc::Receiver<()>,
     deadline: Option<Instant>,
@@ -316,7 +335,7 @@ struct Frames {
 }
 
 impl Frames {
-    fn new() -> (Self, AttachOptions) {
+    fn new(presentation: bool) -> (Self, AttachOptions) {
         let redraw = Arc::new(AtomicBool::new(false));
         let (notify, ready) = mpsc::sync_channel(1);
         let options = AttachOptions {
@@ -332,6 +351,7 @@ impl Frames {
         let frames = Self {
             request: 0,
             in_flight: None,
+            presentation,
             redraw,
             ready,
             deadline: None,
@@ -349,7 +369,7 @@ impl Frames {
         self.displayed = false;
     }
 
-    fn poll(&mut self, session: &RenderSession, numeric: &NumericState) -> Result<Option<RgbaImage>> {
+    fn poll(&mut self, session: &RenderSession, numeric: &NumericState) -> Result<Option<FrameOutput>> {
         if let Some(image) = self.take_frame(session, numeric)? {
             return Ok(Some(image));
         }
@@ -359,8 +379,9 @@ impl Frames {
         );
         if self.in_flight.is_none() && self.redraw.swap(false, Ordering::Relaxed) {
             let _ = self.ready.try_recv();
+            let started = Instant::now();
             session.demand_frame(FrameDemand::new(DemandMode::Force, self.request))?;
-            self.in_flight = Some(self.request);
+            self.in_flight = Some((self.request, started));
         }
         if self.in_flight.is_some() {
             // Avoid adding a whole UI poll interval to every cheaply rendered frame.
@@ -370,20 +391,18 @@ impl Frames {
         Ok(None)
     }
 
-    fn take_frame(&mut self, session: &RenderSession, numeric: &NumericState) -> Result<Option<RgbaImage>> {
+    fn take_frame(&mut self, session: &RenderSession, numeric: &NumericState) -> Result<Option<FrameOutput>> {
         for frame in session.drain_frame_results()? {
-            if frame.token.is_none() || frame.token != self.in_flight {
-                continue;
-            }
-            self.in_flight = None;
-            if let Some(image) = self.read_frame(session, frame, numeric)? {
-                return Ok(Some(image));
+            let Some((request, started)) = self.in_flight else { continue };
+            if frame.token == Some(request) {
+                self.in_flight = None;
+                return self.finish_frame(session, frame, numeric, started);
             }
         }
         Ok(None)
     }
 
-    fn read_frame(&mut self, session: &RenderSession, frame: FrameResult, numeric: &NumericState) -> Result<Option<RgbaImage>> {
+    fn finish_frame(&mut self, session: &RenderSession, frame: FrameResult, numeric: &NumericState, started: Instant) -> Result<Option<FrameOutput>> {
         if frame.disposition == FrameDisposition::Failed {
             return Err(session.snapshot()?.failure.context("mln-rs render session failed")?.into());
         }
@@ -394,10 +413,28 @@ impl Frames {
             self.redraw.store(true, Ordering::Relaxed);
             return Ok(None);
         }
-        let image = to_bgra(bounded(session.read_texture()?)?)?;
+        let output = self.frame_output(session, frame, started)?;
         let loading = numeric.lock().map_err(|_| anyhow::anyhow!("Numeric raster lock poisoned"))?.is_loading();
         self.note_rendered(frame, loading);
-        Ok(Some(image))
+        Ok(Some(output))
+    }
+
+    fn frame_output(&self, session: &RenderSession, frame: FrameResult, started: Instant) -> Result<FrameOutput> {
+        let rendered = Instant::now();
+        let output = if self.presentation {
+            FrameOutput::Presented
+        } else {
+            let pixels = to_bgra(bounded(session.read_texture()?)?)?;
+            FrameOutput::from_pixels(pixels)
+        };
+        if let Some(view) = frame.view {
+            let size = view.extent.size;
+            let readback = if self.presentation { Duration::ZERO } else { rendered.elapsed() };
+            log::debug!(target: "map::frame_timing", "output={} frame={} {}x{} scale={} render_us={} readback_us={}",
+                if self.presentation { "surface" } else { "image" }, frame.frame_generation, size.width, size.height,
+                view.extent.scale_factor, (rendered - started).as_micros(), readback.as_micros());
+        }
+        Ok(output)
     }
 
     fn note_rendered(&mut self, frame: FrameResult, raster_loading: bool) {
@@ -438,22 +475,45 @@ impl RasterAttachment {
     }
 }
 
-fn attach(map: &Map, viewport: Viewport, options: AttachOptions) -> Result<(RenderSession, NumericState)> {
-    let device = Device::with_backend(BackendType::WebGPU, DeviceOptions::default())?;
+fn attach(map: &Map, viewport: Viewport, options: AttachOptions, surface: Option<PreparedTarget>) -> Result<(RenderSession, NumericState)> {
+    let size = viewport_size(viewport);
+    let (surface, device) = match surface {
+        Some(surface) => {
+            let (surface, device) = surface.into_parts();
+            (Some(surface), device)
+        }
+        None => (None, Device::with_backend(BackendType::WebGPU, DeviceOptions::default())?),
+    };
     let Device::WebGpu(webgpu) = &device else {
         anyhow::bail!("Expected a WebGPU device")
     };
     let mut numeric = RasterLayer::new(webgpu.device().clone(), webgpu.queue().clone())?;
     numeric.set_pixel_ratio(viewport.scale);
-    let (session, attached) = map.attach(
-        RenderTarget::Offscreen {
-            size: viewport_size(viewport),
+    let presenting = surface.is_some();
+    let target = match surface {
+        Some(surface) => RenderTarget::Surface {
+            size,
+            surface,
             device: Some(device),
         },
-        options,
-    )?;
+        None => RenderTarget::Offscreen { size, device: Some(device) },
+    };
+    let (session, attached) = map.attach(target, options)?;
     bounded(attached)?;
+    if presenting {
+        verify_presentation(&session)?;
+    }
     Ok((session, Arc::new(Mutex::new(numeric))))
+}
+
+fn verify_presentation(session: &RenderSession) -> Result<()> {
+    let capabilities = session.capabilities()?;
+    ensure!(
+        capabilities.presentation && !capabilities.readback,
+        "Expected a presentation-only render session"
+    );
+    log::info!("Native map presentation active (CPU readback disabled)");
+    Ok(())
 }
 
 fn load_style(map: &Map, basemap: BasemapStyle, json: Option<&str>) -> Result<()> {

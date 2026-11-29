@@ -11,8 +11,8 @@ fn image() -> Arc<RenderImage> {
 fn first_readback_does_not_establish_readiness() {
     let mut progress = FrameProgress::default();
     let first = image();
-    let (published, settled) = progress.update(Some(first.clone()), false).unwrap();
-    assert!(Arc::ptr_eq(&published, &first));
+    let (published, settled) = progress.update(Some(FrameOutput::Image(first.clone())), false).unwrap();
+    assert!(Arc::ptr_eq(published.image().unwrap(), &first));
     assert!(!settled);
     assert!(progress.update(None, false).is_none());
 }
@@ -22,20 +22,23 @@ fn idle_without_a_texture_republishes_only_the_latest_image_once() {
     let mut progress = FrameProgress::default();
     let first = image();
     let latest = image();
-    progress.update(Some(first.clone()), false);
-    progress.update(Some(latest.clone()), false);
+    progress.update(Some(FrameOutput::Image(first.clone())), false);
+    progress.update(Some(FrameOutput::Image(latest.clone())), false);
     assert_eq!(Arc::strong_count(&first), 1, "Do not retain obsolete images");
 
     let (published, settled) = progress.update(None, true).unwrap();
     assert!(settled);
-    assert!(Arc::ptr_eq(&published, &latest), "Completion must share pixels, not copy or read back again");
+    assert!(
+        Arc::ptr_eq(published.image().unwrap(), &latest),
+        "Completion must share pixels, not copy or read back again"
+    );
     assert!(progress.update(None, true).is_none(), "Idle polling must not repeatedly publish completion");
 }
 
 #[test]
 fn an_already_idle_readback_is_published_settled_without_a_duplicate_completion() {
     let mut progress = FrameProgress::default();
-    let (_, settled) = progress.update(Some(image()), true).unwrap();
+    let (_, settled) = progress.update(Some(FrameOutput::Image(image())), true).unwrap();
     assert!(settled);
     assert!(progress.update(None, true).is_none());
 }
@@ -44,26 +47,39 @@ fn an_already_idle_readback_is_published_settled_without_a_duplicate_completion(
 fn request_reset_drops_the_old_image_and_requires_a_current_request_readback() {
     let mut progress = FrameProgress::default();
     let old = image();
-    progress.update(Some(old.clone()), true);
+    progress.update(Some(FrameOutput::Image(old.clone())), true);
     progress.reset();
     assert_eq!(Arc::strong_count(&old), 1);
     assert!(!progress.settled);
     assert!(progress.update(None, true).is_none(), "An old idle callback cannot settle a new request");
 
     let current = image();
-    let (_, settled) = progress.update(Some(current.clone()), false).unwrap();
+    let (_, settled) = progress.update(Some(FrameOutput::Image(current.clone())), false).unwrap();
     assert!(!settled);
     let (published, settled) = progress.update(None, true).unwrap();
     assert!(settled);
-    assert!(Arc::ptr_eq(&published, &current));
+    assert!(Arc::ptr_eq(published.image().unwrap(), &current));
 }
 
 #[test]
 fn render_activity_after_idle_requires_another_idle_transition() {
     let mut progress = FrameProgress::default();
-    progress.update(Some(image()), true);
+    progress.update(Some(FrameOutput::Image(image())), true);
     assert!(progress.update(None, false).is_none());
     assert!(progress.update(None, true).unwrap().1);
+    assert!(progress.update(None, true).is_none());
+}
+
+#[test]
+fn a_presented_frame_can_notify_readiness_without_supplying_an_image() {
+    let mut progress = FrameProgress::default();
+    let (first, settled) = progress.update(Some(FrameOutput::Presented), false).unwrap();
+    assert!(matches!(first, FrameOutput::Presented));
+    assert!(!settled);
+
+    let (finished, settled) = progress.update(None, true).unwrap();
+    assert!(settled);
+    assert!(finished.into_image().is_err());
     assert!(progress.update(None, true).is_none());
 }
 
@@ -147,7 +163,7 @@ fn assert_readiness_transition(frames: &async_channel::Receiver<MapFrame>, sourc
         if frame.vector_layer_id != Some(source_id) {
             continue;
         }
-        let image = frame.image?;
+        let image = frame.output?.into_image()?;
         let background_only = image.as_bytes(0) == background.as_bytes(0);
         if background_only {
             saw_background_only = true;
@@ -168,7 +184,7 @@ fn receive_settled_background(frames: &async_channel::Receiver<MapFrame>) -> Res
     let deadline = Instant::now() + Duration::from_secs(30);
     let background = loop {
         let frame = receive_frame(frames, deadline)?;
-        let image = frame.image?;
+        let image = frame.output?.into_image()?;
         if frame.settled {
             break image;
         }

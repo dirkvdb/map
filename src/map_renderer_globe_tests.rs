@@ -101,7 +101,7 @@ fn render(renderer: &mut MapRenderer, view: MapRequest, source: Option<MapSource
         let frame =
             receive_frame(&frames, deadline).with_context(|| format!("Waiting for settled frame: globe={globe}, opacity={opacity}, {:?}", view.camera))?;
         let matches = frame.viewport == view.viewport && frame.globe == globe && matches_source(&frame, source.as_ref());
-        let image = frame.image.context("Local globe renderer failed")?;
+        let image = frame.output.and_then(super::FrameOutput::into_image).context("Local globe renderer failed")?;
         if matches && frame.settled {
             let size = image.size(0);
             assert_eq!((size.width.0 as u32, size.height.0 as u32), (SIDE, SIDE));

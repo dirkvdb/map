@@ -110,7 +110,7 @@ fn receive_matching(frames: &async_channel::Receiver<MapFrame>, mut matches: imp
         ensure!(Instant::now() < deadline, "Local playback worker did not deliver the expected frame");
         match frames.try_recv() {
             Ok(frame) => {
-                if let Err(error) = &frame.image {
+                if let Err(error) = &frame.output {
                     anyhow::bail!("Local playback worker failed: {error:#}");
                 }
                 if matches(&frame) {
@@ -141,7 +141,7 @@ fn reference_image(fixture: &Fixture, command: PlaybackRequest) -> Result<Arc<Re
     let renderer = MapRenderer::with_test_style(tests::DARK_STYLE)?;
     let revision = command.revision();
     send(&renderer, fixture.map_request(), command)?;
-    settled_frame(&renderer.frames(), revision)?.image
+    settled_frame(&renderer.frames(), revision)?.output.and_then(super::FrameOutput::into_image)
 }
 
 #[test]
@@ -160,14 +160,14 @@ fn assert_worker_band_fade(fixture: &Fixture, position: f64, incoming: &[u8]) ->
     let renderer = MapRenderer::with_test_style(tests::DARK_STYLE)?;
     let frames = renderer.frames();
     send(&renderer, fixture.map_request(), fixture.command(position, 1, false))?;
-    let outgoing = settled_frame(&frames, 1)?.image?;
+    let outgoing = settled_frame(&frames, 1)?.output?.into_image()?;
     let outgoing = outgoing.as_bytes(0).context("Missing outgoing band readback")?;
     assert_ne!(outgoing, incoming);
 
     send(&renderer, fixture.map_request(), fixture.command(42.0, 2, false))?;
     let settled = receive_band_fade(&frames, outgoing, incoming)?;
     assert_eq!(settled.playback.unwrap().position(), 42.0);
-    assert_eq!(settled.image?.as_bytes(0), Some(incoming));
+    assert_eq!(settled.output?.into_image()?.as_bytes(0), Some(incoming));
     Ok(())
 }
 
@@ -177,7 +177,7 @@ fn receive_band_fade(frames: &async_channel::Receiver<MapFrame>, outgoing: &[u8]
         if !frame.playback.is_some_and(|playback| playback.revision() == 2) {
             return false;
         }
-        let image = frame.image.as_ref().unwrap().as_bytes(0).unwrap();
+        let image = frame.output.as_ref().unwrap().image().unwrap().as_bytes(0).unwrap();
         assert_fade_pixel_bounds(image, outgoing, incoming);
         blended |= image != outgoing && image != incoming;
         settled_revision(frame, 2)
@@ -245,7 +245,7 @@ fn worker_playback_advances_readbacks_pauses_stably_and_seeks_across_windows() -
     send(&renderer, map, fixture.command(25.5, 3, false))?;
     let seek = receive_matching(&frames, |frame| ready_revision(frame, 3) && frame.settled)?;
     assert_eq!(seek.playback.unwrap().position(), 25.5);
-    assert_ne!(seek.image?.as_bytes(0), paused_pixels.as_bytes(0));
+    assert_ne!(seek.output?.into_image()?.as_bytes(0), paused_pixels.as_bytes(0));
     Ok(())
 }
 
@@ -258,8 +258,8 @@ fn advance_worker(renderer: &MapRenderer, frames: &async_channel::Receiver<MapFr
     })?;
     let position = advanced.playback.unwrap().position();
     assert_ne!(
-        initial.image?.as_bytes(0),
-        advanced.image?.as_bytes(0),
+        initial.output?.into_image()?.as_bytes(0),
+        advanced.output?.into_image()?.as_bytes(0),
         "Advancing time must change actual raster pixels"
     );
     Ok(position)
@@ -269,13 +269,13 @@ fn assert_paused_worker(renderer: &MapRenderer, frames: &async_channel::Receiver
     send(renderer, fixture.map_request(), fixture.command(position, 2, false))?;
     let paused = receive_matching(frames, |frame| ready_revision(frame, 2) && frame.settled)?;
     assert_eq!(paused.playback.unwrap().position(), position);
-    let paused_pixels = paused.image?;
+    let paused_pixels = paused.output?.into_image()?;
     for _ in 0..3 {
         std::thread::sleep(Duration::from_millis(40));
         send(renderer, fixture.map_request(), fixture.command(position, 2, false))?;
         let frame = receive_matching(frames, |frame| ready_revision(frame, 2) && frame.settled)?;
         assert_eq!(frame.playback.unwrap().position(), position);
-        assert_eq!(frame.image?.as_bytes(0), paused_pixels.as_bytes(0));
+        assert_eq!(frame.output?.into_image()?.as_bytes(0), paused_pixels.as_bytes(0));
     }
     Ok(paused_pixels)
 }
@@ -298,7 +298,7 @@ fn worker_dpi_recreation_resumes_the_accepted_position_not_the_original_command(
         recreated.playback.unwrap().position() >= position,
         "DPI recreation must not rewind to the command's initial zero"
     );
-    assert_eq!(recreated.image?.as_bytes(0).unwrap().len(), 192 * 192 * 4);
+    assert_eq!(recreated.output?.into_image()?.as_bytes(0).unwrap().len(), 192 * 192 * 4);
     Ok(())
 }
 
@@ -345,7 +345,7 @@ fn assert_cleared_worker(renderer: &MapRenderer, frames: &async_channel::Receive
             late.raster_layer_id.is_none() && late.playback.is_none(),
             "Cleared playback cannot publish a late source frame"
         );
-        late.image?;
+        late.output?.into_image()?;
     }
     Ok(())
 }
@@ -359,14 +359,14 @@ fn worker_shared_band_range_drag_renders_latest_colors_without_changing_dataset_
     let renderer = MapRenderer::with_test_style(tests::DARK_STYLE)?;
     let frames = renderer.frames();
     send(&renderer, fixture.map_request(), command.clone())?;
-    assert_ne!(settled_frame(&frames, 7)?.image?.as_bytes(0), expected.as_bytes(0));
+    assert_ne!(settled_frame(&frames, 7)?.output?.into_image()?.as_bytes(0), expected.as_bytes(0));
 
     send_range_drag(&renderer, &fixture, command)?;
     // The final request is tagged by its selected-band anchor, not a new revision.
     let tag = fixture.bands[3].metadata().id;
     let after = receive_matching(&frames, |frame| frame.raster_layer_id == Some(tag) && settled_revision(frame, 7))?;
     assert_eq!(after.playback, Some(PlaybackFrame::new(fixture.bands[0].metadata().id, 7, 3.25, false)));
-    assert_eq!(after.image?.as_bytes(0), expected.as_bytes(0));
+    assert_eq!(after.output?.into_image()?.as_bytes(0), expected.as_bytes(0));
     Ok(())
 }
 
@@ -396,12 +396,12 @@ fn worker_same_revision_restyle_changes_pixels_without_rewinding() -> Result<()>
     let frames = renderer.frames();
     send(&renderer, fixture.map_request(), fixture.command(3.25, 7, false))?;
     let before = settled_frame(&frames, 7)?;
-    let pixels = before.image?;
+    let pixels = before.output.and_then(super::FrameOutput::into_image)?;
 
     // A stale position in a same-revision style snapshot must not become a seek.
     send(&renderer, fixture.map_request(), PlaybackRequest::new(styled, 0.0, 7, false, 2.0, true))?;
     let after = receive_matching(&frames, |frame| {
-        settled_revision(frame, 7) && frame.image.as_ref().unwrap().as_bytes(0) != pixels.as_bytes(0)
+        settled_revision(frame, 7) && frame.output.as_ref().unwrap().image().unwrap().as_bytes(0) != pixels.as_bytes(0)
     })?;
     assert_eq!(after.playback, before.playback);
     Ok(())

@@ -45,7 +45,7 @@ fn settled_image(renderer: &MapRenderer) -> Result<Arc<RenderImage>> {
     loop {
         ensure!(Instant::now() < deadline, "Extent preview rendering timed out");
         if let Ok(frame) = frames.try_recv() {
-            let image = frame.image?;
+            let image = frame.output?.into_image()?;
             if frame.settled {
                 return Ok(image);
             }

@@ -83,7 +83,7 @@ impl Harness {
                 vector_layer_id: None,
                 settled: true,
                 playback: feedback,
-                image: Ok(image()),
+                output: Ok(FrameOutput::Image(image())),
             }
         })
     }
@@ -166,7 +166,7 @@ fn accepted_feedback_syncs_panel_band_slider_and_status_without_a_command_loop(c
     for (position, buffering, label) in [(1.25, false, "Band Frame 2"), (2.75, true, "Band Frame 3")] {
         let accepted = feedback(&command, position, buffering);
         let frame = harness.frame(Some(accepted), cx);
-        let pixels = frame.image.as_ref().unwrap().clone();
+        let pixels = frame.output.as_ref().unwrap().image().unwrap().clone();
         harness.apply(frame, cx);
         cx.update_window(harness.window, |_, window, cx| {
             window.render_frame(cx);
@@ -198,7 +198,7 @@ fn pause_and_seek_revisions_reject_stale_images_feedback_and_errors(cx: &mut Tes
     let frame = harness.frame(Some(accepted), cx);
     harness.apply(frame, cx);
     let mut late = harness.frame(Some(feedback(&playing, 3.5, false)), cx);
-    late.image = Err(anyhow::anyhow!("obsolete playback failure"));
+    late.output = Err(anyhow::anyhow!("obsolete playback failure"));
     harness.click("toggle-raster-playback", cx);
     let paused = harness.command(cx);
     assert!(!paused.is_playing());
@@ -232,7 +232,7 @@ fn timeline_click_from_fractional_playback_keeps_the_image_and_emits_a_paused_se
     harness.click("toggle-raster-playback", cx);
     let playing = harness.command(cx);
     let frame = harness.frame(Some(feedback(&playing, 1.25, false)), cx);
-    let outgoing = frame.image.as_ref().unwrap().clone();
+    let outgoing = frame.output.as_ref().unwrap().image().unwrap().clone();
     harness.apply(frame, cx);
     let before = cx.update(|cx| *harness.events.read(cx));
     cx.update_window(harness.window, |_, window, cx| {
@@ -262,7 +262,7 @@ fn matching_playback_error_identity_reaches_the_existing_map_error_banner(cx: &m
     let harness = Harness::new(cx, 1);
     let command = harness.command(cx);
     let mut frame = harness.frame(Some(feedback(&command, 0.0, true)), cx);
-    frame.image = Err(anyhow::anyhow!("Map rendering timed out"));
+    frame.output = Err(anyhow::anyhow!("Map rendering timed out"));
     harness.apply(frame, cx);
     cx.update_window(harness.window, |_, window, cx| {
         window.render_frame(cx);

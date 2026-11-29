@@ -57,7 +57,7 @@ fn settled_image(renderer: &MapRenderer) -> Result<Arc<gpui_kit::RenderImage>> {
     loop {
         ensure!(Instant::now() < deadline, "Camera render test timed out");
         if let Ok(frame) = frames.try_recv() {
-            let image = frame.image?;
+            let image = frame.output?.into_image()?;
             if frame.settled {
                 return Ok(image);
             }

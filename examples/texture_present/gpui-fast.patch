@@ -1,0 +1,92 @@
+--- a/gpui-fast/src/platform.rs
++++ b/gpui-fast/src/platform.rs
+@@ -1327,6 +1327,10 @@
+     fn on_close(&self, callback: Box<dyn FnOnce()>);
+     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
+     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
++    /// Returns the active window renderer's GPU context, when supported.
++    fn graphics_context(&self) -> Option<Box<dyn std::any::Any>> {
++        None
++    }
+     fn draw(&self, scene: &Scene);
+     fn draw_composed(&self, scene: crate::fast::composition::ComposedScene<'_>) {
+         crate::fast::composition::draw_uncomposed(self, scene)
+--- a/gpui-fast/src/window.rs
++++ b/gpui-fast/src/window.rs
+@@ -2613,6 +2613,15 @@
+     }
+ 
++    /// Clones the active platform renderer's context of type `T`, if available.
++    pub fn graphics_context<T: 'static>(&self) -> Option<T> {
++        self.platform_window
++            .graphics_context()?
++            .downcast::<T>()
++            .ok()
++            .map(|context| *context)
++    }
++
+     /// Obtain a handle to the window that belongs to this context.
+     pub fn window_handle(&self) -> AnyWindowHandle {
+         self.handle
+     }
+--- a/gpui-fast-wgpu/src/wgpu_renderer.rs
++++ b/gpui-fast-wgpu/src/wgpu_renderer.rs
+@@ -270,6 +270,13 @@
+ }
+ 
+ impl WgpuRenderer {
++    /// Clones this window renderer's current context, including its dynamic texture store.
++    pub fn graphics_context(&self) -> Option<WgpuContext> {
++        let core = self.core()?;
++        let context = self.context.as_ref()?.borrow();
++        context.as_ref().filter(|gpu| Arc::ptr_eq(&gpu.device, &core.resources.device)).cloned()
++    }
++
+     fn core(&self) -> Option<&WgpuRendererCore> {
+         match &self.state {
+             RendererState::Ready { core, .. } | RendererState::Unconfigured { core } => Some(core),
+--- a/gpui-fast-linux/src/linux/wayland/window.rs
++++ b/gpui-fast-linux/src/linux/wayland/window.rs
+@@ -2035,6 +2035,11 @@
+         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
+     }
+ 
++    fn graphics_context(&self) -> Option<Box<dyn std::any::Any>> {
++        let context = self.borrow().renderer.as_ref()?.graphics_context()?;
++        Some(Box::new(context))
++    }
++
+     fn draw(&self, scene: &Scene) {
+         let mut state = self.borrow_mut();
+         let state = &mut *state;
+--- a/gpui-fast-linux/src/linux/x11/window.rs
++++ b/gpui-fast-linux/src/linux/x11/window.rs
+@@ -1757,6 +1757,11 @@
+         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
+     }
+ 
++    fn graphics_context(&self) -> Option<Box<dyn std::any::Any>> {
++        let context = self.0.state.borrow().renderer.as_ref()?.graphics_context()?;
++        Some(Box::new(context))
++    }
++
+     fn draw(&self, scene: &Scene) {
+         let mut inner = self.0.state.borrow_mut();
+         let inner = &mut *inner;
+--- a/gpui-fast-wgpu/src/fast/dynamic_textures.rs
++++ b/gpui-fast-wgpu/src/fast/dynamic_textures.rs
+@@ -83,6 +83,14 @@
+ }
+ 
+ impl WgpuDynamicTexture {
++    /// Clones the backing texture for an external producer using this same device and queue.
++    pub fn target_texture(&self) -> Result<wgpu::Texture> {
++        anyhow::ensure!(!self.context.device_lost(), "dynamic texture device is lost");
++        self.context.fast_dynamic_textures.view(self.texture.id())
++            .map(|view| view.texture().clone())
++            .ok_or_else(|| anyhow::anyhow!("dynamic texture was removed"))
++    }
++
+     /// Writes new contents and refreshes the window only after success.
+     ///
+     /// Submit the producer's commands on the creating context's queue before
