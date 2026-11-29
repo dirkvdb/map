@@ -121,7 +121,16 @@ in
     '';
   };
 
-  enterShell = ''
+  enterShell = lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+    # mln-rs-style links Apple's libicucore, which the Nix macOS SDK lacks.
+    # Keep the Nix compiler and geospatial libraries, but add Apple's link SDK.
+    if [ ! -e "$SDKROOT/usr/lib/libicucore.tbd" ] &&
+      map_link_sdk=$(env -u DEVELOPER_DIR -u SDKROOT /usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null) &&
+      [ -f "$map_link_sdk/usr/lib/libicucore.tbd" ]; then
+      export NIX_LDFLAGS="$NIX_LDFLAGS -syslibroot $map_link_sdk"
+    fi
+    unset map_link_sdk
+  '' + ''
     NIX_CONFIG="$NIX_CONFIG
     max-jobs = auto
     cores = 0"
