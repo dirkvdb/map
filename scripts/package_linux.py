@@ -28,7 +28,7 @@ def validate_config(config):
     if platform.system() != "Linux" or host_arch not in ("x86_64", "aarch64"):
         raise ValueError("AppImage packaging requires x86_64 or aarch64 Linux")
     required = ("arch", "target", "hostCc", "cc", "cxx", "ar", "pkgConfigPath", "libraryPath",
-                "gdal", "glibc", "cmakePrefixPath", "maplibreNativeBuild")
+                "gdal", "glibc")
     missing = [key for key in required if not isinstance(config.get(key), str) or not config[key]]
     if missing:
         raise ValueError("Missing Linux package configuration: " + ", ".join(missing))
@@ -51,7 +51,8 @@ def package_environment(config, environ, root):
     for key in ("LIBRARY_PATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "CPPFLAGS",
                 "CFLAGS", "CXXFLAGS", "HOST_CFLAGS", "HOST_CXXFLAGS",
                 "LDFLAGS", "CMAKE_PREFIX_PATH", "CMAKE_INCLUDE_PATH",
-                "CMAKE_LIBRARY_PATH", "CMAKE_TOOLCHAIN_FILE"):
+                "CMAKE_LIBRARY_PATH", "CMAKE_TOOLCHAIN_FILE",
+                "CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER"):
         env.pop(key, None)
     target = config["target"]
     target_key = target.upper().replace("-", "_")
@@ -65,9 +66,7 @@ def package_environment(config, environ, root):
         # Empty values also override wrappers configured in Cargo's user config.
         "RUSTC_WRAPPER": "",
         "RUSTC_WORKSPACE_WRAPPER": "",
-        "MLN_CMAKE_CXX_LAUNCHER": "",
-        "CMAKE_C_COMPILER_LAUNCHER": "",
-        "CMAKE_CXX_COMPILER_LAUNCHER": "",
+
         "CC": config["cc"],
         "CXX": config["cxx"],
         "AR": config["ar"],
@@ -75,9 +74,9 @@ def package_environment(config, environ, root):
         # cc-rs otherwise appends an unversioned --target, losing Zig's baseline.
         "CFLAGS": native_flags,
         "CXXFLAGS": native_flags,
-        "CMAKE_PREFIX_PATH": config["cmakePrefixPath"],
+
         # Cargo also uses this linker for host build scripts with the same triple.
-        # They must use Nix's libc to load the Nix-provided libclang via bindgen.
+        # Host build scripts must run against Nix's libc, not the portable baseline.
         f"CARGO_TARGET_{target_key}_LINKER": config["hostCc"],
         "PKG_CONFIG_PATH": config["pkgConfigPath"],
         "PKG_CONFIG_LIBDIR": config["pkgConfigPath"],
@@ -85,16 +84,11 @@ def package_environment(config, environ, root):
         "PKG_CONFIG_ALLOW_CROSS": "1",
         "GDAL_HOME": config["gdal"],
         "GDAL_STATIC": "1",
-        # The shell's cached build uses host libraries, not the portable target.
-        "MLN_NATIVE_BUILD": config["maplibreNativeBuild"],
-        "MLN_STATIC_DEPS": "1",
-        "MLN_PRECOMPILE": "0",
-        "MLN_CMAKE_PYTHON_EXECUTABLE": os.path.realpath(os.sys.executable),
+
         "CARGO_TARGET_DIR": str(work / "target"),
         # nixpkgs' Zig wrapper places its cache under TMPDIR, not XDG_CACHE_HOME.
         "TMPDIR": str(work / "tmp"),
-        "CMAKE_GENERATOR": "Ninja",
-        "CMAKE_TOOLCHAIN_FILE": str(work / "toolchain.cmake"),
+
     })
     for key, value in (("CC", config["cc"]), ("CXX", config["cxx"]),
                        ("AR", config["ar"]), ("CXXSTDLIB", "c++"),
@@ -113,13 +107,7 @@ def package_environment(config, environ, root):
 
 
 def prepare_build(env):
-    work = Path(env["CARGO_TARGET_DIR"]).parent
     Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
-    (work / "toolchain.cmake").write_text(
-        "set(CMAKE_SYSTEM_NAME Linux)\n"
-        f"set(CMAKE_SYSTEM_PROCESSOR {env['ARCH']})\n"
-        "set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)\n"
-    )
     if not (Path(env["GDAL_HOME"]) / "lib/libgdal.a").is_file():
         raise ValueError("Portable GDAL static archive is missing")
 
@@ -133,8 +121,8 @@ def main():
         env = package_environment(config, os.environ, PROJECT_ROOT)
         prepare_build(env)
         if args.check:
-            for name in ("CC", "CXX", "GDAL_HOME", "CARGO_TARGET_DIR", "MLN_NATIVE_BUILD", "MLN_STATIC_DEPS",
-                         "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "MLN_CMAKE_CXX_LAUNCHER"):
+            for name in ("CC", "CXX", "GDAL_HOME", "CARGO_TARGET_DIR",
+                         "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
                 print(f"{name}={env[name]}")
             return
         command = ["cargo", "build", "--release", "--locked", "--bin", "map", "--target", config["target"]]

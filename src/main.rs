@@ -6,9 +6,10 @@ mod bundled_themes;
 mod config;
 mod dataset_properties;
 mod feature_info;
+#[cfg(test)]
+mod gpu_test_readback;
 mod log_output;
 mod map_camera;
-mod map_readback;
 mod map_renderer;
 mod map_view;
 mod multiband_layer;
@@ -39,17 +40,12 @@ gpui_kit::actions!(app, [Quit]);
 
 // env_logger matches target prefixes, so exclude third-party crates whose
 // names start with an allowed crate name (notably geo_types, geojson and geos).
-const DEFAULT_LOG_FILTER: &str = "off,map=info,geo=info,inf=warn,tiler=warn,maplibre_native=warn,geo_types=off,geojson=off,geos=off";
+const DEFAULT_LOG_FILTER: &str = "off,map=info,geo=info,inf=warn,tiler=warn,mln_=warn,geo_types=off,geojson=off,geos=off";
 
 fn main() {
     logging_builder()
         .parse_env(env_logger::Env::default().default_filter_or(DEFAULT_LOG_FILTER))
         .init();
-
-    if let Err(error) = raster_source::RasterTiles::init() {
-        log::error!("Failed to initialize raster tiling: {error:#}");
-        return;
-    }
 
     let paths = command_line_paths(std::env::args_os().skip(1).map(PathBuf::from));
 
@@ -252,8 +248,8 @@ mod tests {
             ("geo::gdalinterop", Level::Info),
             ("inf", Level::Warn),
             ("tiler::tileio", Level::Warn),
-            ("maplibre_native", Level::Warn),
-            ("maplibre_native::bridge", Level::Warn),
+            ("mln_engine::render", Level::Warn),
+            ("mln_style", Level::Warn),
         ] {
             for level in [Level::Error, Level::Warn, Level::Info, Level::Debug, Level::Trace] {
                 let metadata = log::Metadata::builder().target(target).level(level).build();
@@ -285,7 +281,7 @@ mod tests {
     #[test]
     fn console_logging_off_override_disables_map_and_infra_too() {
         let logger = logging_builder().parse_filters("off").build();
-        for target in ["map", "geo", "inf", "raster_tile", "sqlite", "tiler", "maplibre_native"] {
+        for target in ["map", "geo", "inf", "raster_tile", "sqlite", "tiler", "mln_engine"] {
             let metadata = log::Metadata::builder().target(target).level(Level::Error).build();
             assert!(!logger.enabled(&metadata), "The off override must disable {target}");
         }
@@ -293,11 +289,11 @@ mod tests {
 
     #[test]
     fn console_logging_accepts_module_filters_and_can_be_disabled() {
-        let logger = logging_builder().parse_filters("off,map=debug,maplibre_native=trace").build();
+        let logger = logging_builder().parse_filters("off,map=debug,mln_engine=trace").build();
         for (target, level, enabled) in [
             ("map::map_renderer", Level::Debug, true),
             ("map::map_renderer", Level::Trace, false),
-            ("maplibre_native::bridge", Level::Trace, true),
+            ("mln_engine::render", Level::Trace, true),
             ("wgpu_core", Level::Error, false),
         ] {
             let metadata = log::Metadata::builder().target(target).level(level).build();

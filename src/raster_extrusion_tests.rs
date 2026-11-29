@@ -13,7 +13,7 @@ fn gpu_extrusion_static_opaque_bypass_releases_targets_without_reloading_tiles()
     layer.set_source(Some(source.clone()), 1.0, 1);
 
     let mut parameters = parameters(0.0);
-    parameters.depth_format = 0x30;
+    parameters.depth_format = Some(wgpu::TextureFormat::Depth32Float);
     parameters.projection[10] = -0.000001;
     parameters.projection[14] = 0.8;
     layer.coverage = layer.view_tiles(&parameters, &source, None).iter().map(|tile| tile.canonical()).collect();
@@ -36,7 +36,10 @@ fn gpu_extrusion_static_opaque_bypass_releases_targets_without_reloading_tiles()
         assert_eq!((layer.requests, layer.uploads, layer.generation, layer.cache_bytes), counts);
         assert_eq!(layer.cache.len(), layer.coverage.len());
     }
-    assert_eq!(layer.pipeline.as_ref().unwrap().formats, (0x16, 0x30, false, false));
+    assert_eq!(
+        layer.pipeline.as_ref().unwrap().formats,
+        (wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::TextureFormat::Depth32Float), false, false)
+    );
     layer.previous = Some(PreviousRaster { source, cache: HashMap::new() });
     assert!(layer.needs_compositing(), "Opaque palettes can still fade against missing endpoints");
     paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
@@ -69,53 +72,34 @@ fn cached_globe_layer(device: &wgpu::Device, queue: &wgpu::Queue, source: Arc<Ra
 
 #[test]
 #[ignore = "requires a native graphics device"]
-fn gpu_extrusion_globe_private_depth_releases_composite_without_changing_source_or_tiles() -> Result<()> {
+fn gpu_extrusion_globe_reuses_composite_without_changing_source_or_tiles() -> Result<()> {
     let (_directory, bands) = crate::raster_source::test_support::cog_fixture(1)?;
     let source = bands[0].restyled(ColorMapPreset::Gray, (0.0, 255.0))?.with_extrusion(true, 2.0)?;
     let (device, queue) = device()?;
     let mut layer = cached_globe_layer(&device, &queue, source.clone())?;
     let parameters = globe_composite_parameters(1.0);
     let reference = paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
-    assert!(
-        layer.composite.is_some(),
-        "Without bridge confirmation, opaque globe bars still need the fallback"
-    );
+    let target = layer.composite.as_ref().expect("Opaque globe bars still need offscreen depth").color.clone();
     assert_eq!(reference.get_pixel(28, 28).0, [100, 100, 100, 255]);
     let counts = (layer.requests, layer.uploads, layer.generation, layer.cache.len(), layer.cache_bytes);
 
-    let depth = layer.private_depth(&parameters, [64; 2]).expect("Opaque globe bars request private depth");
-    assert!(layer.composite.is_some(), "Selection alone must preserve the fallback color/composite targets");
-    assert_eq!(
-        layer.private_depth(&parameters, [64; 2]).unwrap(),
-        depth,
-        "An unchanged framebuffer must reuse its depth view"
-    );
+    let image = paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
+    assert_eq!(image, reference);
+    assert_eq!(layer.composite.as_ref().unwrap().color, target);
     assert!(Arc::ptr_eq(layer.source.as_ref().unwrap(), &source));
-    assert_eq!((parameters.private_depth, parameters.depth_format, parameters.depth_test), (false, 0x30, false));
-    let fallback = paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
-    assert_eq!(fallback, reference, "A declined depth request must keep the fallback working");
-    assert!(layer.composite.is_some());
-    let mut private = parameters.clone();
-    private.private_depth = true;
-    let image = paint_depth_with_clear(&device, &queue, 0.0, |pass| layer.render(pass, &private))?;
-    assert_eq!(image, reference, "Direct reversed-depth rendering must preserve opaque colors");
-    assert!(layer.composite.is_none());
     assert_eq!((layer.requests, layer.uploads, layer.generation, layer.cache.len(), layer.cache_bytes), counts);
     Ok(())
 }
 
 #[test]
 #[ignore = "requires a native graphics device"]
-fn gpu_extrusion_globe_private_depth_rejects_opacity_and_outgoing_fades() -> Result<()> {
+fn gpu_extrusion_globe_composite_preserves_opacity_and_outgoing_fades() -> Result<()> {
     let (_directory, bands) = crate::raster_source::test_support::cog_fixture(2)?;
     let source = bands[0].restyled(ColorMapPreset::Gray, (0.0, 255.0))?.with_extrusion(true, 2.0)?;
     let (device, queue) = device()?;
     let mut layer = cached_globe_layer(&device, &queue, source.clone())?;
     let parameters = globe_composite_parameters(1.0);
-    assert!(layer.private_depth(&parameters, [64; 2]).is_some());
     layer.set_source(Some(source.clone()), 0.5, 1);
-    assert!(layer.private_depth(&parameters, [64; 2]).is_none());
-    assert!(layer.private_depth.is_none(), "Transparent rendering must release cached private depth");
     let image = paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
     assert!(layer.composite.is_some());
     assert_eq!(image.get_pixel(28, 28).0, [50, 50, 50, 128]);
@@ -123,39 +107,32 @@ fn gpu_extrusion_globe_private_depth_rejects_opacity_and_outgoing_fades() -> Res
     layer.set_reduce_motion(false);
     layer.set_source(Some(bands[1].with_extrusion(true, 2.0)?), 1.0, 1);
     assert!(layer.previous.is_some());
-    assert!(
-        layer.private_depth(&parameters, [64; 2]).is_none(),
-        "A loading replacement can fade against missing endpoints"
-    );
     let image = paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
     assert!(layer.composite.is_some());
     assert_eq!(image.get_pixel(28, 28).0, [100, 100, 100, 255]);
     layer.fade_started = Some(Instant::now());
-    assert!(
-        layer.private_depth(&parameters, [64; 2]).is_none(),
-        "An active source fade must also stay composited"
-    );
+    paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
+    assert!(layer.composite.is_some(), "An active source fade must also stay composited");
     Ok(())
 }
 
 #[test]
 #[ignore = "requires a native graphics device"]
-fn gpu_extrusion_globe_private_depth_rejects_palette_alpha() -> Result<()> {
+fn gpu_extrusion_globe_composite_preserves_palette_alpha() -> Result<()> {
     let (_directory, bands) = crate::raster_source::test_support::cog_fixture(1)?;
     let source = bands[0].restyled(ColorMapPreset::Gray, (0.0, 255.0))?.with_extrusion(true, 2.0)?;
     let (device, queue) = device()?;
     let mut layer = cached_globe_layer(&device, &queue, source.clone())?;
     let parameters = globe_composite_parameters(1.0);
     paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
-    assert!(layer.private_depth(&parameters, [64; 2]).is_some());
+    assert!(!layer.needs_compositing(), "An opaque palette alone does not require compositing");
     layer.palette_opacity = PaletteOpacity::translucent_for_test();
+    assert!(layer.needs_compositing(), "Palette alpha also requires compositing on Mercator");
     let pipeline = layer.pipeline.as_mut().unwrap();
     pipeline.palette_opaque = [false; 2];
     for palette in &pipeline.palettes {
         write_texture(&queue, palette, &[100, 100, 100, 128].repeat(256), 256, 1, 4);
     }
-    assert!(layer.private_depth(&parameters, [64; 2]).is_none());
-    assert!(layer.private_depth.is_none());
     let image = paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
     assert!(layer.composite.is_some());
     assert_eq!(image.get_pixel(28, 28).0, [50, 50, 50, 128]);
@@ -163,52 +140,12 @@ fn gpu_extrusion_globe_private_depth_rejects_palette_alpha() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires a native graphics device"]
-fn gpu_extrusion_globe_private_depth_tracks_multiband_eligibility_and_releases_when_flat() -> Result<()> {
-    let (_directory, bands) = crate::raster_source::test_support::cog_fixture(2)?;
-    let request = PlaybackRequest::new(bands, 0.0, 1, false, 10.0, true)
-        .with_style(PlaybackStyle::default().with_extrusion(true, 2.0).with_palette(ColorMapPreset::Gray));
-    let (device, queue) = device()?;
-    let mut layer = RasterLayer::new(device, queue)?;
-    let mut parameters = globe_composite_parameters(1.0);
-    for opacity in [1.0, 0.5, 1.0] {
-        layer.set_playback(Some(request.clone()), opacity)?;
-        let before = layer.playback_frame().unwrap();
-        assert_eq!(layer.private_depth(&parameters, [64; 2]).is_some(), opacity == 1.0);
-        assert_eq!(layer.private_depth.is_some(), opacity == 1.0);
-        let after = layer.playback_frame().unwrap();
-        assert_eq!((after.position(), after.revision()), (before.position(), before.revision()));
-    }
-    let original = layer.private_depth.as_ref().unwrap().view.clone();
-    layer.set_pixel_ratio(2.0);
-    let hidpi = layer.private_depth(&parameters, [128; 2]).unwrap();
-    assert_ne!(hidpi, original, "The actual HiDPI attachment size must resize the parent's depth resource");
-    assert_eq!(layer.private_depth(&parameters, [128; 2]).unwrap(), hidpi);
-    parameters.projection_transition = 0.0;
-    assert!(
-        layer.private_depth(&parameters, [128; 2]).is_none(),
-        "The Mercator end of the globe blend must release depth"
-    );
-    assert!(layer.private_depth.is_none());
-    parameters.projection_transition = 0.5;
-    assert_ne!(
-        layer.private_depth(&parameters, [128; 2]).unwrap(),
-        hidpi,
-        "An active globe blend needs a new depth resource"
-    );
-    parameters.globe = false;
-    assert!(layer.private_depth(&parameters, [128; 2]).is_none());
-    assert!(layer.private_depth.is_none());
-    Ok(())
-}
-
-pub(crate) fn globe_composite_parameters(transition: f64) -> WgpuLayerParameters {
+pub(crate) fn globe_composite_parameters(transition: f64) -> RasterFrame {
     let mut parameters = parameters(0.0);
-    parameters.depth_format = 0x30;
+    parameters.depth_format = Some(wgpu::TextureFormat::Depth32Float);
     parameters.globe = true;
     parameters.projection_transition = transition;
-    // Orthographic sphere centered on (0°, 0°), with positive native surface Z
+    // Orthographic sphere centered on (0°, 0°), with positive surface Z
     // away from its exact center. LessEqual against cleared depth 0 rejects it.
     parameters.globe_projection = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0];
     parameters.globe_clipping_plane = [0.0, 0.0, 1.0, 0.0];
@@ -430,7 +367,7 @@ pub(crate) fn paint_depth_with_clear(
         render(&mut pass);
     }
     queue.submit([encoder.finish()]);
-    crate::map_readback::GpuReadback::new(device).read(&color, device, queue)
+    crate::gpu_test_readback::GpuReadback::new(device).read(&color, device, queue)
 }
 
 fn uniform() -> DrawUniform {
@@ -458,7 +395,10 @@ fn uniform() -> DrawUniform {
 #[ignore = "requires a native graphics device"]
 fn gpu_extrusion_omits_nodata_out_of_range_and_transparent_palette_without_occluding() -> Result<()> {
     let (device, queue) = device()?;
-    let pipeline = RasterPipeline::new(&device, (0x16, 0x30, false, false));
+    let pipeline = RasterPipeline::new(
+        &device,
+        (wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::TextureFormat::Depth32Float), false, false),
+    );
     let palette: Vec<u8> = (0..=255).flat_map(|v| [v, v, v, if v == 200 { 0 } else { 255 }]).collect();
     write_texture(&queue, &pipeline.palettes[0], &palette, 256, 1, 4);
     let front = upload_tile(
@@ -506,7 +446,10 @@ fn gpu_extrusion_omits_nodata_out_of_range_and_transparent_palette_without_occlu
 #[ignore = "requires a native graphics device"]
 fn gpu_extrusion_parent_uv_and_outgoing_snapshot_keep_pixel_color_on_walls() -> Result<()> {
     let (device, queue) = device()?;
-    let pipeline = RasterPipeline::new(&device, (0x16, 0x30, false, false));
+    let pipeline = RasterPipeline::new(
+        &device,
+        (wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::TextureFormat::Depth32Float), false, false),
+    );
     let palette: Vec<u8> = (0..=255).flat_map(|v| [v, v, v, 255]).collect();
     for texture in &pipeline.palettes {
         write_texture(&queue, texture, &palette, 256, 1, 4);
@@ -594,7 +537,7 @@ pub(crate) fn top_row(image: &image::RgbaImage) -> Option<u32> {
 }
 
 fn height_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> RasterPipeline {
-    let pipeline = RasterPipeline::new(device, (0x16, 0x30, false, false));
+    let pipeline = RasterPipeline::new(device, (wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::TextureFormat::Depth32Float), false, false));
     let palette: Vec<u8> = (0..=255).flat_map(|v| [v, v, v, 255]).collect();
     for texture in &pipeline.palettes {
         write_texture(queue, texture, &palette, 256, 1, 4);
@@ -736,7 +679,7 @@ fn gpu_extrusion_endpoints_ignore_unused_nodata_and_keep_snapshot_style() -> Res
     let previous: Vec<u8> = (0..=255).flat_map(|v| [0, 255 - v, v, 255]).collect();
     write_texture(&queue, &pipeline.palettes[0], &current, 256, 1, 4);
     write_texture(&queue, &pipeline.palettes[1], &previous, 256, 1, 4);
-    // GpuReadback stores native-host BGRA bytes in RgbaImage; expectations use BGRA.
+    // GpuReadback stores BGRA bytes in RgbaImage; expectations use BGRA.
     for (blend, values, row, color) in [
         (0.0, [f32::NAN, 20.0], 26, [191, 64, 0, 255]),
         (0.0, [15.0, 20.0], 26, [191, 64, 0, 255]),
@@ -804,7 +747,7 @@ fn gpu_extrusion_lighting_preserves_top_colors_and_shades_walls_at_four_azimuths
             ..height_uniform()
         };
         let image = render_heights(&device, &queue, &pipeline, data, [255.0, f32::NAN])?;
-        // Premultiplied BGRA, matching the native-host readback contract.
+        // Premultiplied BGRA, matching the readback contract.
         assert_bar_faces(&image, [16, 32, 48, 64], wall);
     }
     Ok(())

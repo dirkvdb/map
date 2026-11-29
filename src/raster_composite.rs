@@ -3,6 +3,7 @@
 use inf::colormap::{ColorMapDirection, ColorMapPreset, ProcessedColorMap};
 use wgpu::{Device, Queue, RenderPass, TextureFormat, TextureView};
 
+use crate::raster_layer::RasterFrame;
 use crate::raster_tiles::active_globe;
 
 /// CPU palette metadata survives switches between host and offscreen pipelines.
@@ -24,22 +25,6 @@ impl PaletteOpacity {
     }
 }
 
-/// Reusable depth-only target for opaque globe bars drawn into native color.
-/// Unlike the transparency composite, this allocates no color texture.
-pub(crate) struct RasterDepth {
-    pub view: TextureView,
-    size: [u32; 2],
-}
-
-impl RasterDepth {
-    pub(crate) fn prepare(target: Option<Self>, device: &Device, size: [u32; 2]) -> Self {
-        target.filter(|target| target.size == size).unwrap_or_else(|| Self {
-            view: create_target(device, size, TextureFormat::Depth32Float, "Raster private depth"),
-            size,
-        })
-    }
-}
-
 /// Render raster surfaces once offscreen, then apply layer opacity to the visible surface.
 ///
 /// Clear color to transparent and depth to 0.0 for active-globe reversed depth,
@@ -58,33 +43,26 @@ pub(crate) struct RasterComposite {
 }
 
 impl RasterComposite {
-    /// Reuses viewport-sized targets. The native ABI reports logical dimensions.
-    pub(crate) fn prepare(target: Option<Self>, device: &Device, parameters: &maplibre_native::WgpuLayerParameters, pixel_ratio: f32) -> Self {
+    /// Reuses viewport-sized targets. The frame reports logical dimensions.
+    pub(crate) fn prepare(target: Option<Self>, device: &Device, parameters: &RasterFrame, pixel_ratio: f32) -> Self {
         let size = [parameters.width, parameters.height].map(|value| (value * f64::from(pixel_ratio)).round().max(1.0) as u32);
-        let color = maplibre_native::texture_format_from_webgpu(parameters.color_format);
-        // Globe overlays follow native painter's order. Their private depth
-        // resolves bar occlusion; testing it against the separately tessellated
-        // planet would make ground-level surfaces flicker or disappear.
-        let depth = (parameters.depth_format != 0).then(|| (maplibre_native::texture_format_from_webgpu(parameters.depth_format), !active_globe(parameters)));
+        let color = parameters.color_format;
+        // Globe overlays follow painter's order. Offscreen depth resolves bar
+        // occlusion; testing it against the separately tessellated planet would
+        // make ground-level surfaces flicker or disappear.
+        let depth = parameters.depth_format.map(|format| (format, !active_globe(parameters)));
         target
             .filter(|target| target.matches(size, color, depth))
             .unwrap_or_else(|| Self::new(device, size, color, depth))
     }
 
-    /// Submits the shared surface before the native host submits its borrowed pass.
-    pub(crate) fn render_surface(
-        &self,
-        device: &Device,
-        queue: &Queue,
-        parameters: &maplibre_native::WgpuLayerParameters,
-        render: impl FnOnce(&mut RenderPass<'_>, &maplibre_native::WgpuLayerParameters),
-    ) {
+    /// Submits the shared surface before the host submits its borrowed pass.
+    pub(crate) fn render_surface(&self, device: &Device, queue: &Queue, parameters: &RasterFrame, render: impl FnOnce(&mut RenderPass<'_>, &RasterFrame)) {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Raster surface") });
         let mut surface_parameters = parameters.clone();
-        // WebGPU C ABI WGPUTextureFormat_Depth32Float, matching our private depth target.
-        surface_parameters.depth_format = 0x30;
-        // Extrusions always test private depth. Flat fallback draws do not write
-        // depth and must not compare native surface Z against reversed depth.
+        surface_parameters.depth_format = Some(TextureFormat::Depth32Float);
+        // Extrusions always test offscreen depth. Flat fallback draws do not
+        // write depth and must not compare surface Z against reversed depth.
         surface_parameters.depth_test = !active_globe(parameters);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -256,7 +234,7 @@ fn create_pipeline(
         },
         primitive: Default::default(),
         // Match the attachment even when compositing in painter's order. Globe
-        // overlays keep self-occlusion in private depth and leave host depth alone.
+        // overlays resolve self-occlusion offscreen and leave host depth alone.
         depth_stencil: host_depth.map(|(format, test)| wgpu::DepthStencilState {
             format,
             depth_write_enabled: Some(test),

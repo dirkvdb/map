@@ -7,8 +7,8 @@ fn matrix(scale: [f32; 2]) -> [[f32; 4]; 4] {
     [[scale[0], 0.0, 0.0, 0.0], [0.0, scale[1], 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.5, 1.0]]
 }
 
-fn parameters() -> WgpuLayerParameters {
-    WgpuLayerParameters {
+fn parameters() -> RasterFrame {
+    RasterFrame {
         width: VIEWPORT[0],
         height: VIEWPORT[1],
         latitude: 0.0,
@@ -21,10 +21,9 @@ fn parameters() -> WgpuLayerParameters {
         globe_projection: [0.0; 16],
         globe_clipping_plane: [0.0; 4],
         depth_offset: 0.0,
-        color_format: 0,
-        depth_format: 0,
+        color_format: wgpu::TextureFormat::Rgba8Unorm,
+        depth_format: None,
         depth_test: true,
-        private_depth: false,
     }
 }
 

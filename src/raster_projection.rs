@@ -1,8 +1,8 @@
-//! Shared native-compatible globe uniforms and procedural surface draw planning.
+//! Shared globe uniforms and procedural surface draw planning.
 
 use bytemuck::{Pod, Zeroable};
-use maplibre_native::WgpuLayerParameters;
 
+use crate::raster_layer::RasterFrame;
 use crate::raster_tiles::VisibleTile;
 
 /// WGSL-compatible projection data appended to each raster draw uniform.
@@ -13,13 +13,13 @@ pub struct ProjectionUniform {
     pub clipping_plane: [f32; 4],
     /// Normalized Mercator origin XY and size XY, retaining horizontal world wrap.
     pub tile_mercator: [f32; 4],
-    /// Globe transition, native depth offset, grid sections, and enabled flag.
+    /// Globe transition, clip-space depth offset, grid sections, and enabled flag.
     pub parameters: [f32; 4],
 }
 
 impl ProjectionUniform {
-    /// Copies native column-major globe data without changing the Mercator matrix.
-    pub fn new(parameters: &WgpuLayerParameters, tile: VisibleTile) -> Self {
+    /// Copies column-major globe data without changing the Mercator matrix.
+    pub fn new(parameters: &RasterFrame, tile: VisibleTile) -> Self {
         let active = parameters.globe && parameters.projection_transition > 0.0;
         let size = (-f64::from(tile.z)).exp2();
         let sections = if !active {
@@ -62,8 +62,8 @@ impl ProjectionUniform {
 mod tests {
     use super::*;
 
-    fn parameters() -> WgpuLayerParameters {
-        WgpuLayerParameters {
+    fn parameters() -> RasterFrame {
+        RasterFrame {
             width: 512.0,
             height: 512.0,
             latitude: 0.0,
@@ -76,10 +76,9 @@ mod tests {
             globe_projection: std::array::from_fn(|index| index as f64),
             globe_clipping_plane: [0.25, 0.5, 0.75, -0.125],
             depth_offset: 0.001953125,
-            color_format: 0,
-            depth_format: 0,
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            depth_format: None,
             depth_test: false,
-            private_depth: false,
         }
     }
 
@@ -98,7 +97,7 @@ mod tests {
     }
 
     #[test]
-    fn native_matrix_keeps_column_major_order() {
+    fn globe_matrix_keeps_column_major_order() {
         let uniform = ProjectionUniform::new(&parameters(), VisibleTile { z: 2, x: 1, y: 3 });
         assert_eq!(
             uniform.globe_matrix,
@@ -107,7 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn native_clipping_and_depth_offset_are_preserved() {
+    fn clipping_and_depth_offset_are_preserved() {
         let uniform = ProjectionUniform::new(&parameters(), VisibleTile { z: 2, x: 1, y: 3 });
         assert_eq!(
             (uniform.clipping_plane, uniform.parameters),

@@ -1,20 +1,10 @@
 # Packaging
 
-Packaging uses devenv and the static `pkg-mod-*` dependencies from the geo
-overlay. `dist/maplibre-native.nix` builds cacheable MapLibre Native outputs
-from its locked source revision with the wgpu backend and checked patches.
-The derivation merges the core and its bundled internal libraries into
-`lib/libmbgl-core-amalgam.a` using build-host LLVM archive tools for Linux,
-macOS, and MinGW. Rust requires and links that archive through `MLN_NATIVE_BUILD`;
-the prefix metadata declares `library = "mbgl-core-amalgam"`. Split-archive
-prefixes are rejected rather than silently used. WGPU remains Rust-owned, and
-PNG/JPEG/WebP, SQLite, curl, zlib, and libuv remain external dependencies selected
-by `MLN_STATIC_DEPS=1`. This deliberately avoids upstream's full-amalgam merger,
-which requires a separate native WGPU and does not implement MinGW amalgamation.
-Linux and Windows package configs supply their own target-specific `maplibreNativeBuild`
-prefix, replacing the native shell's cached build; macOS requires the shell's
-`MLN_NATIVE_BUILD` and uses the same static overlay dependencies with
-`MLN_STATIC_DEPS=1`.
+Packaging builds the Rust application with Cargo and uses devenv to provide
+static GDAL and its dependencies from the geo overlay, along with platform-specific
+GPUI libraries and distribution tools. Linux and Windows packaging use their own
+target libraries. CMake and the build-host `sqlite3` CLI are available for
+`proj-sys` to build its bundled PROJ when the overlay's version is too old.
 
 - macOS app: `dist/build/devenv/release/bundle/osx/Map.app`
 - macOS DMG: `dist/build/devenv/release/bundle/dmg/Map.dmg`
@@ -24,21 +14,15 @@ prefix, replacing the native shell's cached build; macOS requires the shell's
 All distribution CI jobs install Nix and devenv pinned to `v2.4.0`, and pull from the
 `geo-overlay`, `devenv`, and `cachix` binary caches without pushing. Linux CI
 builds on native x86_64 and ARM64 runners, and local `just appimage` uses the
-same `scripts/package_linux.py` pipeline;
-neither uses mise or vcpkg. A first package build can take significantly longer
-than incremental builds. Windows CI cross-compiles on Ubuntu with the same
+same `scripts/package_linux.py` pipeline. A first package build can take
+significantly longer than incremental builds. Windows CI cross-compiles on Ubuntu with the same
 `scripts/package_windows.py` pipeline as `just exe`, tests resource embedding,
 and uploads `Map-Windows-X64`. Tagged releases include `Map.exe` alongside the
 macOS DMG and Linux AppImage.
 
-**Linux build and loader validation passed locally:** `just appimage` created
-the image, which extracted and resolved its shared libraries in an offline
-Debian/glibc-2.28 container without a Nix store. Full graphical application launch
-and rendering have not yet been validated.
-
-macOS CI retains sccache. AppImage builds explicitly disable Rust compiler
-wrappers and C/C++ compiler launchers; they do not use sccache. Nix binary-cache
-substitution and ordinary incremental Cargo/Ninja builds remain available.
+macOS CI retains sccache. AppImage and Windows cross-builds disable Rust
+compiler wrappers and clear inherited CMake compiler launchers. Nix binary-cache
+substitution and incremental Cargo builds remain available.
 On AArch64, the target-linker adapter removes rustc's
 `--fix-cortex-a53-843419` option because Zig's driver rejects it; these builds do
 not apply that Cortex-A53 erratum workaround. Native host linking is unchanged.
@@ -62,27 +46,19 @@ just dmg
 `just dmg` enters devenv and runs `scripts/package_macos.py`. This single script
 prepares the environment, builds and checks the app, signs it, and creates and
 verifies the DMG. CI uses the same entry point.
-There is no macOS mise or vcpkg toolchain.
 
 The build uses:
 
-- **Devenv:** Rust, cargo-bundle, CMake, Ninja, Python, and the overlay's static
-  third-party libraries and cached MapLibre Native build. Packaging artifacts
-  are isolated under `dist/build/devenv`.
-- **Apple:** the native SDK, C/C++/Swift compilers, linker, signing, and disk-image
+- **Devenv:** Rust, cargo-bundle, Python, and the overlay's static geospatial
+  libraries. Packaging artifacts are isolated under `dist/build/devenv`.
+- **Apple:** the native SDK, C/C++ compilers, linker, signing, and disk-image
   tools. This avoids Nix compiler wrappers injecting Nix-store runtime libraries.
 - **Explicit dependency selection:** isolated pkg-config paths and Rust library
-  search paths select the overlay's archive outputs, including transitive
-  dependencies. MapLibre requires static archives rather than falling back to
-  shared libraries.
+  search paths select the overlay's archives for GDAL and its dependencies.
 
-Two toolchain compatibility settings remain necessary:
-
-- CMake's Python interpreter is pinned to devenv's Python (3.10+), avoiding the
-  older Python found alongside Apple's tools and stale CMake interpreter caches.
-- `CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none` prevents malformed proc-macro
-  dylibs with the local Rust/Apple-linker combination. It changes only build-time
-  dependencies, not the application's release profile.
+`CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none` prevents malformed proc-macro
+dylibs with the Rust/Apple-linker combination. It changes only build-time
+dependencies, not the application's release profile.
 
 The dependency guard runs on both the release binary and `Map.app`. It permits
 only `/usr/lib/` and `/System/Library/` dependencies: Apple's runtime (including
@@ -97,13 +73,7 @@ Cargo dependencies:
 MAP_RUN_NATIVE_TESTS=1 python3 -B -m unittest discover -s scripts/tests
 ```
 
-The app is ad-hoc signed but not Developer ID-signed or notarized. The devenv
-DMG build has completed successfully on Apple Silicon, including dependency
-checks on the release binary and bundled executable, code-signature
-verification, and DMG checksum verification. The executable in a read-only mount
-of the generated DMG was also checked. It links only to Apple system libraries
-and frameworks; it has no non-system dylib
-dependencies. GitHub Actions and Intel macOS builds still require validation.
+The app is ad-hoc signed but not Developer ID-signed or notarized.
 
 ## Local Linux build
 
@@ -115,9 +85,8 @@ just appimage
 
 The architecture is selected from the native host: x86_64 produces
 `Map-x86_64.AppImage`, and aarch64 produces `Map-aarch64.AppImage`. Both use
-the glibc 2.28 baseline, target-specific MapLibre Native amalgams, and pinned
-architecture-specific AppImageKit and static runtime downloads. Cross-architecture
-packaging is not supported.
+the glibc 2.28 baseline and pinned architecture-specific AppImageKit and static
+runtime downloads. Cross-architecture packaging is not supported.
 
 The recipe uses the same command as CI:
 
@@ -141,10 +110,7 @@ GDAL's private `libcurl` dependency so static linking includes curl's transitive
 dependencies and Brotli search paths. These adjustments do not affect ordinary
 development builds.
 
-Compiler wrappers and MLN/CMake launchers are explicitly cleared, including
-Cargo user-config wrappers; no sccache or cache workaround is used. Native
-dependencies use explicit static link mode. MapLibre selects static dependencies
-and the target curl archive instead of a host CMake package. No host development
+Geospatial dependencies use explicit static link mode. No host development
 packages are needed for this pipeline.
 
 After linking, `scripts/appimage_bundle.py` uses linuxdeploy and hash-pinned
@@ -170,41 +136,21 @@ only its relative RPATHs, without `LD_LIBRARY_PATH`. A failed loader check,
 `not found`, or `/nix/store` in the output fails the job. No host development
 packages or Nix store are mounted into the container.
 
-The x86_64 local `just appimage` build and this clean non-Nix **loader/bootstrap test**
-have previously passed. ARM64 end-to-end packaging and loader validation remain
-to be confirmed by a complete native build. The application and bundled libraries meet the glibc 2.28 ELF
-checks; the bootstrap is statically linked. This is not a full graphical launch
-or UI-rendering test, which still requires validation with suitable host GPU
-drivers and an X11 or Wayland session.
+This is not a full graphical launch or UI-rendering test, which requires
+suitable host GPU drivers and an X11 or Wayland session.
 
-### Portable devenv UI builds
+### Portable UI libraries
 
-The repository-local `dist/linux-ui.nix` builds `libxkbcommon`, `libxcb`,
-Wayland, the Vulkan loader, and libglvnd with pkgs-mod's Zig/glibc-2.28
-package set. Its small UI overrides stay in this repository; pkgs-mod is
-unchanged. Build these libraries independently with:
+`dist/linux-ui.nix` provides `libxkbcommon`, `libxcb`, Wayland, the Vulkan loader,
+and libglvnd for the AppImage using pkgs-mod's Zig/glibc-2.28 package set. These
+inputs do not affect ordinary development builds.
 
-```sh
-devenv build outputs.linux-ui
-```
-
-The output contains a named link to each library package. Ordinary development
-builds are unchanged. The UI overrides and runtime dependency selection remain
-in this repository, not in pkgs-mod.
-
-On x86_64 Linux, all five packages built successfully, and the shared libraries
-in those package outputs had no GLIBC symbol requirements newer than 2.28.
-The full application also links using devenv's stock Rust compiler and the
-portable linker. The generated AppImage passed extraction and loader checks
-on glibc 2.28 without a Nix store; graphical rendering remains unvalidated.
-
-
-#### Runtime CA trust
+### Runtime CA trust
 
 Linux libcurl is built with `CURL_CA_BUNDLE=none`, `CURL_CA_PATH=none`, and
 `CURL_CA_FALLBACK=ON`. It uses OpenSSL's standard `SSL_CERT_FILE` and
-`SSL_CERT_DIR` handling, so MapLibre needs no CA patch. GDAL also supports
-`SSL_CERT_FILE`. Certificate-chain and hostname verification remain enabled.
+`SSL_CERT_DIR` handling. GDAL also supports `SSL_CERT_FILE`. Certificate-chain
+and hostname verification remain enabled.
 OpenSSL may also trust certificates from `SSL_CERT_DIR` (or its default CA
 directory); an invalid CA file does not disable verification.
 
@@ -218,20 +164,17 @@ GDAL data directory. These are separate resource mechanisms. The image ships
 built-in GDAL format drivers, not plugins; the launcher leaves plugin policy
 to GDAL rather than configuring a path for plugins we do not package.
 
-An offline glibc-2.28 check loaded the bundled Wayland, EGL, and Vulkan libraries
-without `LD_LIBRARY_PATH`. GDAL from the same package also reprojected an ASCII
-grid to GeoTIFF in that container without external GDAL/PROJ data directories.
-
 The launcher uses an explicit `SSL_CERT_FILE`, or selects a readable standard
 host bundle, falling back to the PEM packaged under
 `usr/share/map/certs/ca-bundle.crt`. For compatibility, a nonempty
-`CURL_CA_BUNDLE` takes precedence and is copied into `SSL_CERT_FILE`, keeping
-GDAL and MapLibre on the same bundle. `SSL_CERT_DIR` is left unchanged.
+`CURL_CA_BUNDLE` takes precedence and is copied into `SSL_CERT_FILE` for GDAL's
+curl requests. `SSL_CERT_DIR` is left unchanged.
 The fallback bundle must be updated with application releases. Ordinary
 devenv builds use the same unmodified pkgs-mod curl and OpenSSL trust handling.
 
-The offline regression tests compile an unpatched libcurl client and exercise
-it against a local HTTPS server, including handle resets and rejection cases:
+The offline CA tests check the libcurl trust settings used by GDAL. They
+exercise an unpatched libcurl client against a local HTTPS server, including
+handle resets and certificate rejection cases:
 
 ```sh
 devenv shell -- env MAP_RUN_NATIVE_TESTS=1 python3 -B -m unittest discover -s scripts/tests -p test_ca_bundle.py -v
@@ -266,7 +209,7 @@ To realize and check the toolchain without compiling Map:
 devenv shell -- python3 scripts/package_windows.py --check
 ```
 
-Cargo/CMake build artifacts are isolated in `dist/build/windows`. The script
+Build artifacts are isolated in `dist/build/windows`. The script
 builds a locked release, checks the resulting x86_64 PE executable for accidental
 MinGW/geospatial DLL imports, and copies it to
 `dist/build/devenv/release/bundle/windows/Map.exe`. The `windows_subsystem`
@@ -275,7 +218,7 @@ comment it out to retain console logs while debugging. Packaging accepts both
 GUI and console executables. Rust and C/C++ compiler
 wrappers are disabled for this distribution build, as for AppImage builds.
 Native build scripts retain their host compilers; target C/C++ compilation,
-resource compilation, bindgen, pkg-config, and linking use MinGW inputs.
+resource compilation, pkg-config, and linking use MinGW inputs.
 
 Every Windows build regenerates `dist/build/windows/map.ico` from `data/icon.png`
 with 16, 32, 48, 64, 128, and 256-pixel images. MinGW's `windres` compiles
@@ -285,11 +228,7 @@ and icon-group resources. The `.ico` and resource object are build artifacts;
 no separate icon file needs to be shipped beside `Map.exe`. The `--check`
 preflight also generates and compiles these resources.
 
-MapLibre continues to use **wgpu**, not EGL or OpenGL. Its checked Windows
-source patch enables MinGW cross-compilation and avoids probing WGL for the
-wgpu backend. All platforms use MapLibre's bundled ICU, not an external ICU
-package. The bundled implementation uses MapLibre's basic number-formatting
-fallback rather than external ICU's locale/currency formatting.
+
 The static MinGW libraries include GDAL, PROJ, curl, and their dependencies;
 Windows system libraries remain dynamic. No GDAL/PROJ data directory is copied.
 The pkgs-mod pin includes the upstream fixes for PROJ's MinGW pkg-config
@@ -299,8 +238,8 @@ selects static libstdc++ with whole-archive retention before other native
 libraries, preventing later unqualified runtime requests from selecting DLL
 import thunks. Unused sections are still garbage-collected. It also resolves
 HDF5's zlib dependency after its consumers.
-GPUI separately uses Windows' system `icuuc.dll` API for jump-list strings
-(Windows 10 version 1703 or later); this is not an external MapLibre ICU build.
+GPUI uses Windows' system `icuuc.dll` API for jump-list strings (Windows 10
+version 1703 or later).
 These distribution settings do not affect native development builds.
 
 GPUI's pinned Windows crates normally require a Windows-hosted FXC compiler for

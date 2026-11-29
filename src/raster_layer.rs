@@ -1,8 +1,6 @@
-//! Shader-colored numeric rasters rendered by a native MapLibre custom layer.
+//! Shader-colored numeric rasters drawn into a borrowed map render pass.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,11 +8,10 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use geo::Tile;
 use inf::colormap::{ColorMapDirection, ColorMapPreset};
-use maplibre_native::{WgpuCustomLayer, WgpuLayerParameters, texture_format_from_webgpu};
 use wgpu::util::DeviceExt;
 
 use crate::multiband_layer::MultibandLayer;
-use crate::raster_composite::{PaletteOpacity, RasterComposite, RasterDepth};
+use crate::raster_composite::{PaletteOpacity, RasterComposite};
 use crate::raster_extrusion_animation::ExtrusionAnimation;
 use crate::raster_playback::{PlaybackFrame, PlaybackRequest};
 use crate::raster_projection::ProjectionUniform;
@@ -23,6 +20,37 @@ use crate::raster_tiles::{MAX_PENDING_TILES, TileWorkers, VisibleTile, active_gl
 
 #[path = "raster_extrusion_geometry.rs"]
 pub(crate) mod geometry;
+
+/// Camera projections and attachment formats for one raster draw.
+#[derive(Clone, Debug)]
+pub(crate) struct RasterFrame {
+    /// Logical viewport width and height in pixels.
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    /// Camera center in degrees, with longitude retaining world wrap.
+    pub(crate) latitude: f64,
+    pub(crate) longitude: f64,
+    pub(crate) zoom: f64,
+    /// Column-major matrix from Mercator world pixels (Z in meters) to clip space.
+    pub(crate) projection: [f64; 16],
+    /// Maps normalized Mercator XY to clip space for surface rendering.
+    pub(crate) mercator_projection: [f64; 16],
+    pub(crate) globe: bool,
+    /// Blend from Mercator (0) to globe (1).
+    pub(crate) projection_transition: f64,
+    /// Column-major matrix from the unit sphere to clip space.
+    pub(crate) globe_projection: [f64; 16],
+    /// The sphere is behind the horizon where dot(sphere, xyz) + w is negative.
+    pub(crate) globe_clipping_plane: [f64; 4],
+    /// Offset in clip-space depth, subtracted from globe surface Z.
+    pub(crate) depth_offset: f64,
+    pub(crate) color_format: wgpu::TextureFormat,
+    pub(crate) depth_format: Option<wgpu::TextureFormat>,
+    /// Whether flat draws test the host depth attachment.
+    pub(crate) depth_test: bool,
+}
+
+pub(crate) type RasterPipelineFormats = (wgpu::TextureFormat, Option<wgpu::TextureFormat>, bool, bool);
 
 const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CACHE_TILES: usize = 256;
@@ -91,7 +119,7 @@ struct DrawTile {
 }
 
 struct RasterPipeline {
-    formats: (u32, u32, bool, bool),
+    formats: RasterPipelineFormats,
     pipeline: wgpu::RenderPipeline,
     extrusion_pipeline: wgpu::RenderPipeline,
     extrusion_indices: wgpu::Buffer,
@@ -128,7 +156,6 @@ pub struct RasterLayer {
     opacity: f32,
     pixel_ratio: f32,
     composite: Option<RasterComposite>,
-    private_depth: Option<RasterDepth>,
     compositing: bool,
     palette_opacity: PaletteOpacity,
     generation: u64,
@@ -165,7 +192,6 @@ impl RasterLayer {
             opacity: 1.0,
             pixel_ratio: 1.0,
             composite: None,
-            private_depth: None,
             compositing: false,
             palette_opacity: PaletteOpacity::default(),
             generation: 0,
@@ -339,11 +365,6 @@ impl RasterLayer {
         (self.requests, self.uploads)
     }
 
-    #[cfg(test)]
-    pub fn pending_fallback_count(&self) -> usize {
-        self.pending.iter().filter(|tile| !self.coverage.contains(tile)).count()
-    }
-
     fn request(&mut self, tile: Tile) {
         if self.cache.contains_key(&tile) || self.pending.contains(&tile) || self.pending.len() >= MAX_PENDING_TILES {
             return;
@@ -369,27 +390,7 @@ impl RasterLayer {
         }
     }
 
-    fn private_depth(&mut self, parameters: &WgpuLayerParameters, size: [u32; 2]) -> Option<wgpu::TextureView> {
-        let now = Instant::now();
-        self.extrusion_animation.advance(now);
-        self.finish_fade(now);
-        let opaque = if let Some(layer) = &mut self.multiband {
-            layer.can_draw_direct(parameters)
-        } else {
-            self.source
-                .as_ref()
-                .is_some_and(|source| self.extrusion_animation.height(effective_height(source)) > 0.0)
-                && !self.needs_compositing()
-        };
-        if !active_globe(parameters) || !opaque {
-            self.private_depth = None;
-            return None;
-        }
-        self.private_depth = Some(RasterDepth::prepare(self.private_depth.take(), &self.device, size));
-        self.private_depth.as_ref().map(|target| target.view.clone())
-    }
-
-    fn render(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &WgpuLayerParameters) {
+    pub(crate) fn render(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame) {
         if let Some(layer) = &mut self.multiband {
             self.composite = None;
             layer.render_scaled(pass, parameters, self.pixel_ratio);
@@ -403,7 +404,7 @@ impl RasterLayer {
             .as_ref()
             .is_some_and(|source| self.extrusion_animation.height(effective_height(source)) > 0.0)
             || self.previous.as_ref().is_some_and(|previous| effective_height(&previous.source) > 0.0);
-        if parameters.private_depth || !extruded || (parameters.depth_format != 0 && !active_globe(parameters) && !self.needs_compositing()) {
+        if !extruded || (parameters.depth_format.is_some() && !active_globe(parameters) && !self.needs_compositing()) {
             self.composite = None;
             self.render_content(pass, parameters, now);
             self.draw_debug_tiles(pass, parameters);
@@ -430,7 +431,7 @@ impl RasterLayer {
             .is_some_and(|source| !self.palette_opacity.is_opaque(source.palette(), source.color_map_direction()))
     }
 
-    fn render_content(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &WgpuLayerParameters, now: Instant) {
+    fn render_content(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame, now: Instant) {
         let Some(source) = self.source.clone() else { return };
         self.frame += 1;
         self.prepare_pipeline(parameters);
@@ -460,7 +461,7 @@ impl RasterLayer {
         self.evict();
     }
 
-    fn view_tiles(&self, parameters: &WgpuLayerParameters, source: &RasterSource, previous: Option<&RasterSource>) -> Vec<VisibleTile> {
+    fn view_tiles(&self, parameters: &RasterFrame, source: &RasterSource, previous: Option<&RasterSource>) -> Vec<VisibleTile> {
         let height = self.extrusion_animation.maximum_height(effective_height(source));
         let previous_bounds = previous.map_or((source, height), |source| (source, effective_height(source)));
         let sources = [(source, height), previous_bounds];
@@ -472,7 +473,7 @@ impl RasterLayer {
         }
     }
 
-    fn draw_tiles(&self, parameters: &WgpuLayerParameters, source: &RasterSource, visible: &[VisibleTile], blend: f32) -> Vec<VisibleTile> {
+    fn draw_tiles(&self, parameters: &RasterFrame, source: &RasterSource, visible: &[VisibleTile], blend: f32) -> Vec<VisibleTile> {
         let height = self.extrusion_animation.height(effective_height(source));
         let previous = self
             .previous
@@ -518,7 +519,7 @@ impl RasterLayer {
         }
     }
 
-    fn prepare_pipeline(&mut self, parameters: &WgpuLayerParameters) {
+    fn prepare_pipeline(&mut self, parameters: &RasterFrame) {
         let formats = (
             parameters.color_format,
             parameters.depth_format,
@@ -569,14 +570,7 @@ impl RasterLayer {
         }
     }
 
-    fn draw_visible_tiles(
-        &mut self,
-        pass: &mut wgpu::RenderPass<'_>,
-        parameters: &WgpuLayerParameters,
-        source: &RasterSource,
-        visible: &[VisibleTile],
-        blend: f32,
-    ) {
+    fn draw_visible_tiles(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame, source: &RasterSource, visible: &[VisibleTile], blend: f32) {
         let Some(pipeline) = &mut self.pipeline else { return };
         let previous_source = self.previous.as_ref().map_or(source, |previous| &previous.source);
         for (ix, source) in [source, previous_source].into_iter().enumerate() {
@@ -596,14 +590,7 @@ impl RasterLayer {
         }
     }
 
-    fn draw_visible_tile(
-        &mut self,
-        pass: &mut wgpu::RenderPass<'_>,
-        parameters: &WgpuLayerParameters,
-        source: &RasterSource,
-        visible_tile: VisibleTile,
-        blend: f32,
-    ) {
+    fn draw_visible_tile(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame, source: &RasterSource, visible_tile: VisibleTile, blend: f32) {
         let (opaque, opacity) = (self.opaque_draw(blend), self.draw_opacity());
         let current_height = self.extrusion_animation.height(effective_height(source));
         let previous_height = self.previous.as_ref().map_or(current_height, |previous| effective_height(&previous.source));
@@ -681,7 +668,7 @@ impl RasterLayer {
         draw_pixels(pass, extrusion, geometry, &pipeline.extrusion_indices, projection);
     }
 
-    fn draw_debug_tiles(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &WgpuLayerParameters) {
+    fn draw_debug_tiles(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame) {
         if self.debug
             && let Some(pipeline) = &mut self.pipeline
         {
@@ -724,41 +711,6 @@ impl RasterLayer {
     }
 }
 
-/// MapLibre owns this host; the renderer retains the shared state to apply
-/// style updates and pump completed tile jobs without rebuilding the layer.
-pub struct RasterLayerHost(Rc<RefCell<RasterLayer>>);
-
-impl RasterLayerHost {
-    pub fn new(layer: Rc<RefCell<RasterLayer>>) -> Self {
-        Self(layer)
-    }
-}
-
-impl WgpuCustomLayer for RasterLayerHost {
-    fn private_depth(&mut self, parameters: &WgpuLayerParameters, size: [u32; 2]) -> Option<wgpu::TextureView> {
-        self.0.borrow_mut().private_depth(parameters, size)
-    }
-
-    fn render(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &WgpuLayerParameters) {
-        self.0.borrow_mut().render(pass, parameters);
-    }
-
-    fn deinitialize(&mut self) {
-        let mut layer = self.0.borrow_mut();
-        layer.pipeline = None;
-        layer.composite = None;
-        layer.private_depth = None;
-        layer.draws.clear();
-        layer.displayed.clear();
-        layer.cache.clear();
-        layer.cache_bytes = 0;
-        layer.previous = None;
-        layer.fade_started = None;
-        layer.queued = None;
-        layer.extrusion_animation = ExtrusionAnimation::default();
-    }
-}
-
 fn retained_zoom_tiles(displayed: &mut Vec<VisibleTile>, target: Vec<VisibleTile>, ready: bool) -> Vec<VisibleTile> {
     let same_zoom = displayed.first().map(|tile| tile.z) == target.first().map(|tile| tile.z);
     if displayed.is_empty() || target.is_empty() || same_zoom || ready {
@@ -770,7 +722,7 @@ fn retained_zoom_tiles(displayed: &mut Vec<VisibleTile>, target: Vec<VisibleTile
 }
 
 impl RasterPipeline {
-    fn new(device: &wgpu::Device, formats: (u32, u32, bool, bool)) -> Self {
+    fn new(device: &wgpu::Device, formats: RasterPipelineFormats) -> Self {
         let texture_binding = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -878,7 +830,7 @@ fn palette_key(source: &RasterSource) -> (ColorMapPreset, ColorMapDirection) {
     (source.palette(), source.color_map_direction())
 }
 
-fn create_pipeline(device: &wgpu::Device, formats: (u32, u32, bool, bool), layout: &wgpu::BindGroupLayout, fragment: &str) -> wgpu::RenderPipeline {
+fn create_pipeline(device: &wgpu::Device, formats: RasterPipelineFormats, layout: &wgpu::BindGroupLayout, fragment: &str) -> wgpu::RenderPipeline {
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("Numeric raster layout"),
         bind_group_layouts: &[Some(layout)],
@@ -920,11 +872,11 @@ fn create_pipeline(device: &wgpu::Device, formats: (u32, u32, bool, bool), layou
             cull_mode: extruded.then_some(wgpu::Face::Back),
             ..Default::default()
         },
-        depth_stencil: (formats.1 != 0).then(|| wgpu::DepthStencilState {
-            format: texture_format_from_webgpu(formats.1),
+        depth_stencil: formats.1.map(|format| wgpu::DepthStencilState {
+            format,
             depth_write_enabled: Some(extruded),
             // Keep the first surface on depth ties; farther walls must not
-            // overwrite tops after quantization in native depth attachments.
+            // overwrite tops after quantization in host depth attachments.
             depth_compare: Some(match (extruded, formats.3, formats.2 && fragment == "fragment") {
                 (true, true, _) => wgpu::CompareFunction::Greater,
                 (true, false, _) => wgpu::CompareFunction::Less,
@@ -940,7 +892,7 @@ fn create_pipeline(device: &wgpu::Device, formats: (u32, u32, bool, bool), layou
             entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: texture_format_from_webgpu(formats.0),
+                format: formats.0,
                 blend: Some(if extruded {
                     wgpu::BlendState::REPLACE
                 } else {
@@ -1027,7 +979,7 @@ fn extrusion_grid(current: Option<[u32; 2]>, uv: [f32; 4], previous: Option<[u32
     })
 }
 
-pub(crate) fn extrusion_uniform(parameters: &WgpuLayerParameters, source: &RasterSource, grid: [u32; 2], height: f32) -> [f32; 4] {
+pub(crate) fn extrusion_uniform(parameters: &RasterFrame, source: &RasterSource, grid: [u32; 2], height: f32) -> [f32; 4] {
     [
         grid[0] as f32,
         grid[1] as f32,

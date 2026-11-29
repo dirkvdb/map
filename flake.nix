@@ -42,12 +42,7 @@
           cargo = rustToolchain;
           rustc = rustToolchain;
         };
-        maplibreNative = import ./dist/maplibre-native.nix { inherit pkgs; };
-        # MapLibre probes libuv.pc; the static overlay provides libuv-static.pc.
-        libuvPkgConfig = pkgs.runCommand "map-libuv-pkgconfig" { } ''
-          mkdir -p $out/lib/pkgconfig
-          ln -s ${pkgs.lib.getDev pkgs.pkg-mod-libuv}/lib/pkgconfig/libuv-static.pc $out/lib/pkgconfig/libuv.pc
-        '';
+
         linuxRuntimeDeps = with pkgs; [
           fontconfig
           libxcb
@@ -58,7 +53,7 @@
         ];
       in
       {
-        packages.maplibre-native = maplibreNative;
+
         packages.default = rustPlatform.buildRustPackage {
           pname = "map";
           version = (fromTOML (builtins.readFile ./Cargo.toml)).package.version;
@@ -73,44 +68,21 @@
 
           nativeBuildInputs = [
             pkgs.pkg-config
-
-            pkgs.python3
-            pkgs.llvmPackages.clang
+            # Required when proj-sys builds its bundled PROJ.
+            pkgs.cmake
+            (pkgs.lib.getBin pkgs.sqlite)
           ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.makeWrapper
             pkgs.imagemagick
           ];
-          buildInputs =
-            with pkgs;
-            [
-              pkg-mod-gdal
-              pkg-mod-proj
-              pkg-mod-curl
-              pkg-mod-libwebp
-              pkg-mod-libpng
-              pkg-mod-libjpeg
-              pkg-mod-sqlite
-              pkg-mod-openssl
-              pkg-mod-zlib-compat
-              fontconfig.dev
-              vulkan-headers
-            ]
-            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
-              [
-                pkgs.pkg-mod-libuv
-                libuvPkgConfig
-              ]
-              ++ linuxRuntimeDeps
-            )
-            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk_15 ];
+          buildInputs = [
+            pkgs.pkg-mod-gdal
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxRuntimeDeps
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk_15 ];
 
-          MLN_NATIVE_BUILD = "${maplibreNative}";
-          MLN_STATIC_DEPS = "1";
-          WEBGPU_SHIM_HEADER = "${maplibreNative.webgpuHeader}";
-          LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-          CC = "${pkgs.llvmPackages.clang}/bin/clang";
-          CXX = "${pkgs.llvmPackages.clang}/bin/clang++";
+          dontUseCmakeConfigure = true;
 
           nativeCheckInputs = [ pkgs.cacert ];
           preCheck = ''

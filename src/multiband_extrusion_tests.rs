@@ -1,7 +1,9 @@
 use std::time::Duration;
 
+use wgpu::TextureFormat::{Depth32Float, Rgba8Unorm};
+
 use super::*;
-use crate::raster_layer::extrusion_tests::{globe_composite_parameters, paint_depth, paint_depth_with_clear, sample_tile};
+use crate::raster_layer::extrusion_tests::{globe_composite_parameters, paint_depth, sample_tile};
 use crate::raster_source::NumericTile;
 use crate::raster_tiles::test_support::device;
 
@@ -44,7 +46,7 @@ fn gpu_extrusion_opaque_bypass_releases_composite_without_reloading_raw_tiles() 
     tests::load_until_idle(&mut layer)?;
     paint_playback_depth(&mut layer)?;
     assert!(layer.composite.is_none(), "The first opaque frame must bypass offscreen targets");
-    assert_eq!(layer.pipeline.as_ref().unwrap().formats, (0x16, 0x30, false, false));
+    assert_eq!(layer.pipeline.as_ref().unwrap().formats, (Rgba8Unorm, Some(Depth32Float), false, false));
     let counts = (layer.requests, layer.uploads, layer.generation, layer.cache.len(), layer.cache_bytes);
     for opacity in [0.5, 1.0] {
         layer.set_playback(request.clone(), opacity);
@@ -76,7 +78,7 @@ fn cached_globe_playback(device: &wgpu::Device, queue: &wgpu::Queue, request: Pl
 
 #[test]
 #[ignore = "requires a native graphics device"]
-fn gpu_extrusion_globe_private_depth_releases_composite_without_changing_playback_or_tiles() -> Result<()> {
+fn gpu_extrusion_globe_reuses_composite_without_changing_playback_or_tiles() -> Result<()> {
     let (_directory, bands) = tiles::cog_fixture(2)?;
     let request = tests::request(&bands, 0.0, 1).with_style(
         PlaybackStyle::default()
@@ -86,21 +88,19 @@ fn gpu_extrusion_globe_private_depth_releases_composite_without_changing_playbac
     );
     let (device, queue) = device()?;
     let mut layer = cached_globe_playback(&device, &queue, request.clone())?;
-    let mut parameters = globe_composite_parameters(1.0);
+    let parameters = globe_composite_parameters(1.0);
     let reference = paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
-    assert!(layer.composite.is_some(), "Native parameters must keep the fallback even when opaque");
-    // The south wall keeps its 0.32 illumination in the direct pass.
+    let target = layer.composite.as_ref().expect("Opaque globe bars still need offscreen depth").color.clone();
+    // The south wall keeps its 0.32 illumination in the composite.
     assert_eq!(reference.get_pixel(28, 28).0, [26, 26, 26, 255]);
     let counts = (layer.requests, layer.uploads, layer.generation, layer.cache.len(), layer.cache_bytes);
     let frame = layer.playback_frame().unwrap();
-    assert!(layer.can_draw_direct(&parameters));
     assert!(layer.request.as_ref().unwrap().shares_bands(&request));
     assert_eq!(layer.request.as_ref().unwrap().style().extrusion(), request.style().extrusion());
 
-    parameters.private_depth = true;
-    let image = paint_depth_with_clear(&device, &queue, 0.0, |pass| layer.render_scaled(pass, &parameters, 1.0))?;
-    assert!(layer.composite.is_none());
+    let image = paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
     assert_eq!(image, reference);
+    assert_eq!(layer.composite.as_ref().unwrap().color, target);
     assert_eq!((layer.requests, layer.uploads, layer.generation, layer.cache.len(), layer.cache_bytes), counts);
     let after = layer.playback_frame().unwrap();
     assert_eq!((after.position(), after.revision()), (frame.position(), frame.revision()));
@@ -109,7 +109,7 @@ fn gpu_extrusion_globe_private_depth_releases_composite_without_changing_playbac
 
 #[test]
 #[ignore = "requires a native graphics device"]
-fn gpu_extrusion_globe_private_depth_rejects_alpha_and_playing_interpolation() -> Result<()> {
+fn gpu_extrusion_globe_composite_preserves_opacity_and_playback_interpolation() -> Result<()> {
     let (_directory, bands) = tiles::cog_fixture(2)?;
     let request = tests::request(&bands, 0.0, 1).with_style(
         PlaybackStyle::default()
@@ -122,23 +122,20 @@ fn gpu_extrusion_globe_private_depth_rejects_alpha_and_playing_interpolation() -
     let parameters = globe_composite_parameters(1.0);
     for (revision, (opacity, position, expected)) in (2..).zip([(0.5, 0.0, [13, 13, 13, 128]), (1.0, 0.5, [38, 38, 38, 255])]) {
         layer.set_playback(request.clone().with_controls(position, revision, false, 10.0), opacity);
-        assert!(!layer.can_draw_direct(&parameters));
         let image = paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
         assert!(layer.composite.is_some());
         assert_eq!(image.get_pixel(28, 28).0, expected);
     }
     layer.set_playback(request.with_controls(0.0, 4, true, 10.0), 1.0);
-    assert!(
-        !layer.can_draw_direct(&parameters),
-        "Playing interpolated data may fade nodata even at integer positions"
-    );
-    assert!(layer.request.as_ref().unwrap().is_playing(), "Depth selection must not pause playback");
+    paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
+    assert!(layer.composite.is_some());
+    assert!(layer.request.as_ref().unwrap().is_playing(), "Compositing must not pause playback");
     Ok(())
 }
 
 #[test]
 #[ignore = "requires a native graphics device"]
-fn gpu_extrusion_globe_private_depth_rejects_multiband_palette_alpha() -> Result<()> {
+fn gpu_extrusion_globe_composite_preserves_multiband_palette_alpha() -> Result<()> {
     let (_directory, bands) = tiles::cog_fixture(2)?;
     let request = tests::request(&bands, 0.0, 1).with_style(
         PlaybackStyle::default()
@@ -147,11 +144,12 @@ fn gpu_extrusion_globe_private_depth_rejects_multiband_palette_alpha() -> Result
             .with_range((0.0, 255.0))?,
     );
     let (device, queue) = device()?;
-    let mut layer = cached_globe_playback(&device, &queue, request)?;
+    let mut layer = cached_globe_playback(&device, &queue, request.clone())?;
     let parameters = globe_composite_parameters(1.0);
     paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
-    assert!(layer.can_draw_direct(&parameters));
+    assert!(!layer.needs_compositing(&request), "An opaque palette alone does not require compositing");
     layer.palette_opacity = PaletteOpacity::translucent_for_test();
+    assert!(layer.needs_compositing(&request), "Palette alpha also requires compositing on Mercator");
     let pipeline = layer.pipeline.as_mut().unwrap();
     pipeline.palette_opaque = false;
     queue.write_texture(
@@ -168,7 +166,6 @@ fn gpu_extrusion_globe_private_depth_rejects_multiband_palette_alpha() -> Result
             depth_or_array_layers: 1,
         },
     );
-    assert!(!layer.can_draw_direct(&parameters));
     let image = paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
     assert!(layer.composite.is_some());
     assert_eq!(image.get_pixel(28, 28).0, [13, 13, 13, 128]);
@@ -227,18 +224,10 @@ fn gpu_extrusion_interpolation_and_manual_fades_keep_compositing() -> Result<()>
     let request = tests::request(&bands, 0.5, 1).with_style(PlaybackStyle::default().with_extrusion(true, 2.0).with_palette(ColorMapPreset::Gray));
     layer.set_playback(request.clone(), 1.0);
     tests::load_until_idle(&mut layer)?;
-    assert!(
-        !layer.can_draw_direct(&globe_composite_parameters(1.0)),
-        "Paused interpolation must retain compositing"
-    );
     paint_playback_depth(&mut layer)?;
     assert!(layer.composite.is_some());
     layer.set_playback(request.with_controls(1.0, 2, false, 10.0), 1.0);
     assert!(layer.band_fade.is_some());
-    assert!(
-        !layer.can_draw_direct(&globe_composite_parameters(1.0)),
-        "Manual band fades must retain compositing"
-    );
     paint_playback_depth(&mut layer)?;
     assert!(layer.composite.is_some());
     Ok(())
@@ -264,10 +253,6 @@ fn gpu_extrusion_retained_interpolation_and_fades_keep_compositing() -> Result<(
             fade_from,
         });
         assert!(layer.needs_compositing(&request));
-        assert!(
-            !layer.can_draw_direct(&globe_composite_parameters(1.0)),
-            "Retained interpolation/fades must not request private depth"
-        );
         paint_playback_depth(&mut layer)?;
         assert!(layer.composite.is_some());
     }
@@ -276,7 +261,7 @@ fn gpu_extrusion_retained_interpolation_and_fades_keep_compositing() -> Result<(
 
 fn paint_playback_depth(layer: &mut MultibandLayer) -> Result<()> {
     let mut parameters = tests::parameters();
-    parameters.depth_format = 0x30;
+    parameters.depth_format = Some(Depth32Float);
     parameters.projection[10] = -0.000001;
     parameters.projection[14] = 0.8;
     paint_depth(&layer.device.clone(), &layer.queue.clone(), |pass| layer.render(pass, &parameters))?;
@@ -352,7 +337,7 @@ fn gpu_extrusion_playback_toggle_honors_reduced_motion_and_clearing() -> Result<
 #[ignore = "requires a native graphics device"]
 fn gpu_extrusion_multiband_interpolates_values_and_omits_invalid_bars() -> Result<()> {
     let (device, queue) = device()?;
-    let mut pipeline = MultibandPipeline::new(&device, (0x16, 0x30, false, false));
+    let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
     let bands = vec![
         Some(NumericTile {
@@ -411,9 +396,9 @@ fn gpu_extrusion_playback_style_keeps_raw_cache_and_clock() -> Result<()> {
     assert!(base.shares_bands(&averaged));
     assert_eq!(averaged.revision(), revision);
     layer.set_playback(averaged, 1.0);
-    // Render with a physical Z scale and depth attachment, like the native host.
+    // Render with a physical Z scale and depth attachment, like the host.
     let mut parameters = tests::parameters();
-    parameters.depth_format = 0x30;
+    parameters.depth_format = Some(Depth32Float);
     parameters.projection[10] = -0.000001;
     parameters.projection[14] = 0.8;
     paint_depth(&layer.device.clone(), &layer.queue.clone(), |pass| layer.render(pass, &parameters))?;
@@ -482,7 +467,7 @@ fn render_bands(
 fn gpu_extrusion_multiband_height_normalizes_interpolated_scaled_values_and_ranges() -> Result<()> {
     use crate::raster_layer::extrusion_tests::top_row;
     let (device, queue) = device()?;
-    let mut pipeline = MultibandPipeline::new(&device, (0x16, 0x30, false, false));
+    let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
     // The unequal ranges distinguish normalize-after-interpolation from blending
     // normalized endpoint heights. Colors and projected heights must agree.
@@ -515,7 +500,7 @@ fn gpu_extrusion_multiband_height_normalizes_interpolated_scaled_values_and_rang
 fn gpu_extrusion_multiband_height_respects_masks_clamping_and_zero_maximum() -> Result<()> {
     use crate::raster_layer::extrusion_tests::top_row;
     let (device, queue) = device()?;
-    let mut pipeline = MultibandPipeline::new(&device, (0x16, 0x30, false, false));
+    let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
     for (values, row) in [([f32::NAN, 10.0], Some(18)), ([5.0, f32::NAN], Some(30)), ([f32::NAN; 2], None)] {
         let image = render_heights(&device, &queue, &pipeline, height_uniform(), values)?;
@@ -541,7 +526,7 @@ fn gpu_extrusion_multiband_height_respects_masks_clamping_and_zero_maximum() -> 
 fn gpu_extrusion_multiband_endpoints_use_only_the_selected_bands_style_and_validity() -> Result<()> {
     use crate::raster_layer::extrusion_tests::top_row;
     let (device, queue) = device()?;
-    let mut pipeline = MultibandPipeline::new(&device, (0x16, 0x30, false, false));
+    let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
     for (blend, values, row, color) in [(0.0, [5.0, f32::NAN], 24, 64), (1.0, [f32::NAN, 15.0], 20, 96)] {
         let mut data = height_uniform();
@@ -565,14 +550,14 @@ fn gpu_extrusion_multiband_endpoints_use_only_the_selected_bands_style_and_valid
 fn gpu_extrusion_multiband_lighting_shades_compass_walls_and_preserves_premultiplied_alpha() -> Result<()> {
     use crate::raster_layer::extrusion_tests::{assert_bar_faces, rotated_height_matrix, write_solid_palette};
     let (device, queue) = device()?;
-    let pipeline = MultibandPipeline::new(&device, (0x16, 0x30, false, false));
+    let pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     write_solid_palette(&queue, &pipeline.palette, [192, 128, 64, 128]);
     for (azimuth, wall) in ["south", "east", "north", "west"].into_iter().enumerate() {
         let mut data = height_uniform();
         data.matrix = rotated_height_matrix(azimuth);
         data.parameters = [1.0, 0.5, 64.0, 0.0];
         let image = render_heights(&device, &queue, &pipeline, data, [f32::NAN, 20.0])?;
-        // Premultiplied BGRA, matching the native-host readback contract.
+        // Premultiplied BGRA, matching the readback contract.
         assert_bar_faces(&image, [16, 32, 48, 64], wall);
     }
     Ok(())
@@ -583,7 +568,7 @@ fn gpu_extrusion_multiband_lighting_shades_compass_walls_and_preserves_premultip
 fn gpu_extrusion_multiband_lod_preserves_interpolated_heights_and_edge_cells() -> Result<()> {
     use crate::raster_layer::extrusion_tests::top_row;
     let (device, queue) = device()?;
-    let mut pipeline = MultibandPipeline::new(&device, (0x16, 0x30, false, false));
+    let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
     let mut data = height_uniform();
     data.extrusion[0] = 5.0;
@@ -619,7 +604,7 @@ fn gpu_extrusion_multiband_retained_ancestors_do_not_cap_request_detail() -> Res
     };
     layer.cache.insert(root, CachedWindow { texture: None, used: 0 });
     assert_eq!(layer.view_tiles(&p, &request, &bands[0]), target);
-    let pipeline = MultibandPipeline::new(&layer.device, (0x16, 0, false, false));
+    let pipeline = MultibandPipeline::new(&layer.device, (Rgba8Unorm, None, false, false));
     let draw = pipeline.draw_tile(&layer.device, [None; 3], [None; 3]);
     layer.retained = Some(RetainedFrame {
         draws: std::collections::HashMap::from([(VisibleTile { z: 0, x: 0, y: 0 }, draw)]),
@@ -639,7 +624,7 @@ fn gpu_extrusion_multiband_retained_ancestors_do_not_cap_request_detail() -> Res
 #[ignore = "requires a native graphics device"]
 fn gpu_extrusion_multiband_zero_height_matches_flat_with_masked_endpoints_and_blends() -> Result<()> {
     let (device, queue) = device()?;
-    let mut pipeline = MultibandPipeline::new(&device, (0x16, 0x30, false, false));
+    let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
     for (values, alphas) in [
         ([5.0, 10.0], [255, 255, 255]),
@@ -666,7 +651,7 @@ fn gpu_extrusion_multiband_zero_height_matches_flat_with_masked_endpoints_and_bl
 fn gpu_extrusion_multiband_averaging_uses_raw_mean_before_endpoint_clamping() -> Result<()> {
     use crate::raster_layer::extrusion_tests::top_row;
     let (device, queue) = device()?;
-    let mut pipeline = MultibandPipeline::new(&device, (0x16, 0x30, false, false));
+    let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
     for (values, mean, row) in [([-100.0, 0.0, 0.0, 100.0], 0.0, 32), ([0.0, 0.0, 0.0, 100.0], 25.0, 28)] {
         for (blend, clamp) in [(0.0, 0), (0.0, 1), (1.0, 0), (1.0, 1)] {
@@ -688,7 +673,7 @@ fn gpu_extrusion_multiband_averaging_uses_raw_mean_before_endpoint_clamping() ->
 fn gpu_extrusion_multiband_averaging_styles_unequal_endpoint_counts_before_value_interpolation() -> Result<()> {
     use crate::raster_layer::extrusion_tests::top_row;
     let (device, queue) = device()?;
-    let mut pipeline = MultibandPipeline::new(&device, (0x16, 0x30, false, false));
+    let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     // A nonlinear palette distinguishes one lookup after value interpolation from blended colors.
     pipeline.update_palette(&queue, (ColorMapPreset::Blues, ColorMapDirection::Regular));
     for (current, next, means, row) in [
@@ -716,7 +701,7 @@ fn gpu_extrusion_multiband_averaging_styles_unequal_endpoint_counts_before_value
 fn gpu_extrusion_multiband_averaging_flags_select_current_and_next_means_independently() -> Result<()> {
     use crate::raster_layer::extrusion_tests::top_row;
     let (device, queue) = device()?;
-    let mut pipeline = MultibandPipeline::new(&device, (0x16, 0x30, false, false));
+    let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
     for (flags, samples, rows) in [
         (0, [10.0, 20.0], [16, 16, 16]),
@@ -749,7 +734,7 @@ fn gpu_extrusion_multiband_averaging_flags_select_current_and_next_means_indepen
 #[ignore = "requires a native graphics device"]
 fn gpu_extrusion_multiband_averaging_fades_only_missing_endpoints_and_omits_all_nodata() -> Result<()> {
     let (device, queue) = device()?;
-    let mut pipeline = MultibandPipeline::new(&device, (0x16, 0x30, false, false));
+    let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
     let partial = [50.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
     let missing = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
@@ -779,7 +764,7 @@ fn gpu_extrusion_multiband_averaging_fades_only_missing_endpoints_and_omits_all_
 fn gpu_extrusion_multiband_averaging_covers_odd_logical_grid_edges_once() -> Result<()> {
     use crate::raster_layer::extrusion_tests::odd_averaging_values;
     let (device, queue) = device()?;
-    let mut pipeline = MultibandPipeline::new(&device, (0x16, 0x30, false, false));
+    let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
     let (values, means) = odd_averaging_values();
     // Window uploads are square; the 5x3 logical grid samples rows 0, 2 and 4.
@@ -813,7 +798,7 @@ fn gpu_extrusion_multiband_averaging_covers_odd_logical_grid_edges_once() -> Res
 #[ignore = "requires a native graphics device"]
 fn gpu_extrusion_multiband_averaging_flags_leave_flat_sampling_unchanged() -> Result<()> {
     let (device, queue) = device()?;
-    let mut pipeline = MultibandPipeline::new(&device, (0x16, 0x30, false, false));
+    let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
     let mut data = averaging_uniform();
     data.parameters[0] = 0.25;

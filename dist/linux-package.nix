@@ -21,23 +21,7 @@ let
     .${arch};
   ui = import ./linux-ui.nix { inherit inputs pkgs lib; };
   targetPkgs = ui.uiPkgs;
-  maplibreNative = import ./maplibre-native.nix { pkgs = targetPkgs; };
-  nativeLibraries = lib.closePropagation (
-    with targetPkgs;
-    [
-      pkg-mod-gdal
-      pkg-mod-proj
-      pkg-mod-curl
-      pkg-mod-libwebp
-      pkg-mod-libpng
-      pkg-mod-libjpeg
-      pkg-mod-sqlite
-      pkg-mod-openssl
-      pkg-mod-zlib-compat
-
-      pkg-mod-libuv
-    ]
-  );
+  geoLibraries = lib.closePropagation [ targetPkgs.pkg-mod-gdal ];
   # Zig outputs use SONAMEs without Nix RUNPATHs, so these dependencies are not
   # automatically retained by the Nix reference closure.
   uiLibraries =
@@ -47,15 +31,14 @@ let
       libxau
       libxdmcp
     ]);
-  libraries = nativeLibraries ++ uiLibraries;
+  libraries = geoLibraries ++ uiLibraries;
   libraryPath = lib.makeLibraryPath (
     map (package: package // { outputSpecified = false; }) libraries
   );
-  # MapLibre probes the standard libuv name. GDAL's flattened curl flags omit
-  # Brotli's search directory, so retain curl's own static dependency metadata.
+  # GDAL's flattened curl flags omit Brotli's search directory, so retain
+  # curl's own static dependency metadata.
   packagePkgConfig = pkgs.runCommand "map-release-pkgconfig" { } ''
     mkdir -p "$out/lib/pkgconfig"
-    ln -s ${lib.getDev targetPkgs.pkg-mod-libuv}/lib/pkgconfig/libuv-static.pc "$out/lib/pkgconfig/libuv.pc"
     cp ${lib.getDev targetPkgs.pkg-mod-gdal}/lib/pkgconfig/gdal.pc "$out/lib/pkgconfig/gdal.pc"
     chmod u+w "$out/lib/pkgconfig/gdal.pc"
     printf '\nRequires.private: libcurl\n' >> "$out/lib/pkgconfig/gdal.pc"
@@ -97,7 +80,6 @@ assert lib.assertMsg (
 pkgs.writeText "map-linux-package.json" (
   builtins.toJSON {
     target = targetPkgs.stdenv.hostPlatform.rust.rustcTarget;
-    maplibreNativeBuild = "${maplibreNative}";
     inherit arch;
     glibc = "2.28";
     hostCc = "${hostLinker}";
@@ -112,10 +94,6 @@ pkgs.writeText "map-linux-package.json" (
     );
     inherit libraryPath;
     includePaths = map (package: "${lib.getDev package}/include") libraries;
-    cmakePrefixPath = lib.concatStringsSep ":" (
-      map (package: "${lib.getDev package}") libraries
-      ++ map (package: "${lib.getLib (package // { outputSpecified = false; })}") libraries
-    );
 
     gdal = "${targetPkgs.pkg-mod-gdal}";
     caBundle = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";

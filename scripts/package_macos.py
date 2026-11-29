@@ -8,15 +8,13 @@ import plistlib
 import re
 import shlex
 import subprocess
-import sys
+
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-STATIC_PACKAGES = ("libpng", "libjpeg", "libwebp", "libcurl", "sqlite3", "zlib", "gdal")
 SETUP_VARIABLES = (
-    "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "GDAL_HOME", "MLN_NATIVE_BUILD", "MLN_STATIC_DEPS",
-    "CARGO_TARGET_DIR", "CC", "CXX", "SDKROOT",
+    "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "GDAL_HOME", "CARGO_TARGET_DIR", "CC", "CXX", "SDKROOT",
 )
 DEPENDENCY = re.compile(
     r"[ \t]+(.+?) \(compatibility version [0-9]+(?:\.[0-9]+)*, "
@@ -35,10 +33,7 @@ def capture(command, env, root):
 def package_environment(environ, root):
     if platform.system() != "Darwin":
         raise ValueError("macOS packaging requires Darwin")
-    if sys.version_info < (3, 10):
-        raise ValueError("macOS packaging requires Python 3.10 or newer; use devenv's Python")
-    required = ("MAP_PACKAGE_PKG_CONFIG_PATH", "MAP_PACKAGE_GDAL_HOME", "MAP_PACKAGE_LIBRARY_PATH",
-                "MLN_NATIVE_BUILD")
+    required = ("MAP_PACKAGE_PKG_CONFIG_PATH", "MAP_PACKAGE_GDAL_HOME", "MAP_PACKAGE_LIBRARY_PATH")
     missing = [name for name in required if not environ.get(name, "").strip()]
     if missing:
         raise ValueError("Missing devenv configuration: " + ", ".join(missing) + "; run just dmg")
@@ -51,14 +46,17 @@ def package_environment(environ, root):
         "PKG_CONFIG_ALL_STATIC": "1",
         "GDAL_HOME": env["MAP_PACKAGE_GDAL_HOME"],
         "GDAL_STATIC": "1",
-        # Match the static overlay dependencies used by the shell's cached build.
-        "MLN_STATIC_DEPS": "1",
+
         "CARGO_TARGET_DIR": str(root / "dist/build/devenv"),
-        # Apple's tool directories contain an older Python unsuitable for WebGPU generation.
-        "MLN_CMAKE_PYTHON_EXECUTABLE": str(Path(sys.executable).resolve()),
+
         # Stripped release proc-macros fail to load with this Rust/Apple linker combination.
         "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP": "none",
     })
+    configure_apple_toolchain(env, root)
+    return env
+
+
+def configure_apple_toolchain(env, root):
     native_env = env.copy()
     native_env.pop("DEVELOPER_DIR", None)
     native_env.pop("SDKROOT", None)
@@ -87,6 +85,10 @@ def package_environment(environ, root):
     if len(hosts) != 1 or hosts[0] not in ("aarch64-apple-darwin", "x86_64-apple-darwin"):
         raise ValueError(f"rustc -vV returned an unsupported or missing macOS host: {version!r}")
     env["CARGO_TARGET_" + hosts[0].upper().replace("-", "_") + "_LINKER"] = env["CC"]
+    configure_rustflags(env, native_linker)
+
+
+def configure_rustflags(env, native_linker):
     if "CARGO_ENCODED_RUSTFLAGS" in env:
         flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f") if env["CARGO_ENCODED_RUSTFLAGS"] else []
     else:
@@ -95,7 +97,6 @@ def package_environment(environ, root):
     flags.append(f"-Clink-arg=-fuse-ld={native_linker}")
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
     env.pop("RUSTFLAGS", None)
-    return env
 
 
 def check_environment(env, root):
@@ -104,7 +105,7 @@ def check_environment(env, root):
     for name in sorted(env):
         if name.startswith("CARGO_TARGET_") and name.endswith("_LINKER"):
             print(f"{name}={env[name]}")
-    command = ["pkg-config", "--static", "--libs", *STATIC_PACKAGES]
+    command = ["pkg-config", "--static", "--libs", "gdal"]
     print(f"{' '.join(command)}:\n{capture(command, env, root)}")
 
 

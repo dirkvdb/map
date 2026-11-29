@@ -26,7 +26,7 @@ fn raster_globe_sphere(uv: vec2<f32>, height: f32) -> vec3<f32> {
     let pi = 3.141592653589793;
     let mercator = draw.projection.tile_mercator.xy + uv * draw.projection.tile_mercator.zw;
     let longitude = mercator.x * (2.0 * pi) + pi;
-    // Match native's half-angle form, retaining float32 precision at the equator.
+    // Use the half-angle form to retain float32 precision at the equator.
     let t = exp(pi - mercator.y * (2.0 * pi));
     let t2 = t * t;
     let cos_latitude = 2.0 * t / (t2 + 1.0);
@@ -56,7 +56,7 @@ fn project_volume(uv: vec2<f32>, height: f32) -> vec4<f32> {
     var position = globe;
     let transition = draw.projection.parameters.x;
     if transition <= 0.999 { position = mix(flat, globe, transition); }
-    // Private reversed depth (1/W, clear 0, Greater) avoids independent globe Z/W
+    // Offscreen reversed depth (1/W, clear 0, Greater) avoids independent globe Z/W
     // rounding and forward-depth quantization choosing distant walls over tops.
     // Encode after blending, with a near distance of 1 and no finite far plane.
     position.z = 1.0;
@@ -70,7 +70,7 @@ fn globe_horizon(uv: vec2<f32>, height: f32) -> f32 {
 }
 
 fn globe_hidden(horizon: f32) -> bool {
-    // Raster volumes use private depth to avoid fighting the native planet mesh.
+    // Raster volumes use offscreen depth to avoid fighting the planet mesh.
     // Never hard-clip the horizon during the homogeneous Mercator/globe blend.
     return raster_projection_active() && draw.projection.parameters.x > 0.999 && horizon < 0.0;
 }

@@ -1,3 +1,6 @@
+use anyhow::ensure;
+use image::RgbaImage;
+
 use super::*;
 
 fn image() -> Arc<RenderImage> {
@@ -56,7 +59,7 @@ fn request_reset_drops_the_old_image_and_requires_a_current_request_readback() {
 }
 
 #[test]
-fn native_activity_after_idle_requires_another_idle_transition() {
+fn render_activity_after_idle_requires_another_idle_transition() {
     let mut progress = FrameProgress::default();
     progress.update(Some(image()), true);
     assert!(progress.update(None, false).is_none());
@@ -76,7 +79,7 @@ fn receive_frame(frames: &async_channel::Receiver<MapFrame>, deadline: Instant) 
 }
 
 fn open_dense_point_fixture(path: &std::path::Path) -> Result<Arc<VectorSource>> {
-    // Enough native GeoJSON indexing/tile work to expose the early background
+    // Enough GeoJSON indexing/tile work to expose the early background
     // frame, with bounded local geometry entirely inside the fitted viewport.
     let features: Vec<_> = (0..62_500)
         .map(|index| {
@@ -137,49 +140,6 @@ fn local_worker_keeps_background_only_vector_frames_unsettled_and_delivers_settl
     Ok(())
 }
 
-#[test]
-#[ignore = "requires a wgpu-compatible graphics device; local style, no network"]
-fn settled_native_map_ignores_expired_deadline_but_pending_work_still_times_out() -> Result<()> {
-    let viewport = Viewport {
-        width: NonZeroU32::new(32).unwrap(),
-        height: NonZeroU32::new(24).unwrap(),
-        scale: 1.0,
-    };
-    let mut map = NativeMap::with_style(viewport, Some(tests::DARK_STYLE))?;
-    map.render(MapRequest {
-        viewport,
-        camera: MapCamera::default(),
-    })?;
-    assert!(map.is_settled());
-    // Test deadline handling after real native settlement, not the number of
-    // callback/render turns needed to get there. Freeze callbacks so tick cannot
-    // race the explicit pending-work flags below.
-    map.renderer.map_observer().set_did_become_idle_callback(|| {});
-    map.renderer.set_render_requested_callback(|| {});
-    let deadline = Instant::now();
-    map.deadline = deadline;
-    assert!(map.poll_frame()?.is_none());
-    assert!(map.is_settled());
-    assert_eq!(map.deadline, deadline, "Idle polling must not extend the deadline");
-
-    map.idle.set(false);
-    assert_eq!(
-        map.poll_frame().err().context("Stalled work must time out")?.to_string(),
-        "Map rendering timed out"
-    );
-    assert_eq!(map.deadline, deadline, "Stalled work must not extend the deadline");
-    // Native idle must not exempt a still-pending repaint from the deadline.
-    map.idle.set(true);
-    map.needs_frame.set(true);
-    assert_eq!(
-        map.poll_frame().err().context("Pending repaint must time out")?.to_string(),
-        "Map rendering timed out"
-    );
-    assert!(map.needs_frame.get(), "Expired work must fail before rendering");
-    assert_eq!(map.deadline, deadline, "Pending repaint must not extend the deadline");
-    Ok(())
-}
-
 fn assert_readiness_transition(frames: &async_channel::Receiver<MapFrame>, source_id: u64, background: &RenderImage, deadline: Instant) -> Result<()> {
     let mut saw_background_only = false;
     loop {
@@ -196,7 +156,7 @@ fn assert_readiness_transition(frames: &async_channel::Receiver<MapFrame>, sourc
         if frame.settled {
             assert!(saw_background_only, "Fixture must exercise an early background-only frame");
             assert!(!background_only, "The settled frame must contain actual geometry pixels, not just a source ID");
-            // Coalescing may hide the last unsettled image, and native may render
+            // Coalescing may hide the last unsettled image, and the worker may render
             // a new settled image. Shared-Arc idle-only completion is unit-tested.
             break;
         }

@@ -12,7 +12,7 @@ fn orientations() -> impl Iterator<Item = (f64, f64)> {
 // Assemble the native W row from a unit forward vector and a known eye scale.
 // The synthetic eye sits 1.5 viewport heights along the pitched camera ray;
 // its unwrapped Mercator Y can lie well beyond the center's latitude range.
-fn native_parameters(zoom: f64, latitude: f64, pitch: f64, bearing: f64) -> (WgpuLayerParameters, f64, f64) {
+fn native_parameters(zoom: f64, latitude: f64, pitch: f64, bearing: f64) -> (RasterFrame, f64, f64) {
     let mut p = parameters(zoom);
     p.latitude = latitude;
     p.width = 800.0;

@@ -16,16 +16,16 @@ import package_windows as packaging
 
 CONFIG = {
     "target": packaging.TARGET,
-    "maplibreNativeBuild": "/nix/store/mingw-maplibre-native",
+
     "cc": "/mingw/bin/gcc", "cxx": "/mingw/bin/g++",
     "ar": "/mingw/bin/ar", "rc": "/mingw/bin/windres",
     "objdump": "/mingw/bin/objdump", "magick": "/tools/bin/magick",
     "toolPath": "/rust/bin:/mingw/bin",
-    "pkgConfigPath": "/mingw/gdal/lib/pkgconfig:/mingw/libuv/lib/pkgconfig",
+    "pkgConfigPath": "/mingw/gdal/lib/pkgconfig:/mingw/curl/lib/pkgconfig",
     "libraryPath": "/mingw/gdal/lib:/mingw/curl/lib",
-    "cmakePrefixPath": "/mingw/gdal:/mingw/libuv",
-    "bindgenArgs": "--target=x86_64-w64-windows-gnu -isystem /mingw/include",
-    "cflags": "-DCURL_STATICLIB -isystem/mingw/mcfgthread/include",
+
+
+    "cflags": "-isystem/mingw/mcfgthread/include",
     "gdal": "/mingw/gdal", "gpuiWindows": "/patched/gpui-windows",
     "gpuiPreWindows": "/patched/gpui-pre-windows",
 }
@@ -48,10 +48,10 @@ class PackageEnvironmentTests(unittest.TestCase):
 
     def test_native_flags_and_dependency_overrides_cannot_leak(self):
         removed = ("NIX_CFLAGS_COMPILE", "NIX_LDFLAGS", "LIBRARY_PATH", "CFLAGS",
-                   "BINDGEN_EXTRA_CLANG_ARGS", "VCPKG_ROOT", "CMAKE_TOOLCHAIN_FILE",
+                   "VCPKG_ROOT", "CMAKE_TOOLCHAIN_FILE",
                    "PKG_CONFIG_SYSROOT_DIR", "TARGET_PKG_CONFIG_LIBDIR", "CARGO_BUILD_TARGET")
         inherited = dict.fromkeys(removed, "/host/should-not-leak")
-        inherited.update({"HOME": "/home/map", "MLN_LOCAL_REPOSITORY": "/source/maplibre-native"})
+        inherited["HOME"] = "/home/map"
         original = inherited.copy()
         env = packaging.package_environment(CONFIG, inherited, ROOT)
         self.assertEqual(inherited, original)
@@ -60,16 +60,9 @@ class PackageEnvironmentTests(unittest.TestCase):
         self.assertEqual(env[f"PKG_CONFIG_LIBDIR_{packaging.TARGET_KEY}"], CONFIG["pkgConfigPath"])
         self.assertEqual(env["PKG_CONFIG_ALL_STATIC"], "1")
         self.assertEqual(env["GDAL_STATIC"], "1")
-        self.assertEqual(env["MLN_STATIC_DEPS"], "1")
-        self.assertEqual(env["MLN_LOCAL_REPOSITORY"], inherited["MLN_LOCAL_REPOSITORY"])
-        self.assertEqual(env[f"BINDGEN_EXTRA_CLANG_ARGS_{packaging.TARGET_KEY}"], CONFIG["bindgenArgs"])
+        self.assertEqual(env["HOME"], inherited["HOME"])
 
-    def test_cached_maplibre_build_replaces_host_prefix_without_mutating_caller(self):
-        inherited = {"MLN_NATIVE_BUILD": "/nix/store/host-maplibre-native"}
-        env = packaging.package_environment(CONFIG, inherited, ROOT)
-        self.assertEqual(env["MLN_NATIVE_BUILD"], CONFIG["maplibreNativeBuild"])
-        self.assertEqual(env["MLN_STATIC_DEPS"], "1")
-        self.assertEqual(inherited, {"MLN_NATIVE_BUILD": "/nix/store/host-maplibre-native"})
+
 
     def test_host_pkg_config_is_separate_from_windows_dependencies(self):
         env = packaging.package_environment(CONFIG, {
@@ -91,12 +84,12 @@ class PackageEnvironmentTests(unittest.TestCase):
 
     def test_wrappers_disabled_and_static_link_flags_selected(self):
         env = packaging.package_environment(CONFIG, {
-            "RUSTC_WRAPPER": "sccache", "MLN_CMAKE_CXX_LAUNCHER": "sccache",
+            "RUSTC_WRAPPER": "sccache", "CMAKE_CXX_COMPILER_LAUNCHER": "sccache",
             "PATH": "/tools/sccache/bin:/usr/bin", "RUSTFLAGS": "-Cdebuginfo=1",
         }, ROOT)
         self.assertEqual(env["RUSTC_WRAPPER"], "")
         self.assertEqual(env["RUSTC_WORKSPACE_WRAPPER"], "")
-        self.assertEqual(env["MLN_CMAKE_CXX_LAUNCHER"], "")
+        self.assertNotIn("CMAKE_CXX_COMPILER_LAUNCHER", env)
         self.assertNotIn("sccache", env["PATH"])
         flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
         self.assertIn("-Cdebuginfo=1", flags)
@@ -115,13 +108,6 @@ class PackageEnvironmentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported Windows target"):
             packaging.package_environment({**CONFIG, "target": "other"}, {}, ROOT)
 
-    def test_cached_maplibre_configuration_rejects_empty_or_non_string_values(self):
-        for value in ("", None, 0, [], {}):
-            with self.subTest(value=value):
-                with patch.object(packaging, "tool_environment") as tools:
-                    with self.assertRaisesRegex(ValueError, "Missing Windows package configuration: maplibreNativeBuild"):
-                        packaging.package_environment({**CONFIG, "maplibreNativeBuild": value}, {}, ROOT)
-                tools.assert_not_called()
 
     def test_non_linux_hosts_fail_before_loading_tools(self):
         with patch.object(packaging.platform, "system", return_value="Darwin"):
@@ -148,24 +134,20 @@ class BuildTests(unittest.TestCase):
         self.assertIn("profile.release.package.gpui-pre-windows.debug-assertions=true", command)
         self.assertIn("profile.release.package.gpui-fast-windows.debug-assertions=true", command)
 
-    def test_toolchain_uses_windows_not_egl_or_gl(self):
+    def test_preflight_requires_static_gdal_and_tool_files(self):
         with tempfile.TemporaryDirectory(prefix="Map Project ") as directory:
             root = Path(directory)
             config = {**CONFIG, "gdal": str(root / "gdal")}
+            with self.assertRaisesRegex(ValueError, "MinGW GDAL static archive is missing"):
+                packaging.check_build_inputs(config)
             (root / "gdal/lib").mkdir(parents=True)
             (root / "gdal/lib/libgdal.a").touch()
             for name in ("cc", "cxx", "ar", "rc", "objdump", "magick"):
                 config[name] = str(root / name)
+                with self.assertRaisesRegex(ValueError, f"MinGW tool is missing: .*{name}"):
+                    packaging.check_build_inputs(config)
                 Path(config[name]).touch()
-            env = packaging.package_environment(config, {}, root)
-            packaging.prepare_build(config, env)
-            toolchain = (root / "dist/build/windows/toolchain.cmake").read_text()
-            self.assertIn("set(CMAKE_SYSTEM_NAME Windows)", toolchain)
-            self.assertIn('set(CMAKE_C_COMPILER "' + config["cc"] + '")', toolchain)
-            self.assertIn("CMAKE_RC_COMPILER", toolchain)
-            self.assertIn('set(ENV{PKG_CONFIG_LIBDIR} "' + CONFIG["pkgConfigPath"] + '")', toolchain)
-            self.assertNotIn("EGL", toolchain)
-            self.assertNotIn("OpenGL", toolchain)
+            packaging.check_build_inputs(config)
 
     def test_only_valid_static_windows_binary_is_copied(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -260,7 +242,7 @@ class NativeIconTests(unittest.TestCase):
         self.assertTrue(any((Path(path) / "libpthread.a").is_file()
                             for path in config["libraryPath"].split(":")))
 
-    def test_distribution_gpui_disables_optional_directx_debugging(self):
+    def test_distribution_gpui_embeds_shaders_without_optional_directx_debugging(self):
         config = packaging.load_config(packaging.PROJECT_ROOT, packaging.tool_environment(os.environ))
         for name in ("gpuiWindows", "gpuiPreWindows"):
             with self.subTest(crate=name):
@@ -269,6 +251,10 @@ class NativeIconTests(unittest.TestCase):
                 self.assertIn("false", probe)
                 self.assertNotIn("DXGIGetDebugInterface1", source)
                 self.assertNotIn("Failed to get DXGI debug interface", source)
+                renderer = (Path(config[name]) / "src/directx_renderer.rs").read_text()
+                self.assertIn("include_str!", renderer)
+                self.assertIn("D3DCOMPILE_OPTIMIZATION_LEVEL3", renderer)
+                self.assertNotIn("D3DCompileFromFile", renderer)
 
     def test_source_icon_is_embedded_in_a_real_windows_executable(self):
         config = packaging.load_config(packaging.PROJECT_ROOT, packaging.tool_environment(os.environ))

@@ -1,15 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, Weak};
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use gdal::Metadata as _;
 use geo::{AnyDenseArray, Array, RasterScale, Tile};
 use inf::Legend;
 use inf::colormap::{ColorMap, ColorMapDirection, ColorMapPreset, ProcessedColorMap};
-use maplibre_native::file_source::{ErrorReason, FileSource, FileSourceType, RequestHandle, ResourceRequest, Responder, Response, register_file_source};
 use raster_tile::RasterTileIO;
 use serde_json::{Value, json};
 use tiler::tileproviderfactory::TileProviderOptions;
@@ -20,7 +18,6 @@ pub(crate) const EXTRUSION_HEIGHT_FACTOR: f32 = 10.0;
 pub(crate) const MAX_EXTRUSION_HEIGHT: f32 = 20.0;
 pub(crate) const DEFAULT_EXTRUSION_HEIGHT: f32 = MAX_EXTRUSION_HEIGHT / 2.0;
 const MAX_RANGE_SAMPLE_BANDS: usize = 8;
-const URL_PREFIX: &str = "raster://";
 static NEXT_STYLE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
@@ -395,11 +392,10 @@ impl RasterSource {
             .collect()
     }
 
-    pub fn source_json(&self, dpi: u8) -> Value {
-        let dpi = if self.metadata.supports_dpi_ratio { dpi.clamp(1, 4) } else { 1 };
+    pub fn source_json(&self, tile_template: &str) -> Value {
         json!({
             "type": "raster",
-            "tiles": [format!("{URL_PREFIX}{}/{{z}}/{{x}}/{{y}}@{dpi}.png", self.metadata.id)],
+            "tiles": [tile_template],
             "tileSize": self.metadata.tile_size.unwrap_or(TILE_SIZE),
             "scheme": self.metadata.scheme,
             "minzoom": if self.metadata.band_nr.is_some() { 0 } else { self.metadata.min_zoom.clamp(0, 22) },
@@ -415,14 +411,13 @@ impl RasterSource {
         })
     }
 
-    fn tile(&self, address: TileAddress) -> Result<Response> {
+    /// Encoded image tile bytes, or an empty buffer for missing coverage.
+    pub(crate) fn image_tile(&self, tile: Tile, dpi: u8) -> Result<Vec<u8>> {
         let metadata = &self.metadata;
-        ensure!(!self.is_numeric(), "Numeric rasters are rendered by the custom layer");
-        // This protocol serves image-only MBTiles. Numeric data never goes
-        // through PNG encoding or MapLibre's image decoder.
+        ensure!(!self.is_numeric(), "Expected an image raster");
         let request = TileRequest {
-            tile: address.tile,
-            dpi_ratio: address.dpi,
+            tile,
+            dpi_ratio: dpi,
             tile_size: metadata.tile_size.unwrap_or(TILE_SIZE),
             tile_format: metadata.tile_format,
         };
@@ -431,11 +426,7 @@ impl RasterSource {
             matches!(data.format, TileFormat::Png | TileFormat::Jpeg) || data.data.is_empty(),
             "The raster provider returned a non-image tile"
         );
-        Ok(if data.data.is_empty() {
-            Response::no_content()
-        } else {
-            Response::data(data.data).with_expires(SystemTime::now() + Duration::from_secs(3600))
-        })
+        Ok(data.data)
     }
 }
 
@@ -1137,144 +1128,6 @@ fn display_range(min: f32, max: f32) -> (f32, f32) {
     }
 }
 
-#[derive(Debug)]
-struct TileAddress {
-    source: u64,
-    tile: Tile,
-    dpi: u8,
-}
-
-impl TileAddress {
-    fn parse(url: &str) -> Result<Self> {
-        let Some(path) = url.strip_prefix(URL_PREFIX).and_then(|path| path.strip_suffix(".png")) else {
-            bail!("Invalid raster tile URL")
-        };
-        let parts: Vec<_> = path.split('/').collect();
-        ensure!(parts.len() == 4, "Invalid raster tile path");
-        let (y, dpi) = parts[3].split_once('@').context("Missing raster tile DPI")?;
-        let source = parts[0].parse()?;
-        let z: i32 = parts[1].parse()?;
-        ensure!((0..=22).contains(&z), "Invalid raster tile zoom");
-        let tile = Tile {
-            z,
-            x: parts[2].parse()?,
-            y: y.parse()?,
-        };
-        ensure!(
-            (0..(1 << z)).contains(&tile.x) && (0..(1 << z)).contains(&tile.y),
-            "Invalid raster tile coordinate"
-        );
-        let dpi = dpi.parse()?;
-        ensure!((1..=4).contains(&dpi), "Invalid raster tile DPI");
-        Ok(Self { source, tile, dpi })
-    }
-}
-
-type Sources = Arc<RwLock<HashMap<tiler::LayerId, Weak<RasterSource>>>>;
-struct TileJob {
-    url: String,
-    responder: Responder,
-    cancelled: Arc<AtomicBool>,
-}
-
-/// Process-wide protocol adapter. Only raster:// requests are intercepted;
-/// MapLibre's normal network source still handles the vector basemap.
-pub struct RasterTiles {
-    sources: Sources,
-}
-
-impl RasterTiles {
-    pub fn init() -> Result<&'static Self> {
-        static SERVICE: OnceLock<Result<RasterTiles, String>> = OnceLock::new();
-        SERVICE
-            .get_or_init(|| Self::start().map_err(|error| format!("{error:#}")))
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!(error.clone()))
-    }
-
-    fn start() -> Result<Self> {
-        let sources: Sources = Arc::default();
-        let (jobs, receiver) = async_channel::bounded::<TileJob>(128);
-        // Bound expensive GDAL work, and skip cancelled queued jobs when the
-        // camera moves. GDAL datasets are opened per tile, never shared.
-        for worker in 0..2 {
-            let receiver = receiver.clone();
-            let sources = sources.clone();
-            std::thread::Builder::new()
-                .name(format!("raster-tiles-{worker}"))
-                .spawn(move || run_tile_worker(receiver, sources))?;
-        }
-        register_file_source(FileSourceType::Asset, RasterFileSource { jobs });
-        Ok(Self { sources })
-    }
-
-    pub fn register(&self, source: &Arc<RasterSource>) -> Result<()> {
-        let mut sources = self.sources.write().map_err(|_| anyhow::anyhow!("Raster registry lock poisoned"))?;
-        sources.retain(|_, source| source.strong_count() > 0);
-        sources.insert(source.metadata.id, Arc::downgrade(source));
-        Ok(())
-    }
-}
-
-fn run_tile_worker(receiver: async_channel::Receiver<TileJob>, sources: Sources) {
-    while let Ok(job) = receiver.recv_blocking() {
-        if job.cancelled.load(Ordering::Relaxed) {
-            continue;
-        }
-        let response = tile_response(&sources, &job.url);
-        job.responder.complete(response);
-    }
-}
-
-fn tile_response(sources: &Sources, url: &str) -> Response {
-    let result = (|| -> Result<Response> {
-        let address = TileAddress::parse(url)?;
-        let source = sources
-            .read()
-            .map_err(|_| anyhow::anyhow!("Raster registry lock poisoned"))?
-            .get(&address.source.into())
-            .and_then(Weak::upgrade);
-        match source {
-            Some(source) => source.tile(address).inspect_err(|error| {
-                let _ = source.errors.try_send(format!("Couldn’t render raster tiles: {error:#}"));
-            }),
-            None => Ok(Response::no_content()),
-        }
-    })();
-    result.unwrap_or_else(|error| {
-        log::error!("Raster tile {url} failed: {error:#}");
-        Response::error(ErrorReason::Other, format!("{error:#}"))
-    })
-}
-
-struct RasterFileSource {
-    jobs: async_channel::Sender<TileJob>,
-}
-
-impl FileSource for RasterFileSource {
-    fn can_request(&self, request: &ResourceRequest) -> bool {
-        request.url.starts_with(URL_PREFIX)
-    }
-
-    fn request(&self, request: ResourceRequest, responder: Responder) -> RequestHandle {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        if let Err(error) = self.jobs.try_send(TileJob {
-            url: request.url,
-            responder,
-            cancelled: cancelled.clone(),
-        }) {
-            error
-                .into_inner()
-                .responder
-                .complete(Response::error(ErrorReason::Other, "Raster tile queue is full or stopped"));
-            return RequestHandle::Done;
-        }
-        RequestHandle::pending(move || {
-            cancelled.store(true, Ordering::Relaxed);
-        })
-    }
-}
-
 #[cfg(test)]
 #[path = "raster_source_loading_tests.rs"]
 mod loading_tests;
@@ -1283,26 +1136,7 @@ mod loading_tests;
 mod tests {
     use super::*;
 
-    #[test]
-    fn tile_urls_validate_coordinates_and_dpi() {
-        let address = TileAddress::parse("raster://42/9/264/171@2.png").unwrap();
-        assert_eq!(
-            (address.source, address.tile.z, address.tile.x, address.tile.y, address.dpi),
-            (42, 9, 264, 171, 2)
-        );
-        for url in [
-            "file:///etc/passwd",
-            "raster://1/23/0/0@1.png",
-            "raster://1/0/1/0@1.png",
-            "raster://1/1/-1/0@1.png",
-            "raster://1/0/0/0@0.png",
-            "raster://1/0/0/0@9.png",
-            "raster://1/0/0/0.png",
-            "raster://1/0/0/0@1.png/extra",
-        ] {
-            assert!(TileAddress::parse(url).is_err(), "Accepted {url}");
-        }
-    }
+    const TILE_TEMPLATE: &str = "map-raster://1/{z}/{x}/{y}.png";
 
     #[test]
     fn constant_and_missing_statistics_have_usable_ranges() {
@@ -1681,7 +1515,7 @@ mod tests {
             assert!(Arc::ptr_eq(&source.metadata, &snapshot.metadata));
             assert_eq!(source.metadata().id, snapshot.metadata().id);
             assert_eq!(snapshot.metadata().scale, Some(RasterScale { scale: -2.0, offset: 10.0 }));
-            assert_eq!(source.source_json(2), snapshot.source_json(2));
+            assert_eq!(source.source_json(TILE_TEMPLATE), snapshot.source_json(TILE_TEMPLATE));
             assert!(snapshot.has_scale_metadata());
             assert!(!snapshot.unscaling_enabled());
         }
@@ -2077,7 +1911,7 @@ mod tests {
     fn assert_shared_raster_snapshot(source: &RasterSource, snapshot: &RasterSource) {
         assert!(Arc::ptr_eq(&source.metadata, &snapshot.metadata));
         assert_eq!(snapshot.metadata().id, source.metadata().id);
-        assert_eq!(snapshot.source_json(2), source.source_json(2));
+        assert_eq!(snapshot.source_json(TILE_TEMPLATE), source.source_json(TILE_TEMPLATE));
         assert_ne!(snapshot.id(), source.id());
     }
 
@@ -2120,27 +1954,20 @@ mod tests {
         assert!(source.restyled(ColorMapPreset::Gray, (5.0, 5.0)).is_err());
         assert!(source.restyled(ColorMapPreset::Gray, (f32::NAN, 5.0)).is_err());
         assert_eq!(
-            source.source_json(2),
-            gray.source_json(2),
+            source.source_json(TILE_TEMPLATE),
+            gray.source_json(TILE_TEMPLATE),
             "Image tile identities must also be style-independent"
         );
         Ok(())
     }
 
     #[test]
-    fn protocol_returns_no_content_for_released_sources_and_rejects_numeric_tiles() -> Result<()> {
-        let sources: Sources = Arc::default();
-        assert!(tile_response(&sources, "raster://999/0/0/0@1.png").no_content);
-        assert!(tile_response(&sources, "raster://999/0/0/0@0.png").error.is_some());
+    fn image_tiles_reject_numeric_sources() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("released.tif");
+        let path = dir.path().join("numeric.tif");
         super::test_support::write_raster(&path, 4326, 1)?;
         let source = RasterSource::open(&path)?.remove(0);
-        let url = format!("raster://{}/3/3/3@1.png", source.metadata().id);
-        sources.write().unwrap().insert(source.metadata().id, Arc::downgrade(&source));
-        assert!(tile_response(&sources, &url).error.is_some(), "Numeric tiles must bypass the image protocol");
-        drop(source);
-        assert!(tile_response(&sources, &url).no_content);
+        assert!(source.image_tile(Tile { z: 3, x: 3, y: 3 }, 1).is_err());
         Ok(())
     }
 
@@ -2178,27 +2005,20 @@ mod tests {
         write_red_image_mbtiles(&path)?;
         let source = RasterSource::open(&path)?.remove(0);
         assert!(!source.is_numeric());
-        let tiles = RasterTiles::init()?;
-        tiles.register(&source)?;
-        let url = format!("raster://{}/0/0/0@1.png", source.metadata().id);
-        let before = tile_response(&tiles.sources, &url);
-        let image = image::load_from_memory(before.data.as_ref().context("Missing image MBTile")?)?.to_rgba8();
+        let tile = Tile { z: 0, x: 0, y: 0 };
+        let before = source.image_tile(tile, 1)?;
+        let image = image::load_from_memory(&before)?.to_rgba8();
         assert_eq!(*image.get_pixel(128, 128), image::Rgba([255, 0, 0, 255]));
         let gray = source.restyled(ColorMapPreset::Gray, (10.0, 100.0))?;
-        tiles.register(&gray)?;
-        assert_eq!(source.source_json(1), gray.source_json(1));
+        assert_shared_raster_snapshot(&source, &gray);
         drop(source);
-        assert_eq!(
-            tile_response(&tiles.sources, &url).data,
-            before.data,
-            "Palette/range edits must not recolor MBTiles or release their URL identity"
-        );
+        assert_eq!(gray.image_tile(tile, 1)?, before, "Palette/range edits must not recolor MBTiles");
         Ok(())
     }
 
     fn write_red_image_mbtiles(path: &Path) -> Result<()> {
         // Build MBTiles directly: the static GDAL build need not enable its
-        // optional MBTiles driver for our native SQLite tile provider to work.
+        // optional MBTiles driver for the SQLite tile provider to work.
         let db = sqlite::Connection::new(path, sqlite::AccessMode::Create)?;
         db.execute_sql_statements(
             "CREATE TABLE metadata (name TEXT, value TEXT);
@@ -2224,11 +2044,8 @@ mod tests {
         write_aligned_cog(&path, &cog_path)?;
         let source = RasterSource::open(&cog_path)?.remove(0);
         assert_eq!(source.metadata().source_format, LayerSourceType::CloudOptimizedGeoTiff);
-        assert_eq!(source.source_json(2)["minzoom"], 0);
-        assert!(
-            source.source_json(2)["tiles"][0].as_str().unwrap().ends_with("@1.png"),
-            "Optimized COG tiles must not request unsupported DPI ratios"
-        );
+        assert_eq!(source.source_json(TILE_TEMPLATE)["minzoom"], 0);
+        assert!(!source.metadata().supports_dpi_ratio);
         for (z, x, y) in [(3, 3, 3), (2, 1, 1)] {
             let tile = source.numeric_tile(Tile { z, x, y }, 1)?.context("Missing COG tile")?;
             assert_eq!((tile.width, tile.height), (256, 256));
@@ -2257,7 +2074,7 @@ mod tests {
         assert!(source.cog_reader().is_some());
         assert_eq!(source.viewport_bounds(), [-5.0, 1.0, -1.0, 5.0]);
         assert_ne!(source.viewport_bounds(), source.metadata().bounds);
-        assert_eq!(source.source_json(1)["bounds"], json!(source.metadata().bounds));
+        assert_eq!(source.source_json(TILE_TEMPLATE)["bounds"], json!(source.metadata().bounds));
         Ok(())
     }
 

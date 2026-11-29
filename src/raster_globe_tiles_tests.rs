@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::*;
 
-fn parameters() -> WgpuLayerParameters {
+fn parameters() -> RasterFrame {
     let mut parameters = tests::coverage_parameters();
     parameters.globe = true;
     parameters.projection_transition = 1.0;
@@ -77,7 +77,7 @@ fn globe_antimeridian_coverage_is_canonical_and_respects_source_bounds() {
     assert_eq!(tiles, tiles_at_zoom(&parameters, 6, &bounds));
 }
 
-fn dateline_blend_parameters(longitude: f64) -> WgpuLayerParameters {
+fn dateline_blend_parameters(longitude: f64) -> RasterFrame {
     let mut parameters = parameters();
     parameters.zoom = 11.5;
     parameters.longitude = longitude;

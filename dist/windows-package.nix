@@ -5,40 +5,25 @@
   lib,
 }:
 let
-  targetPkgs = (inputs.pkgs-mod.lib.mkBuildEnvMingwCross pkgs.system { }).pkgsMingw;
-  maplibreNative = import ./maplibre-native.nix { pkgs = targetPkgs; };
+  targetPkgs =
+    (inputs.pkgs-mod.lib.mkBuildEnvMingwCross pkgs.stdenv.buildPlatform.system { }).pkgsMingw;
   compiler = targetPkgs.stdenv.cc;
   prefix = compiler.targetPrefix;
   libraries = lib.closePropagation (
     with targetPkgs;
     [
       pkg-mod-gdal
-      pkg-mod-proj
-      pkg-mod-curl
-      pkg-mod-libpng
-      pkg-mod-libjpeg
-      pkg-mod-libwebp
-      pkg-mod-sqlite
-      pkg-mod-openssl
-      pkg-mod-zlib-compat
-      pkg-mod-libuv
       windows.mcfgthreads
       windows.pthreads
     ]
   );
   libraryOutput = package: lib.getLib (package // { outputSpecified = false; });
-  # The upstream static libuv .pc duplicates its absolute prefix. Also expose
-  # the conventional name expected by MapLibre's Windows CMake configuration.
+  # Retain curl's static dependency metadata when linking GDAL.
   packagePkgConfig = pkgs.runCommand "map-windows-pkgconfig" { } ''
     mkdir -p "$out/lib/pkgconfig"
-    sed -e 's|^libdir=.*|libdir=${libraryOutput targetPkgs.pkg-mod-libuv}/lib|' \
-        -e 's|^includedir=.*|includedir=${lib.getDev targetPkgs.pkg-mod-libuv}/include|' \
-        ${lib.getDev targetPkgs.pkg-mod-libuv}/lib/pkgconfig/libuv-static.pc \
-        > "$out/lib/pkgconfig/libuv.pc"
     cp ${lib.getDev targetPkgs.pkg-mod-gdal}/lib/pkgconfig/gdal.pc "$out/lib/pkgconfig/gdal.pc"
     chmod u+w "$out/lib/pkgconfig/gdal.pc"
     printf '\nRequires.private: libcurl\n' >> "$out/lib/pkgconfig/gdal.pc"
-
   '';
   rustPkgs = pkgs.extend inputs.rust-overlay.overlays.default;
   rust = rustPkgs.rust-bin.stable."1.99.0".minimal.override {
@@ -69,7 +54,6 @@ assert lib.assertMsg pkgs.stdenv.hostPlatform.isLinux "Windows cross-compilation
 pkgs.writeText "map-windows-package.json" (
   builtins.toJSON {
     target = "x86_64-pc-windows-gnu";
-    maplibreNativeBuild = "${maplibreNative}";
     cc = "${compiler}/bin/${prefix}gcc";
     cxx = "${compiler}/bin/${prefix}g++";
     ar = "${compiler.bintools}/bin/${prefix}ar";
@@ -83,12 +67,8 @@ pkgs.writeText "map-windows-package.json" (
     ];
     pkgConfigPath = lib.makeSearchPathOutput "dev" "lib/pkgconfig" ([ packagePkgConfig ] ++ libraries);
     libraryPath = lib.makeLibraryPath (map libraryOutput libraries);
-    cmakePrefixPath = lib.concatStringsSep ":" (
-      map (package: "${lib.getDev package}") libraries
-      ++ map (package: "${libraryOutput package}") libraries
-    );
-    cflags = "-DCURL_STATICLIB -isystem${lib.getDev targetPkgs.windows.mcfgthreads}/include";
-    bindgenArgs = "--target=x86_64-w64-windows-gnu -isystem ${lib.getDev compiler.libc}/include";
+    cflags = "-isystem${lib.getDev targetPkgs.windows.mcfgthreads}/include";
+
     gdal = "${targetPkgs.pkg-mod-gdal}";
     gpuiWindows = "${gpuiWindows}";
     gpuiPreWindows = "${gpuiPreWindows}";

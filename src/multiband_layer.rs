@@ -26,11 +26,10 @@ use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use geo::Tile;
 use inf::colormap::{ColorMapDirection, ColorMapPreset, ProcessedColorMap};
-use maplibre_native::{WgpuLayerParameters, texture_format_from_webgpu};
 
 use crate::raster_composite::{PaletteOpacity, RasterComposite};
 use crate::raster_extrusion_animation::ExtrusionAnimation;
-use crate::raster_layer::geometry;
+use crate::raster_layer::{RasterFrame, RasterPipelineFormats, geometry};
 use crate::raster_playback::{PlaybackFrame, PlaybackRequest, PlaybackStyle, validate_bands};
 use crate::raster_projection::ProjectionUniform;
 use crate::raster_source::RasterSource;
@@ -76,7 +75,7 @@ struct RetainedFrame {
 }
 
 struct MultibandPipeline {
-    formats: (u32, u32, bool, bool),
+    formats: RasterPipelineFormats,
     pipeline: wgpu::RenderPipeline,
     extrusion_pipeline: wgpu::RenderPipeline,
     extrusion_indices: wgpu::Buffer,
@@ -322,22 +321,15 @@ impl MultibandLayer {
 
     /// Paints the latest accepted frame. The surrounding host owns the render pass.
     #[cfg(test)]
-    pub fn render(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &WgpuLayerParameters) {
+    pub fn render(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame) {
         self.render_scaled(pass, parameters, 1.0);
     }
 
-    pub(crate) fn can_draw_direct(&mut self, parameters: &WgpuLayerParameters) -> bool {
-        let Some(request) = self.extrusion_request(Instant::now()) else {
-            return false;
-        };
-        active_globe(parameters) && playback_height(&request) > 0.0 && !self.needs_compositing(&request)
-    }
-
-    pub fn render_scaled(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &WgpuLayerParameters, pixel_ratio: f32) {
+    pub fn render_scaled(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame, pixel_ratio: f32) {
         let now = Instant::now();
         let Some(request) = self.extrusion_request(now) else { return };
         let extruded = playback_height(&request) > 0.0;
-        if parameters.private_depth || !extruded || (parameters.depth_format != 0 && !active_globe(parameters) && !self.needs_compositing(&request)) {
+        if !extruded || (parameters.depth_format.is_some() && !active_globe(parameters) && !self.needs_compositing(&request)) {
             self.composite = None;
             self.render_content(pass, parameters, &request, now);
             return;
@@ -371,7 +363,7 @@ impl MultibandLayer {
         if self.compositing { 1.0 } else { self.opacity }
     }
 
-    fn render_content(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &WgpuLayerParameters, request: &PlaybackRequest, now: Instant) {
+    fn render_content(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame, request: &PlaybackRequest, now: Instant) {
         let Some(source) = request.bands().first() else { return };
         self.frame = self.frame.wrapping_add(1);
         let visible = self.update_coverage(self.view_tiles(parameters, request, source), now);
@@ -410,7 +402,7 @@ impl MultibandLayer {
         frame
     }
 
-    fn view_tiles(&self, parameters: &WgpuLayerParameters, request: &PlaybackRequest, source: &RasterSource) -> Vec<VisibleTile> {
+    fn view_tiles(&self, parameters: &RasterFrame, request: &PlaybackRequest, source: &RasterSource) -> Vec<VisibleTile> {
         let height = self.extrusion_animation.maximum_height(playback_height(request));
         if height <= 0.0 {
             return visible_tiles(parameters, source);
@@ -610,7 +602,7 @@ impl MultibandLayer {
         }
     }
 
-    fn prepare_pipeline(&mut self, parameters: &WgpuLayerParameters) {
+    fn prepare_pipeline(&mut self, parameters: &RasterFrame) {
         let formats = (
             parameters.color_format,
             parameters.depth_format,
@@ -624,7 +616,7 @@ impl MultibandLayer {
         }
     }
 
-    fn draw_retained_frame(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &WgpuLayerParameters, request: &PlaybackRequest) {
+    fn draw_retained_frame(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame, request: &PlaybackRequest) {
         let Some(retained) = &self.retained else { return };
         let Some(source) = request.bands().get(retained.frame.current) else { return };
         let Some(next) = request.bands().get(retained.frame.next) else { return };
@@ -663,14 +655,7 @@ impl MultibandLayer {
         if self.debug { 1 + u32::from(self.clock.is_buffering()) } else { 0 }
     }
 
-    fn draw_frame(
-        &mut self,
-        pass: &mut wgpu::RenderPass<'_>,
-        parameters: &WgpuLayerParameters,
-        request: &PlaybackRequest,
-        visible: &[VisibleTile],
-        frame: Endpoints,
-    ) {
+    fn draw_frame(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame, request: &PlaybackRequest, visible: &[VisibleTile], frame: Endpoints) {
         let Some(source) = request.bands().get(frame.current) else { return };
         let Some(next) = request.bands().get(frame.next) else { return };
         let fade_from = self.band_fade.as_ref().map(|fade| fade.from);
@@ -720,7 +705,7 @@ fn temporal_transparency(request: &PlaybackRequest, reduce_motion: bool, current
                 .any(|frame| frame.fraction > 0.0 && frame.fraction < 1.0))
 }
 
-fn extrusion_visible(parameters: &WgpuLayerParameters, tile: VisibleTile, data: &DrawUniform) -> bool {
+fn extrusion_visible(parameters: &RasterFrame, tile: VisibleTile, data: &DrawUniform) -> bool {
     data.extrusion[3] <= 0.0 || extrusion_view::tile_visible(parameters, tile, f64::from(data.extrusion[2]))
 }
 
@@ -745,7 +730,7 @@ fn paint_draw(
     mut data: DrawUniform,
     debug_status: u32,
     pipeline: &MultibandPipeline,
-    parameters: &WgpuLayerParameters,
+    parameters: &RasterFrame,
 ) {
     for (layer, sampled) in data.layers[..2].iter_mut().zip(draw.sampled) {
         *layer = sampled.map_or(0, |_| *layer);
@@ -801,7 +786,7 @@ fn averaging_flags(style: PlaybackStyle, sources: [&RasterSource; 2], extruded: 
 }
 
 fn draw_uniform(
-    parameters: &WgpuLayerParameters,
+    parameters: &RasterFrame,
     tile: VisibleTile,
     sources: [&RasterSource; 2],
     frame: Endpoints,
@@ -853,7 +838,7 @@ fn apply_band_fade(data: &mut DrawUniform, from: Option<Endpoints>, request: &Pl
 }
 
 impl MultibandPipeline {
-    fn sort_tiles(&self, parameters: &WgpuLayerParameters, tiles: &mut [VisibleTile], opacity: f32, blend: f32, extruded: bool) {
+    fn sort_tiles(&self, parameters: &RasterFrame, tiles: &mut [VisibleTile], opacity: f32, blend: f32, extruded: bool) {
         if extruded && self.opaque(opacity, blend) {
             geometry::sort_tiles(parameters, tiles);
         }
@@ -863,7 +848,7 @@ impl MultibandPipeline {
         self.palette_opaque && opacity >= 1.0 && (blend <= 0.0 || blend >= 1.0)
     }
 
-    fn new(device: &wgpu::Device, formats: (u32, u32, bool, bool)) -> Self {
+    fn new(device: &wgpu::Device, formats: RasterPipelineFormats) -> Self {
         let layout = create_layout(device);
         let pipeline = create_pipeline(device, formats, &layout, false);
         let palette = device.create_texture(&wgpu::TextureDescriptor {
@@ -1004,7 +989,7 @@ fn create_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
-fn create_pipeline(device: &wgpu::Device, formats: (u32, u32, bool, bool), layout: &wgpu::BindGroupLayout, extruded: bool) -> wgpu::RenderPipeline {
+fn create_pipeline(device: &wgpu::Device, formats: RasterPipelineFormats, layout: &wgpu::BindGroupLayout, extruded: bool) -> wgpu::RenderPipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("Multiband pipeline layout"),
         bind_group_layouts: &[Some(layout)],
@@ -1052,8 +1037,8 @@ fn create_pipeline(device: &wgpu::Device, formats: (u32, u32, bool, bool), layou
             cull_mode: extruded.then_some(wgpu::Face::Back),
             ..Default::default()
         },
-        depth_stencil: (formats.1 != 0).then(|| wgpu::DepthStencilState {
-            format: texture_format_from_webgpu(formats.1),
+        depth_stencil: formats.1.map(|format| wgpu::DepthStencilState {
+            format,
             depth_write_enabled: Some(extruded),
             // Preserve the nearer surface when finite depth precision ties.
             depth_compare: Some(depth_compare),
@@ -1066,7 +1051,7 @@ fn create_pipeline(device: &wgpu::Device, formats: (u32, u32, bool, bool), layou
             entry_point: Some(if extruded { "extruded_fragment" } else { "fragment" }),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: texture_format_from_webgpu(formats.0),
+                format: formats.0,
                 blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -1098,8 +1083,8 @@ mod tests {
         PlaybackRequest::new(bands.to_vec(), position, revision, false, 10.0, true)
     }
 
-    pub(super) fn parameters() -> WgpuLayerParameters {
-        WgpuLayerParameters {
+    pub(super) fn parameters() -> RasterFrame {
+        RasterFrame {
             width: 256.0,
             height: 256.0,
             latitude: 0.0,
@@ -1112,10 +1097,9 @@ mod tests {
             globe_projection: [0.0; 16],
             globe_clipping_plane: [0.0; 4],
             depth_offset: 0.0,
-            color_format: 0x16,
-            depth_format: 0,
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            depth_format: None,
             depth_test: false,
-            private_depth: false,
         }
     }
 
@@ -1461,8 +1445,7 @@ mod tests {
     #[ignore = "requires a native graphics device"]
     fn gpu_interpolates_scaled_values_before_palette_and_fades_single_invalid_pixels() -> Result<()> {
         let (device, queue) = gpu_device()?;
-        // WebGPU's WGPUTextureFormat_RGBA8Unorm, as used by the native host.
-        let pipeline = MultibandPipeline::new(&device, (0x16, 0, false, false));
+        let pipeline = MultibandPipeline::new(&device, (wgpu::TextureFormat::Rgba8Unorm, None, false, false));
         let cases = [
             (100.0, false, [0, 255, 0, 255, 0, 64, 0, 64, 0, 191, 0, 191, 0, 0, 0, 0]),
             (200.0, true, [41, 41, 41, 255, 26, 26, 26, 64, 40, 40, 40, 191, 0, 0, 0, 0]),
@@ -1514,7 +1497,7 @@ mod tests {
                 }),
             );
             let output = render_test_quad(&device, &queue, &pipeline.pipeline, &draw.bindings);
-            let image = crate::map_readback::GpuReadback::new(&device).read(&output, &device, &queue)?;
+            let image = crate::gpu_test_readback::GpuReadback::new(&device).read(&output, &device, &queue)?;
             assert!(
                 image.as_raw().iter().zip(expected).all(|(actual, expected)| actual.abs_diff(expected) <= 1),
                 "GPU UNORM rounding differs by more than one byte: {:?} versus {expected:?}",

@@ -6,7 +6,6 @@
   ...
 }:
 let
-  maplibreNative = import ./dist/maplibre-native.nix { inherit pkgs; };
   linuxHostLinker = pkgs.writeShellScript "map-linux-host-linker" ''
     # Override rustc's x86_64 LLD default: the bundled Nix wrapper contains
     # unresolved @mktemp@/@rm@ placeholders. Keep host code on Nix's binutils.
@@ -16,22 +15,7 @@ let
       -L${lib.getLib pkgs.llvmPackages.libcxx}/lib \
       -Wl,-rpath,${lib.getLib pkgs.llvmPackages.libcxx}/lib
   '';
-  # MapLibre probes libuv, while the static overlay only ships libuv-static.pc.
-  linuxLibuvPkgConfig = pkgs.runCommand "map-linux-libuv-pkgconfig" { } ''
-    mkdir -p "$out/lib/pkgconfig"
-    ln -s ${lib.getDev pkgs.pkg-mod-libuv}/lib/pkgconfig/libuv-static.pc "$out/lib/pkgconfig/libuv.pc"
-  '';
-  packageLibraries = lib.closePropagation [
-    pkgs.pkg-mod-curl
-    pkgs.pkg-mod-libwebp
-    pkgs.pkg-mod-gdal
-    pkgs.pkg-mod-proj
-    pkgs.pkg-mod-libpng
-    pkgs.pkg-mod-libjpeg
-    pkgs.pkg-mod-sqlite
-    pkgs.pkg-mod-openssl
-    pkgs.pkg-mod-zlib-compat
-  ];
+  packageLibraries = lib.closePropagation [ pkgs.pkg-mod-gdal ];
 in
 {
   cachix.pull = [ "geo-overlay" ];
@@ -61,30 +45,20 @@ in
   packages =
     with pkgs;
     [
-      pkg-mod-curl
       cargo-nextest
       sccache
       pkg-config
 
       python3
       uv
-      pkg-mod-zlib-compat
-      cmake
-      ninja
       pkg-mod-gdal
-      pkg-mod-proj
-      pkg-mod-openssl
-
-      pkg-mod-libpng
-      pkg-mod-libjpeg
-      pkg-mod-libwebp
+      # proj-sys builds a newer bundled PROJ when pkg-config's PROJ is too old.
+      cmake
+      (lib.getBin sqlite)
     ]
     ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-      pkg-mod-libuv
-      linuxLibuvPkgConfig
       fontconfig
       fontconfig.dev
-      vulkan-headers
       libxkbcommon
       libxcb
       libglvnd
@@ -96,12 +70,6 @@ in
 
   env = {
     RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
-    MLN_NATIVE_BUILD = "${maplibreNative}";
-    MLN_STATIC_DEPS = "1";
-    WEBGPU_SHIM_HEADER = "${maplibreNative.webgpuHeader}";
-    LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-    CC = "${pkgs.llvmPackages.clang}/bin/clang";
-    CXX = "${pkgs.llvmPackages.clang}/bin/clang++";
   }
   // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
     # cc-rs uses macosx where Nix expects darwin for the same native target.
@@ -116,7 +84,7 @@ in
   }
   // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
     MAP_PACKAGE_HOST_LINKER = "${linuxHostLinker}";
-    BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${pkgs.stdenv.cc.libc.dev}/include";
+
     LD_LIBRARY_PATH = lib.makeLibraryPath [
       pkgs.wayland
       pkgs.libxkbcommon
@@ -125,19 +93,12 @@ in
     ];
   };
 
-  outputs = {
-    maplibre-native = maplibreNative;
-  }
-  // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+  outputs = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
     linux-package = import ./dist/linux-package.nix {
       inherit inputs pkgs lib;
       hostLinker = linuxHostLinker;
     };
     windows-package = import ./dist/windows-package.nix { inherit inputs pkgs lib; };
-    linux-ui = pkgs.linkFarm "map-linux-ui" (
-      lib.mapAttrsToList (name: path: { inherit name path; })
-        (import ./dist/linux-ui.nix { inherit inputs pkgs lib; }).libraries
-    );
   };
 
   tasks."ci:checks" = {

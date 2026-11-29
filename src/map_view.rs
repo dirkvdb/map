@@ -727,7 +727,7 @@ impl MapView {
         window: &mut Window,
         cx: &mut App,
     ) {
-        // Native raster dimensions follow resolved layout and display DPI,
+        // Rendered raster dimensions follow resolved layout and display DPI,
         // rather than the application's rem-based control scale.
         let Some(width) = NonZeroU32::new(f32::from(bounds.size.width).round() as u32) else {
             return;

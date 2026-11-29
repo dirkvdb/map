@@ -1,11 +1,9 @@
 use std::f64::consts::PI;
 
-use maplibre_native::{CameraUpdate, LatLng};
-
 const MIN_ZOOM: f64 = 0.0;
 const MAX_ZOOM: f64 = 18.0;
 const PREVIEW_FIT_FRACTION: f64 = 0.8;
-// MapLibre Native's default pitch range, in degrees.
+// Maximum pitch in degrees for map navigation.
 const MAX_PITCH: f64 = 60.0;
 const PITCH_DEGREES_PER_PIXEL: f64 = 0.5;
 /// Web Mercator cuts off here; latitudes beyond project onto the map edge.
@@ -31,7 +29,7 @@ pub struct MapCamera {
 impl PartialEq for MapCamera {
     fn eq(&self, other: &Self) -> bool {
         // Viewport geometry has its own render-request key; camera equality
-        // compares native camera options, not cached unprojection geometry.
+        // compares camera options, not cached unprojection geometry.
         (self.x, self.y, self.zoom, self.pitch, self.bearing) == (other.x, other.y, other.zoom, other.pitch, other.bearing)
     }
 }
@@ -116,8 +114,8 @@ impl MapCamera {
         }
     }
 
-    /// Native zoom cannot be negative. A larger offscreen image, scaled back down
-    /// for display, preserves the preview's world-space viewport at zoom zero or above.
+    /// Render at zoom zero or above. A larger offscreen image, scaled back down
+    /// for display, preserves the preview's world-space viewport.
     pub(crate) fn for_native_preview_render(mut self) -> (Self, u32) {
         let render_scale = (-self.zoom).exp2().ceil().max(1.0) as u32;
         self.zoom = (self.zoom + f64::from(render_scale).log2()).max(MIN_ZOOM);
@@ -126,7 +124,7 @@ impl MapCamera {
     }
 
     /// Match MapLibre's default HeightOnly constraint before unprojecting hover
-    /// positions; otherwise native rendering silently uses a different camera.
+    /// positions; otherwise the renderer uses a different camera.
     pub fn constrain_to_viewport(&mut self, height: f64) {
         let height = height.max(1.0);
         self.viewport_height = height;
@@ -151,15 +149,22 @@ impl MapCamera {
         }))
     }
 
-    pub fn update(self) -> CameraUpdate {
-        CameraUpdate::new()
-            .center(LatLng {
-                lat: (PI * (1.0 - 2.0 * self.y)).sinh().atan().to_degrees(),
-                lng: self.x * 360.0 - 180.0,
-            })
-            .zoom(self.zoom)
-            .pitch(self.pitch)
-            .bearing(self.bearing)
+    pub(crate) fn mln_update(self) -> Result<mln_rs::mln_engine::camera::CameraUpdate, mln_rs::Error> {
+        use mln_rs::mln_engine::camera::{CameraOptions, CameraUpdate};
+        use mln_rs::mln_style::geo::LatLng;
+
+        let latitude = (PI * (1.0 - 2.0 * self.y)).sinh().atan().to_degrees();
+        let longitude = self.x * 360.0 - 180.0;
+        Ok(CameraUpdate {
+            camera: CameraOptions {
+                center: Some(LatLng::new(latitude, longitude)?),
+                zoom: Some(self.zoom),
+                pitch: Some(self.pitch),
+                bearing: Some(self.bearing),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
     }
 
     /// Tilt by a vertical pointer delta in logical pixels; dragging up increases pitch.
@@ -262,12 +267,29 @@ pub fn projected_ground_bounds(matrix: &[f64; 16], zoom: f64) -> Option<[f64; 4]
 mod projection_tests;
 
 #[cfg(test)]
-#[path = "map_camera_native_tests.rs"]
-mod native_tests;
+#[path = "map_camera_render_tests.rs"]
+mod render_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renderer_camera_update_uses_geographic_degrees_and_logical_zoom() {
+        let camera = MapCamera {
+            x: 0.75,
+            y: mercator_y(45.0),
+            zoom: 3.5,
+            pitch: 30.0,
+            bearing: 135.0,
+            ..Default::default()
+        };
+        let options = camera.mln_update().unwrap().camera;
+        let center = options.center.unwrap();
+        assert!((center.latitude() - 45.0).abs() < 1e-12);
+        assert_eq!(center.longitude(), 90.0);
+        assert_eq!((options.zoom, options.pitch, options.bearing), (Some(3.5), Some(30.0), Some(135.0)));
+    }
 
     #[test]
     fn rotation_wraps_in_both_directions_and_preserves_other_camera_values() {
@@ -275,20 +297,19 @@ mod tests {
         camera.tilt(-40.0);
         let before = camera;
         camera.rotate(740.0);
-        assert_eq!(camera.update(), before.update().bearing(10.0));
+        let mut expected = before.mln_update().unwrap();
+        expected.camera.bearing = Some(10.0);
+        assert_eq!(camera.mln_update().unwrap(), expected);
         assert_ne!(camera, before, "Bearing participates in render request equality");
-        camera.rotate(-40.0);
-        assert_eq!(camera.update(), before.update().bearing(350.0));
-        camera.rotate(-720.0);
-        assert_eq!(camera.update(), before.update().bearing(350.0));
-        for delta in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        expected.camera.bearing = Some(350.0);
+        for delta in [-40.0, -720.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             camera.rotate(delta);
-            assert_eq!(camera.update(), before.update().bearing(350.0));
+            assert_eq!(camera.mln_update().unwrap(), expected);
         }
         camera.rotate(20.0);
         assert_eq!(camera, before);
-        let fitted = MapCamera::fit_bounds([-10.0, -10.0, 10.0, 10.0], 800.0, 600.0);
-        assert_eq!(fitted.update(), fitted.update().bearing(0.0).pitch(0.0));
+        let fitted = MapCamera::fit_bounds([-10.0, -10.0, 10.0, 10.0], 800.0, 600.0).mln_update().unwrap();
+        assert_eq!((fitted.camera.bearing, fitted.camera.pitch), (Some(0.0), Some(0.0)));
     }
 
     #[test]
@@ -305,18 +326,17 @@ mod tests {
     }
 
     #[test]
-    fn tilt_updates_native_camera_without_changing_center_or_zoom() {
+    fn tilt_updates_render_camera_without_changing_center_or_zoom() {
         let mut camera = MapCamera::default();
         let before = camera;
-        camera.tilt(-40.0);
-        assert_eq!(camera.update(), before.update().pitch(20.0));
-        assert_ne!(camera, before, "Pitch participates in render request equality");
-        for delta in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut expected = before.mln_update().unwrap();
+        assert_eq!(expected.camera.pitch, Some(0.0));
+        expected.camera.pitch = Some(20.0);
+        for delta in [-40.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             camera.tilt(delta);
-            assert_eq!(camera.update(), before.update().pitch(20.0));
+            assert_eq!(camera.mln_update().unwrap(), expected);
         }
-        assert_eq!(MapCamera::fit_bounds([-10.0, -10.0, 10.0, 10.0], 800.0, 600.0).pitch, 0.0);
-        assert_eq!(before.update(), before.update().pitch(0.0));
+        assert_ne!(camera, before, "Pitch participates in render request equality");
     }
 
     fn coordinate_under_pointer(camera: MapCamera, offset: (f64, f64)) -> (f64, f64) {
@@ -664,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn global_fit_uses_the_native_minimum_zoom_for_the_viewport_height() {
+    fn global_fit_uses_the_minimum_zoom_for_the_viewport_height() {
         for height in [400.0, 760.0, 1200.0] {
             let camera = MapCamera::fit_bounds([-180.0, -90.0, 180.0, 90.0], 1200.0, height);
             assert!((camera.world_size() - height.max(512.0)).abs() < 1e-9);

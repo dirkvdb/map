@@ -22,7 +22,7 @@ TARGET = "x86_64-unknown-linux-gnu"
 CONFIG = {
     "arch": "x86_64",
     "target": TARGET,
-    "maplibreNativeBuild": "/nix/store/portable-maplibre-native",
+
     "hostCc": "/nix/store/native-toolchain/bin/cc",
     "cc": "/nix/store/portable-toolchain/bin/cc",
     "cxx": "/nix/store/portable-toolchain/bin/c++",
@@ -31,7 +31,7 @@ CONFIG = {
     "libraryPath": "/nix/store/portable-gdal/lib:/nix/store/portable-ui/lib",
     "gdal": "/nix/store/portable-gdal",
     "glibc": "2.28",
-    "cmakePrefixPath": "/nix/store/portable-gdal;/nix/store/portable-ui",
+
 }
 
 
@@ -51,7 +51,7 @@ class PackageEnvironmentTests(unittest.TestCase):
             "CXXSTDLIB": "c++",
             "CFLAGS": "-target x86_64-linux-gnu.2.28",
             "CXXFLAGS": "-target x86_64-linux-gnu.2.28",
-            "CMAKE_PREFIX_PATH": CONFIG["cmakePrefixPath"],
+
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": CONFIG["hostCc"],
             "PKG_CONFIG_PATH": CONFIG["pkgConfigPath"],
             "PKG_CONFIG_LIBDIR": CONFIG["pkgConfigPath"],
@@ -59,14 +59,10 @@ class PackageEnvironmentTests(unittest.TestCase):
             "PKG_CONFIG_ALLOW_CROSS": "1",
             "GDAL_HOME": CONFIG["gdal"],
             "GDAL_STATIC": "1",
-            "MLN_NATIVE_BUILD": CONFIG["maplibreNativeBuild"],
-            "MLN_STATIC_DEPS": "1",
-            "MLN_PRECOMPILE": "0",
-            "MLN_CMAKE_PYTHON_EXECUTABLE": os.path.realpath(sys.executable),
+
             "CARGO_TARGET_DIR": str(work / "target"),
             "TMPDIR": str(work / "tmp"),
-            "CMAKE_GENERATOR": "Ninja",
-            "CMAKE_TOOLCHAIN_FILE": str(work / "toolchain.cmake"),
+
             "CARGO_ENCODED_RUSTFLAGS": "\x1f".join([
                 *(f"-Lnative={path}" for path in CONFIG["libraryPath"].split(":")),
                 f"-Clinker={CONFIG['cc']}",
@@ -97,17 +93,15 @@ class PackageEnvironmentTests(unittest.TestCase):
             "VCPKG_ROOT", "VCPKG_INSTALLATION_ROOT", "VCPKG_DEFAULT_TRIPLET",
             "VCPKG_TARGET_TRIPLET", "LIBRARY_PATH", "C_INCLUDE_PATH",
             "CPLUS_INCLUDE_PATH", "CPPFLAGS", "LDFLAGS",
-            "CMAKE_INCLUDE_PATH", "CMAKE_LIBRARY_PATH",
+            "CMAKE_PREFIX_PATH", "CMAKE_INCLUDE_PATH", "CMAKE_LIBRARY_PATH", "CMAKE_TOOLCHAIN_FILE",
         }
         replaced = {
             "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_ALL_STATIC",
-            "PKG_CONFIG_ALLOW_CROSS", "CMAKE_TOOLCHAIN_FILE", "GDAL_HOME",
-            "GDAL_STATIC", "MLN_NATIVE_BUILD", "MLN_STATIC_DEPS", "MLN_PRECOMPILE", "CARGO_TARGET_DIR",
-            "TMPDIR", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
-            "CFLAGS", "CXXFLAGS", "CMAKE_PREFIX_PATH", "ARCH",
+            "PKG_CONFIG_ALLOW_CROSS", "GDAL_HOME", "GDAL_STATIC", "CARGO_TARGET_DIR",
+            "TMPDIR", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "CFLAGS", "CXXFLAGS", "ARCH",
         }
         inherited = {name: "/native/should-not-leak" for name in removed | replaced}
-        inherited.update({"HOME": "/home/map", "MLN_LOCAL_REPOSITORY": "/source/maplibre"})
+        inherited["HOME"] = "/home/map"
         original = inherited.copy()
         env = packaging.package_environment(CONFIG, inherited, ROOT)
         self.assertEqual(inherited, original)
@@ -116,15 +110,9 @@ class PackageEnvironmentTests(unittest.TestCase):
         for name in replaced:
             self.assertNotEqual(env[name], original[name], name)
         self.assertEqual(env["HOME"], inherited["HOME"])
-        self.assertEqual(env["MLN_LOCAL_REPOSITORY"], inherited["MLN_LOCAL_REPOSITORY"])
+
         self.assertNotIn("/native/should-not-leak", env.values())
 
-    def test_cached_maplibre_build_replaces_host_prefix_without_mutating_caller(self):
-        inherited = {"MLN_NATIVE_BUILD": "/nix/store/host-maplibre-native"}
-        env = packaging.package_environment(CONFIG, inherited, ROOT)
-        self.assertEqual(env["MLN_NATIVE_BUILD"], CONFIG["maplibreNativeBuild"])
-        self.assertEqual(env["MLN_STATIC_DEPS"], "1")
-        self.assertEqual(inherited, {"MLN_NATIVE_BUILD": "/nix/store/host-maplibre-native"})
 
     def test_removes_target_pkg_config_overrides_without_mutating_caller(self):
         inherited = {
@@ -151,12 +139,11 @@ class PackageEnvironmentTests(unittest.TestCase):
             with self.subTest(glibc=glibc):
                 config = {**CONFIG, "glibc": glibc}
                 inherited = {"CFLAGS": "--target=x86_64-linux-gnu -I/native/include",
-                             "CXXFLAGS": "--target=x86_64-linux-gnu -L/native/lib",
-                             "CMAKE_PREFIX_PATH": "/native/prefix"}
+                             "CXXFLAGS": "--target=x86_64-linux-gnu -L/native/lib"}
                 env = packaging.package_environment(config, inherited, ROOT)
                 for name in ("CFLAGS", "CXXFLAGS"):
                     self.assertEqual(env[name], f"-target x86_64-linux-gnu.{glibc}")
-                self.assertEqual(env["CMAKE_PREFIX_PATH"], config["cmakePrefixPath"])
+
 
     def test_missing_required_configuration_reports_field_before_environment_setup(self):
         for name in CONFIG:
@@ -195,7 +182,7 @@ class PackageEnvironmentTests(unittest.TestCase):
             "RUSTC_WRAPPER": "/tools/sccache",
             "RUSTC_WORKSPACE_WRAPPER": "sccache",
             "CC": "sccache clang", "CXX": "sccache clang++", "AR": "sccache ar",
-            "MLN_CMAKE_CXX_LAUNCHER": "/tools/sccache",
+
             "CMAKE_C_COMPILER_LAUNCHER": "sccache",
             "CMAKE_CXX_COMPILER_LAUNCHER": "/tools/sccache",
             "LD_PRELOAD": "/native/inject.so", "LD_LIBRARY_PATH": "/native/lib",
@@ -211,9 +198,8 @@ class PackageEnvironmentTests(unittest.TestCase):
             self.assertEqual(env[name], CONFIG[name.lower()])
             for target in (TARGET, TARGET.replace("-", "_")):
                 self.assertEqual(env[f"{name}_{target}"], CONFIG[name.lower()])
-        for name in ("MLN_CMAKE_CXX_LAUNCHER", "CMAKE_C_COMPILER_LAUNCHER",
-                     "CMAKE_CXX_COMPILER_LAUNCHER"):
-            self.assertEqual(env[name], "")
+        for name in ("CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER"):
+            self.assertNotIn(name, env)
         for name in ("LD_PRELOAD", "LD_LIBRARY_PATH", "SCCACHE_DIR", "SCCACHE_SERVER_PORT"):
             self.assertNotIn(name, env)
         for name, value in env.items():
@@ -243,12 +229,11 @@ class PackageEnvironmentTests(unittest.TestCase):
         self.assertNotIn("RUSTFLAGS", env)
 
     def test_portable_linker_overrides_inherited_target_linker_flags(self):
-        inherited = {"RUSTFLAGS": "-Clinker=/host/cc",
-                     "LIBCLANG_PATH": "/nix/store/native-clang/lib"}
+        inherited = {"RUSTFLAGS": "-Clinker=/host/cc"}
         env = packaging.package_environment(CONFIG, inherited, ROOT)
         self.assertEqual(env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"], CONFIG["hostCc"])
         self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")[-1], f"-Clinker={CONFIG['cc']}")
-        self.assertEqual(env["LIBCLANG_PATH"], inherited["LIBCLANG_PATH"])
+
 
     def test_aarch64_toolchain_overrides_inherited_arch_linkers_and_flags(self):
         target = "aarch64-unknown-linux-gnu"
@@ -343,31 +328,18 @@ class BuildInputsTests(unittest.TestCase):
             ["devenv", "build", "outputs.linux-package"], cwd=self.root, env=env,
             check=True, capture_output=False, stdout=subprocess.PIPE, text=True)
 
-    def test_prepares_isolated_tmp_and_native_cmake_toolchain(self):
-        work = self.root / "dist/build/appimage"
+    def test_prepares_isolated_tmp_for_static_gdal_build(self):
+        tmp = self.root / "dist/build/appimage/tmp"
         gdal = self.root / "portable-gdal"
         (gdal / "lib").mkdir(parents=True)
-        (gdal / "lib/libgdal.a").write_bytes(b"!<arch>\n")
-        for arch in ("x86_64", "aarch64"):
-            with self.subTest(arch=arch), \
-                 patch.object(packaging.platform, "system", return_value="Linux"), \
-                 patch.object(packaging.platform, "machine", return_value=arch):
-                config = {**CONFIG, "arch": arch, "target": f"{arch}-unknown-linux-gnu",
-                          "gdal": str(gdal)}
-                env = packaging.package_environment(config, {"ARCH": "incorrect"}, self.root)
-                packaging.prepare_build(env)
-                self.assertTrue((work / "tmp").is_dir())
-                self.assertEqual((work / "toolchain.cmake").read_text(),
-                                 "set(CMAKE_SYSTEM_NAME Linux)\n"
-                                 f"set(CMAKE_SYSTEM_PROCESSOR {arch})\n"
-                                 "set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)\n")
+        (gdal / "lib/libgdal.a").touch()
+        packaging.prepare_build({"TMPDIR": str(tmp), "GDAL_HOME": str(gdal)})
+        self.assertTrue(tmp.is_dir())
 
     def test_missing_portable_static_gdal_is_actionable(self):
         with self.assertRaisesRegex(ValueError, "Portable GDAL static archive is missing"):
             packaging.prepare_build({
-                "CARGO_TARGET_DIR": str(self.root / "target"),
                 "TMPDIR": str(self.root / "tmp"), "GDAL_HOME": str(self.root / "missing"),
-                "ARCH": CONFIG["arch"],
             })
 
 
@@ -394,8 +366,8 @@ class MainTests(unittest.TestCase):
         self.assertEqual(env["RUSTC_WRAPPER"], "")
         self.assertEqual(env["RUSTC_WORKSPACE_WRAPPER"], "")
         lines = output.getvalue().splitlines()
-        for name in ("CC", "CXX", "GDAL_HOME", "CARGO_TARGET_DIR", "MLN_NATIVE_BUILD", "MLN_STATIC_DEPS",
-                     "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "MLN_CMAKE_CXX_LAUNCHER"):
+        for name in ("CC", "CXX", "GDAL_HOME", "CARGO_TARGET_DIR",
+                     "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
             self.assertIn(f"{name}={env[name]}", lines)
         self.run.assert_not_called()
         self.bundle.assert_not_called()

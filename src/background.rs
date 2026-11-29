@@ -263,6 +263,7 @@ static TILE_SETS: &[TileSet] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mln_rs::{mln_builtins, mln_style::Style};
 
     #[test]
     fn default_is_the_vector_style_and_none_has_no_sources() {
@@ -285,19 +286,22 @@ mod tests {
     }
 
     #[test]
-    fn catalogue_has_all_distinct_sources_and_valid_native_styles() {
+    fn catalogue_has_all_distinct_sources_and_valid_raster_styles() {
         assert_eq!(TILE_SETS.len(), 24);
         let mut urls = std::collections::HashSet::new();
+        let registry = mln_builtins::registry();
         for tiles in TILE_SETS {
             assert!(urls.insert(tiles.url), "Duplicate source: {}", tiles.name);
-            let style: Value = serde_json::from_str(&BasemapStyle::Tiles(tiles).style_json().unwrap()).unwrap();
+            let json = BasemapStyle::Tiles(tiles).style_json().unwrap();
+            let style: Value = serde_json::from_str(&json).unwrap();
             let source = &style["sources"]["background-tiles"];
             assert_eq!(source["tiles"][0], tiles.url);
             assert_eq!(source["minzoom"], tiles.min_zoom);
             assert_eq!(source["maxzoom"], tiles.max_zoom);
             assert_eq!(source["tileSize"], 256);
-            maplibre_native::AnySource::from_json_value("background-tiles", source).unwrap();
-            maplibre_native::AnyLayer::from_json_value(&style["layers"][0]).unwrap();
+            let parsed = Style::from_json(registry.style(), &json).unwrap();
+            assert!(parsed.get_source("background-tiles").is_some(), "Invalid source: {}", tiles.name);
+            assert!(parsed.get_layer("background-tiles").is_some(), "Invalid layer: {}", tiles.name);
         }
     }
 

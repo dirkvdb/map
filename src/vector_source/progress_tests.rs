@@ -305,7 +305,7 @@ fn legacy_progress_keeps_the_callers_arrow_configuration() -> Result<()> {
 #[test]
 fn tiled_sources_emit_no_load_progress_or_conversion_events() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("native.pmtiles");
+    let path = directory.path().join("tiled.pmtiles");
     let metadata = serde_json::to_vec(&json!({"vector_layers": [{"id": "points", "fields": {}}]}))?;
     let mut header = [0_u8; 127];
     header[..8].copy_from_slice(b"PMTiles\x03");
@@ -325,10 +325,10 @@ fn tiled_sources_emit_no_load_progress_or_conversion_events() -> Result<()> {
     bytes.extend(metadata);
     std::fs::write(&path, bytes)?;
     let mut events = Vec::new();
-    let sources = VectorSource::open_with_load_progress(&path, &mut |event| events.push(event))?.context("Expected native tiled source")?;
+    let sources = VectorSource::open_with_load_progress(&path, &mut |event| events.push(event))?.context("Expected tiled source")?;
     assert_eq!(sources.len(), 1);
     assert!(sources[0].geojson().is_none());
-    assert!(events.is_empty(), "Native tiled source emitted load progress: {events:?}");
+    assert!(events.is_empty(), "Tiled source emitted load progress: {events:?}");
     Ok(())
 }
 

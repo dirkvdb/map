@@ -69,10 +69,11 @@ fn absent_numeric_values_keep_uniform_theme_coloring() -> Result<()> {
         assert_eq!(source.data_range(), None);
         assert!(source.with_property("string").is_err());
         assert!(source.restyled(ColorMapPreset::Gray, (0.0, 1.0)).is_err());
-        for layer in source.layers_json(0.25, "rgb(12,34,56)") {
+        let layers = source.layers_json(0.25, "rgb(12,34,56)");
+        validate_style_layers(&source, &layers)?;
+        for layer in layers {
             let kind = layer["type"].as_str().unwrap();
             assert_eq!(layer["paint"][format!("{kind}-color")], "rgb(12,34,56)");
-            maplibre_native::AnyLayer::from_json_value(&layer)?;
         }
     }
     Ok(())
@@ -187,7 +188,9 @@ fn every_geometry_uses_guarded_palette_stops_with_independent_opacity() -> Resul
     for preset in [ColorMapPreset::Terrain, ColorMapPreset::Rainbow, ColorMapPreset::Gray, ColorMapPreset::Blues] {
         let source = source.restyled(preset, (-0.5, 0.75))?;
         let palette = ProcessedColorMap::<256>::create_for_preset(preset, ColorMapDirection::Regular);
-        for layer in source.layers_json(0.375, "rgb(12,34,56)") {
+        let layers = source.layers_json(0.375, "rgb(12,34,56)");
+        validate_style_layers(&source, &layers)?;
+        for layer in layers {
             let kind = layer["type"].as_str().unwrap();
             let expression = &layer["paint"][format!("{kind}-color")];
             assert_eq!(expression[0], "case");
@@ -202,7 +205,6 @@ fn every_geometry_uses_guarded_palette_stops_with_independent_opacity() -> Resul
                 assert_eq!(interpolation[4 + ix * 2], css(palette.get_color_by_value(ix as u8)));
             }
             assert_eq!(layer["paint"][format!("{kind}-opacity")], 0.375);
-            maplibre_native::AnyLayer::from_json_value(&layer)?;
         }
     }
     Ok(())
@@ -247,9 +249,7 @@ fn normalized_interpolation_handles_tiny_adjacent_and_overflowing_ranges() -> Re
         assert_eq!(numeric_expression(normalized, max), 1.0, "range={min}..{max}");
         assert_eq!(numeric_expression(normalized, -f64::MAX), 0.0);
         assert_eq!(numeric_expression(normalized, f64::MAX), 1.0);
-        for layer in styled.layers_json(1.0, "red") {
-            maplibre_native::AnyLayer::from_json_value(&layer)?;
-        }
+        validate_style_layers(&styled, &styled.layers_json(1.0, "red"))?;
     }
     Ok(())
 }
@@ -391,14 +391,14 @@ fn assert_tiled_numeric_schema(source: &VectorSource) {
 }
 
 #[test]
-fn tiled_archives_use_schema_ranges_and_remain_native_after_styling() -> Result<()> {
+fn tiled_archives_use_schema_ranges_and_keep_their_tile_urls_after_styling() -> Result<()> {
     let directory = tempfile::tempdir()?;
     for (extension, pmtiles) in [("pmtiles", true), ("mbtiles", false)] {
         let path = directory.path().join(format!("values.{extension}"));
         write_tiled_fixture(&path, pmtiles)?;
         let source = VectorSource::open(&path)?.context("Expected tiled vector source")?.remove(0);
         assert_tiled_numeric_schema(&source);
-        // GDAL may also expose the native numeric `mvt_id` feature identifier.
+        // GDAL may also expose the MVT feature identifier as numeric `mvt_id`.
         let source = source.with_property("value")?;
         assert!(!source.points_only());
         assert_eq!(source.property(), Some("value"));
@@ -410,9 +410,10 @@ fn tiled_archives_use_schema_ranges_and_remain_native_after_styling() -> Result<
         assert!(!styled.points_only());
         assert_eq!(styled.id(), source.id());
         assert_ne!(styled.style_id(), source.style_id());
-        for layer in styled.layers_json(0.5, "red") {
+        let layers = styled.layers_json(0.5, "red");
+        validate_style_layers(&styled, &layers)?;
+        for layer in layers {
             assert_eq!(layer["source-layer"], "values");
-            maplibre_native::AnyLayer::from_json_value(&layer)?;
         }
     }
     Ok(())

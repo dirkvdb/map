@@ -18,8 +18,8 @@ use geo::{
     constants::{EARTH_CIRCUMFERENCE_M, LATITUDE_MAX},
     crs::lat_lon_to_web_mercator,
 };
-use maplibre_native::WgpuLayerParameters;
 
+use crate::raster_layer::RasterFrame;
 use crate::raster_source::{NumericTile, RasterSource};
 
 pub const MAX_PENDING_TILES: usize = 64;
@@ -151,7 +151,7 @@ fn intersects_bounds(tile: VisibleTile, bounds: LatLonBounds) -> bool {
 /// Conservative ground coverage from MapLibre's projection, including pitch
 /// and bearing. Active globe selects each canonical tile once, using its nearest
 /// camera-relative world copy while blending. Coverage coarsens above 4096 tiles.
-pub fn visible_tiles(parameters: &WgpuLayerParameters, source: &RasterSource) -> Vec<VisibleTile> {
+pub fn visible_tiles(parameters: &RasterFrame, source: &RasterSource) -> Vec<VisibleTile> {
     tiles_at_zoom(parameters, selected_zoom(parameters, source), &[source.metadata().bounds.into()])
 }
 
@@ -161,12 +161,12 @@ pub fn visible_tiles(parameters: &WgpuLayerParameters, source: &RasterSource) ->
 /// Both shader slots can sample cached ancestors on this grid without requiring
 /// descendants from the coarser source or drawing overlapping parent/child quads.
 /// Use [`visible_tiles`] to schedule each source's own data requests.
-pub fn transition_tiles(parameters: &WgpuLayerParameters, source: &RasterSource, previous: &RasterSource) -> Vec<VisibleTile> {
+pub fn transition_tiles(parameters: &RasterFrame, source: &RasterSource, previous: &RasterSource) -> Vec<VisibleTile> {
     let z = selected_zoom(parameters, source).max(selected_zoom(parameters, previous));
     tiles_at_zoom(parameters, z, &[source.metadata().bounds.into(), previous.metadata().bounds.into()])
 }
 
-fn selected_zoom(parameters: &WgpuLayerParameters, source: &RasterSource) -> i32 {
+fn selected_zoom(parameters: &RasterFrame, source: &RasterSource) -> i32 {
     let metadata = source.metadata();
     let tile_size = f64::from(metadata.tile_size.unwrap_or(256));
     (parameters.zoom + (512.0 / tile_size).log2())
@@ -174,7 +174,7 @@ fn selected_zoom(parameters: &WgpuLayerParameters, source: &RasterSource) -> i32
         .clamp(0.0, f64::from(metadata.max_zoom.clamp(0, 22))) as i32
 }
 
-fn tiles_at_zoom(parameters: &WgpuLayerParameters, z: i32, bounds: &[LatLonBounds]) -> Vec<VisibleTile> {
+fn tiles_at_zoom(parameters: &RasterFrame, z: i32, bounds: &[LatLonBounds]) -> Vec<VisibleTile> {
     if active_globe(parameters) {
         return globe_tiles(parameters, z, bounds, MAX_GLOBE_TILES, true);
     }
@@ -210,7 +210,7 @@ fn tiles_at_zoom(parameters: &WgpuLayerParameters, z: i32, bounds: &[LatLonBound
     tiles
 }
 
-pub(crate) fn active_globe(parameters: &WgpuLayerParameters) -> bool {
+pub(crate) fn active_globe(parameters: &RasterFrame) -> bool {
     parameters.globe && parameters.projection_transition > 0.0
 }
 
@@ -218,7 +218,7 @@ pub(crate) fn active_globe(parameters: &WgpuLayerParameters) -> bool {
 /// coverage when a large viewport or an unusable projection exceeds the budget.
 /// Extrusions disable surface clipping: their raised geometry can enter the view
 /// even when the ground is outside the frustum or behind the sphere horizon.
-fn globe_tiles(parameters: &WgpuLayerParameters, mut z: i32, bounds: &[LatLonBounds], limit: usize, surface: bool) -> Vec<VisibleTile> {
+fn globe_tiles(parameters: &RasterFrame, mut z: i32, bounds: &[LatLonBounds], limit: usize, surface: bool) -> Vec<VisibleTile> {
     loop {
         if let Some(mut tiles) = globe_coverage(parameters, z, bounds, limit, surface) {
             sort_globe_tiles(&mut tiles, parameters);
@@ -228,7 +228,7 @@ fn globe_tiles(parameters: &WgpuLayerParameters, mut z: i32, bounds: &[LatLonBou
     }
 }
 
-fn globe_coverage(parameters: &WgpuLayerParameters, z: i32, bounds: &[LatLonBounds], limit: usize, surface: bool) -> Option<Vec<VisibleTile>> {
+fn globe_coverage(parameters: &RasterFrame, z: i32, bounds: &[LatLonBounds], limit: usize, surface: bool) -> Option<Vec<VisibleTile>> {
     let mut pending = vec![VisibleTile { z: 0, x: 0, y: 0 }];
     let mut tiles = Vec::new();
     let mut visits = 0;
@@ -252,7 +252,7 @@ fn globe_coverage(parameters: &WgpuLayerParameters, z: i32, bounds: &[LatLonBoun
     Some(tiles)
 }
 
-fn sort_globe_tiles(tiles: &mut [VisibleTile], parameters: &WgpuLayerParameters) {
+fn sort_globe_tiles(tiles: &mut [VisibleTile], parameters: &RasterFrame) {
     let center = normalized_mercator(Coordinate::latlon(parameters.latitude, parameters.longitude));
     let distance = |tile: &VisibleTile| {
         let n = f64::from(1_u32 << tile.z);
@@ -264,7 +264,7 @@ fn sort_globe_tiles(tiles: &mut [VisibleTile], parameters: &WgpuLayerParameters)
 
 /// Native's Mercator fallback includes world wrap, unlike its sphere input.
 /// Keep data identities canonical, but project exactly one camera-nearest copy.
-fn globe_projection_tile(parameters: &WgpuLayerParameters, tile: VisibleTile) -> VisibleTile {
+fn globe_projection_tile(parameters: &RasterFrame, tile: VisibleTile) -> VisibleTile {
     if !active_globe(parameters) || parameters.projection_transition > 0.999 || !parameters.longitude.is_finite() {
         return tile;
     }
@@ -279,7 +279,7 @@ fn globe_projection_tile(parameters: &WgpuLayerParameters, tile: VisibleTile) ->
 
 type Range = [f64; 2];
 
-fn globe_mercator_ranges(parameters: &WgpuLayerParameters, tile: VisibleTile) -> [Range; 3] {
+fn globe_mercator_ranges(parameters: &RasterFrame, tile: VisibleTile) -> [Range; 3] {
     let projected = globe_projection_tile(parameters, tile);
     let n = f64::from(1_u32 << tile.z);
     let left = projected.x as f64 / n;
@@ -330,7 +330,7 @@ fn product_range(a: Range, b: Range) -> Range {
     ]
 }
 
-fn globe_tile_visible(parameters: &WgpuLayerParameters, tile: VisibleTile) -> bool {
+fn globe_tile_visible(parameters: &RasterFrame, tile: VisibleTile) -> bool {
     if !parameters
         .globe_projection
         .iter()
@@ -357,17 +357,17 @@ fn globe_tile_visible(parameters: &WgpuLayerParameters, tile: VisibleTile) -> bo
             return false;
         }
     }
-    // During blending native changes horizon depth, not a hard hemisphere
+    // During blending globe projection changes horizon depth, not a hard hemisphere
     // discard. Omitting depth rejection there deliberately retains extra tiles.
     blend < 1.0 || globe_depth_visible(parameters, &sphere)
 }
 
-fn globe_depth_visible(parameters: &WgpuLayerParameters, sphere: &[Range; 3]) -> bool {
+fn globe_depth_visible(parameters: &RasterFrame, sphere: &[Range; 3]) -> bool {
     let w = linear_range(std::array::from_fn(|axis| parameters.globe_projection[axis * 4 + 3]), sphere);
     let horizon = linear_range(parameters.globe_clipping_plane, sphere);
     let far = product_range(horizon, w);
     let near = product_range([1.0 - horizon[1], 1.0 - horizon[0]], w);
-    // Native Z = (1 - horizon) * W - depth_offset, with WebGPU 0 <= Z <= W.
+    // Clip-space Z = (1 - horizon) * W - depth_offset, with WebGPU 0 <= Z <= W.
     !(far[1] + parameters.depth_offset < -1e-8 || near[1] - parameters.depth_offset < -1e-8)
 }
 
@@ -419,8 +419,8 @@ mod tests {
         Ok(RasterSource::open(path)?.remove(0))
     }
 
-    pub(super) fn coverage_parameters() -> WgpuLayerParameters {
-        WgpuLayerParameters {
+    pub(super) fn coverage_parameters() -> RasterFrame {
+        RasterFrame {
             width: 512.0,
             height: 512.0,
             latitude: 0.0,
@@ -433,10 +433,9 @@ mod tests {
             globe_projection: [0.0; 16],
             globe_clipping_plane: [0.0; 4],
             depth_offset: 0.0,
-            color_format: 0,
-            depth_format: 0,
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            depth_format: None,
             depth_test: false,
-            private_depth: false,
         }
     }
 

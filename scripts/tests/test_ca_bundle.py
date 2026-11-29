@@ -25,7 +25,7 @@ int main(int argc, char **argv) {
     if (!handle) return 1;
     CURLcode result = CURLE_OK;
     for (int request = 0; request < 2 && result == CURLE_OK; ++request) {
-        // MapLibre resets pooled handles between requests.
+        // Reapply request options to the reused handle.
         curl_easy_reset(handle);
 
         char error[CURL_ERROR_SIZE] = {};

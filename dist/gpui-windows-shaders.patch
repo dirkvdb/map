@@ -1,7 +1,8 @@
 diff --git a/src/directx_devices.rs b/src/directx_devices.rs
 --- a/src/directx_devices.rs
 +++ b/src/directx_devices.rs
-@@ -75,15 +75,6 @@
+@@ -74,18 +74,9 @@
+
  #[inline]
  fn check_debug_layer_available() -> bool {
 -    #[cfg(debug_assertions)]
@@ -20,9 +21,9 @@ diff --git a/src/directx_devices.rs b/src/directx_devices.rs
 +    // Distributed builds must not probe or enable optional Windows debug layers.
 +    false
  }
-@@ -91,13 +82,9 @@
+
  #[inline]
- fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory6> {
+@@ -93,10 +84,6 @@
      let factory_flag = if debug_layer_available {
          DXGI_CREATE_FACTORY_DEBUG
      } else {
@@ -33,11 +34,10 @@ diff --git a/src/directx_devices.rs b/src/directx_devices.rs
          DXGI_CREATE_FACTORY_FLAGS::default()
      };
      unsafe { Ok(CreateDXGIFactory2(factory_flag)?) }
- }
 diff --git a/src/directx_renderer.rs b/src/directx_renderer.rs
 --- a/src/directx_renderer.rs
 +++ b/src/directx_renderer.rs
-@@ -1715,10 +1715,10 @@
+@@ -1720,10 +1720,10 @@
      #[cfg(debug_assertions)]
      use windows::{
          Win32::Graphics::Direct3D::{
@@ -49,42 +49,32 @@ diff --git a/src/directx_renderer.rs b/src/directx_renderer.rs
 -        core::{HSTRING, PCSTR},
 +        core::PCSTR,
      };
- 
+
      #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-@@ -1817,14 +1817,14 @@
+@@ -1817,9 +1817,8 @@
      #[cfg(debug_assertions)]
      pub(super) fn build_shader_blob(entry: ShaderModule, target: ShaderTarget) -> Result<ID3DBlob> {
          unsafe {
 -            use windows::Win32::Graphics::{
 -                Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
 -            };
--
--            let shader_name = if matches!(entry, ShaderModule::EmojiRasterization) {
--                "color_text_raster.hlsl"
-+            // Embed all shader inputs so distributed builds need no source files at runtime.
-+            let shader_source = if matches!(entry, ShaderModule::EmojiRasterization) {
-+                include_str!("color_text_raster.hlsl").replace(
-+                    "#include \"alpha_correction.hlsl\"",
-+                    include_str!("alpha_correction.hlsl"),
-+                )
-             } else {
--                "shaders.hlsl"
-+                include_str!(concat!(env!("OUT_DIR"), "/rounded_clip_shaders.hlsl")).to_owned()
-             };
- 
++            // Embed the shader so distributed builds need no source files at runtime.
++            let shader_source = include_str!(concat!(env!("OUT_DIR"), "/rounded_clip_shaders.hlsl"));
+
              let entry = format!(
-@@ -1842,26 +1842,18 @@
- 
+                 "{}_{}\0",
+@@ -1836,26 +1835,19 @@
+
              let mut compile_blob = None;
              let mut error_blob = None;
 -            let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
--                .join(&format!("src/{}", shader_name))
+-                .join("src/shaders.hlsl")
 -                .canonicalize()?;
 -            let shader_path = crate::fast::rounded_clip::shader_path(shader_path, env!("OUT_DIR"));
--
+
              let entry_point = PCSTR::from_raw(entry.as_ptr());
              let target_cstr = PCSTR::from_raw(target.as_ptr());
- 
+
 -            // really dirty trick because winapi bindings are unhappy otherwise
 -            let include_handler = &std::mem::transmute::<usize, ID3DInclude>(
 -                D3D_COMPILE_STANDARD_FILE_INCLUDE as usize,

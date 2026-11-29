@@ -41,11 +41,9 @@ ENVIRONMENT = {
     "PKG_CONFIG_ALL_STATIC": "0",
     "GDAL_HOME": "/old/gdal",
     "GDAL_STATIC": "0",
-    "MLN_NATIVE_BUILD": "/nix/store/macos-maplibre-native",
-    "MLN_STATIC_DEPS": "0",
+
     "CARGO_TARGET_DIR": "/old/mise/build",
-    "MLN_LOCAL_REPOSITORY": "/old/maplibre",
-    "MLN_DEPENDENCY_PREFIX": "/old/vcpkg",
+
 
     "DEVELOPER_DIR": "/nix/store/sdk",
     "SDKROOT": "/nix/store/sdk/MacOSX.sdk",
@@ -84,13 +82,9 @@ class PackageEnvironmentTests(unittest.TestCase):
             "PKG_CONFIG_ALL_STATIC": "1",
             "GDAL_HOME": original["MAP_PACKAGE_GDAL_HOME"],
             "GDAL_STATIC": "1",
-            "MLN_NATIVE_BUILD": original["MLN_NATIVE_BUILD"],
-            "MLN_STATIC_DEPS": "1",
+
             "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP": "none",
             "CARGO_TARGET_DIR": str(ROOT / "dist/build/devenv"),
-
-
-            "MLN_CMAKE_PYTHON_EXECUTABLE": str(Path(packaging.sys.executable).resolve()),
             "SDKROOT": SDKROOT,
             "DEVELOPER_DIR": DEVELOPER_DIR,
             "CC": CLANG,
@@ -104,7 +98,7 @@ class PackageEnvironmentTests(unittest.TestCase):
         }
         for name, value in expected.items():
             self.assertEqual(env[name], value, name)
-        self.assertNotIn("MLN_CMAKE_SWIFT_COMPILER", env)
+
         removed = {"OBJC", "OBJCXX", "LD", "LIBRARY_PATH"}
         for name in removed:
             self.assertNotIn(name, env)
@@ -129,18 +123,6 @@ class PackageEnvironmentTests(unittest.TestCase):
         self.assertEqual(run.call_args_list[5].args[0], ["rustc", "-vV"])
         self.assertEqual(run.call_args_list[5].kwargs["env"]["CC"], CLANG)
 
-    def test_pins_running_python_instead_of_native_path_or_stale_override(self):
-        python = "/nix/store/python313/bin/python3"
-        with patch.object(packaging.sys, "executable", python):
-            env = self.configure({"MLN_CMAKE_PYTHON_EXECUTABLE": "/usr/bin/python3"})
-        self.assertEqual(env["MLN_CMAKE_PYTHON_EXECUTABLE"], python)
-
-    def test_rejects_python_older_than_webgpu_generator_requires(self):
-        with patch.object(packaging.sys, "version_info", (3, 9, 6)):
-            with patch.object(packaging.subprocess, "run") as run:
-                with self.assertRaisesRegex(ValueError, "Python 3.10 or newer"):
-                    packaging.package_environment(ENVIRONMENT, ROOT)
-        run.assert_not_called()
 
     def test_disables_stripping_only_for_release_build_dependencies(self):
         env = self.configure({
@@ -150,10 +132,10 @@ class PackageEnvironmentTests(unittest.TestCase):
         self.assertEqual(env["CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP"], "none")
         self.assertEqual(env["CARGO_PROFILE_RELEASE_STRIP"], "symbols")
 
-    def test_optional_stale_variables_need_not_exist(self):
+    def test_only_requires_packaging_environment_paths(self):
         env = {name: ENVIRONMENT[name] for name in (
             "MAP_PACKAGE_PKG_CONFIG_PATH", "MAP_PACKAGE_GDAL_HOME", "MAP_PACKAGE_LIBRARY_PATH",
-            "MLN_NATIVE_BUILD",
+
         )}
         with patch.object(packaging.subprocess, "run", side_effect=[
             result(path) for path in (*NATIVE_PATHS, RUST_VERSION)
@@ -163,21 +145,9 @@ class PackageEnvironmentTests(unittest.TestCase):
         self.assertEqual(
             configured["CARGO_TARGET_DIR"], str(Path.cwd() / "dist/build/devenv"),
         )
-        for name in ("MLN_LOCAL_REPOSITORY", "CFLAGS", "CXXFLAGS", "OBJC", "OBJCXX", "LD", "LIBRARY_PATH"):
+        for name in ("CFLAGS", "CXXFLAGS", "OBJC", "OBJCXX", "LD", "LIBRARY_PATH"):
             self.assertNotIn(name, configured)
 
-    def test_preserves_shell_cached_maplibre_build_and_selects_static_dependencies(self):
-        for prefix in (ENVIRONMENT["MLN_NATIVE_BUILD"], "/tmp/Alternate Build/maplibre-native"):
-            with self.subTest(prefix=prefix):
-                env = self.configure({"MLN_NATIVE_BUILD": prefix, "MLN_STATIC_DEPS": "0"})
-                self.assertEqual(env["MLN_NATIVE_BUILD"], prefix)
-                self.assertEqual(env["MLN_STATIC_DEPS"], "1")
-
-    def test_preserves_inherited_maplibre_checkout(self):
-        for repository in (str(ROOT / ".devenv/maplibre-native"), "/tmp/Alternate Checkout/maplibre-native", ""):
-            with self.subTest(repository=repository):
-                env = self.configure({"MLN_LOCAL_REPOSITORY": repository})
-                self.assertEqual(env["MLN_LOCAL_REPOSITORY"], repository)
 
     def test_clears_inherited_compiler_and_library_search_overrides(self):
         overrides = {
@@ -283,8 +253,7 @@ class PackageEnvironmentTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_requires_nonempty_devenv_configuration(self):
-        for name in ("MAP_PACKAGE_PKG_CONFIG_PATH", "MAP_PACKAGE_GDAL_HOME", "MAP_PACKAGE_LIBRARY_PATH",
-                     "MLN_NATIVE_BUILD"):
+        for name in ("MAP_PACKAGE_PKG_CONFIG_PATH", "MAP_PACKAGE_GDAL_HOME", "MAP_PACKAGE_LIBRARY_PATH"):
             for value in (None, "", " \t"):
                 env = ENVIRONMENT.copy()
                 if value is None:
@@ -552,42 +521,24 @@ class CheckEnvironmentTests(unittest.TestCase):
             "CARGO_ENCODED_RUSTFLAGS": LINK_FLAG,
             "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER": CLANG,
         }
-        command = ["pkg-config", "--static", "--libs", *packaging.STATIC_PACKAGES]
-        self.assertEqual(packaging.STATIC_PACKAGES, (
-            "libpng", "libjpeg", "libwebp", "libcurl", "sqlite3", "zlib", "gdal",
-        ))
+        command = ["pkg-config", "--static", "--libs", "gdal"]
         output = io.StringIO()
-        with patch.object(packaging, "capture", return_value="-lpng -ljpeg -lwebp -lcurl -lsqlite3 -lz -lgdal") as capture:
+        with patch.object(packaging, "capture", return_value="-lgdal -lproj -lcurl") as capture:
             with contextlib.redirect_stdout(output):
                 packaging.check_environment(env, ROOT)
         capture.assert_called_once_with(command, env, ROOT)
         lines = output.getvalue().splitlines()
         for name in (
             "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "GDAL_HOME", "CARGO_TARGET_DIR",
-            "MLN_NATIVE_BUILD", "MLN_STATIC_DEPS", "SDKROOT", "CC", "CXX",
+            "SDKROOT", "CC", "CXX",
             "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER",
         ):
             self.assertIn(f"{name}={env[name]}", lines)
         printed_names = {line.partition("=")[0] for line in lines}
-        for name in ("OBJC", "OBJCXX", "CFLAGS", "CXXFLAGS", "LD", "LIBRARY_PATH", "MLN_DEPENDENCY_PREFIX"):
+        for name in ("OBJC", "OBJCXX", "CFLAGS", "CXXFLAGS", "LD", "LIBRARY_PATH"):
             self.assertNotIn(name, printed_names)
         self.assertIn(" ".join(command) + ":", lines)
         self.assertIn("-lgdal", output.getvalue())
-
-    def test_check_reports_inherited_or_unset_maplibre_build(self):
-        for prefix in (None, "/tmp/Alternate Build/maplibre-native"):
-            with self.subTest(prefix=prefix):
-                env = ENVIRONMENT.copy()
-                if prefix is None:
-                    env.pop("MLN_NATIVE_BUILD")
-                else:
-                    env["MLN_NATIVE_BUILD"] = prefix
-                output = io.StringIO()
-                with patch.object(packaging.subprocess, "run", return_value=result("-lgdal")):
-                    with contextlib.redirect_stdout(output):
-                        packaging.check_environment(env, ROOT)
-                expected = "<unset>" if prefix is None else prefix
-                self.assertIn("MLN_NATIVE_BUILD=" + expected, output.getvalue().splitlines())
 
 
     def test_pkgconfig_failure_reports_missing_dependency(self):

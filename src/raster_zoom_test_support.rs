@@ -2,7 +2,8 @@
 
 use anyhow::Result;
 use image::RgbaImage;
-use maplibre_native::WgpuLayerParameters;
+
+use crate::raster_layer::RasterFrame;
 
 pub fn device() -> Result<(wgpu::Device, wgpu::Queue)> {
     futures_lite::future::block_on(async {
@@ -12,9 +13,9 @@ pub fn device() -> Result<(wgpu::Device, wgpu::Queue)> {
     })
 }
 
-pub fn parameters(zoom: f64) -> WgpuLayerParameters {
+pub fn parameters(zoom: f64) -> RasterFrame {
     let world = 512.0 * zoom.exp2();
-    WgpuLayerParameters {
+    RasterFrame {
         width: 64.0,
         height: 64.0,
         latitude: 0.0,
@@ -44,14 +45,13 @@ pub fn parameters(zoom: f64) -> WgpuLayerParameters {
         globe_projection: [0.0; 16],
         globe_clipping_plane: [0.0; 4],
         depth_offset: 0.0,
-        color_format: 0x16,
-        depth_format: 0,
+        color_format: wgpu::TextureFormat::Rgba8Unorm,
+        depth_format: None,
         depth_test: false,
-        private_depth: false,
     }
 }
 
-pub fn pan_right(parameters: &mut WgpuLayerParameters, pixels: f64) {
+pub fn pan_right(parameters: &mut RasterFrame, pixels: f64) {
     parameters.longitude -= pixels * 360.0 / (512.0 * parameters.zoom.exp2());
     parameters.projection[12] += pixels / (parameters.width / 2.0);
 }
@@ -89,7 +89,7 @@ pub fn paint(device: &wgpu::Device, queue: &wgpu::Queue, render: impl FnOnce(&mu
         render(&mut pass);
     }
     queue.submit([encoder.finish()]);
-    crate::map_readback::GpuReadback::new(device).read(&output, device, queue)
+    crate::gpu_test_readback::GpuReadback::new(device).read(&output, device, queue)
 }
 
 pub fn assert_half_opacity(image: &RgbaImage) {

@@ -73,7 +73,7 @@ impl NumericProperty {
 
 /// One vector layer, safe to share between the UI and renderer.
 ///
-/// PMTiles/MBTiles retain only a native source URL and archive bounds: MapLibre loads
+/// PMTiles/MBTiles retain an archive URL and metadata instead of features: MapLibre loads
 /// visible tiles at the requested zoom. Other formats are materialized as WGS84
 /// GeoJSON, which can use substantial memory. Unreferenced spatial layers are
 /// rejected rather than guessed to be WGS84, except CSV lat/lon columns, which
@@ -125,7 +125,7 @@ enum VectorData {
 impl VectorSource {
     /// Probes GDAL's vector drivers through `geo`, without extension-based detection.
     /// Returns one source per layer or `None` so the caller can try raster loading.
-    /// Tiled sources remain native; GDAL owns layer metadata and extent handling.
+    /// Archives remain tiled; GDAL reads their layer metadata and extents.
     #[cfg(test)]
     pub fn open(path: &Path) -> Result<Option<Vec<Arc<Self>>>> {
         Self::open_with_optional_progress(path, None)
@@ -133,8 +133,8 @@ impl VectorSource {
 
     /// Opens a dataset with synchronous GDAL conversion progress, aggregated
     /// equally across its layers. Fractions describe reprojection/conversion,
-    /// not subsequent validation or numeric-metadata preparation. Native tiled
-    /// sources do not run conversion or invoke the callback.
+    /// not subsequent validation or numeric-metadata preparation. Tiled archives
+    /// do not run conversion or invoke the callback.
     #[cfg(test)]
     pub fn open_with_progress(path: &Path, progress: &mut dyn FnMut(f64)) -> Result<Option<Vec<Arc<Self>>>> {
         Self::open_with_optional_progress(
@@ -155,7 +155,7 @@ impl VectorSource {
     /// equally across layers; each layer switches to `Preparing` at GDAL completion,
     /// before closing/reopening output, scanning bounds, or preparing Rust metadata.
     /// Drivers without completion callbacks switch when translation returns.
-    /// Later layers resume `Converting`; native tiled sources emit no events.
+    /// Later layers resume `Converting`; tiled archives emit no events.
     ///
     /// Only this API disables GDAL's Arrow translation path, using a thread-local
     /// override during translation to obtain per-feature progress. The previous
@@ -213,7 +213,7 @@ impl VectorSource {
         let url = if driver == VectorFileFormat::PMTiles.gdal_driver_name() {
             format!("pmtiles://{file_url}")
         } else {
-            // Native MBTiles takes an encoded absolute path, not a file URL.
+            // The MBTiles protocol takes an encoded absolute path, not a file URL.
             format!("mbtiles://{}", file_url.path())
         };
         // Reading names uses GDAL's layer metadata, never feature iteration
@@ -427,7 +427,7 @@ impl VectorSource {
         self.bounds
     }
 
-    /// Borrowed WGS84 GeoJSON for direct native parsing, without cloning the data.
+    /// Borrows the WGS84 GeoJSON for the renderer without cloning the data.
     pub fn geojson(&self) -> Option<&str> {
         match &self.data {
             VectorData::GeoJson(data) => Some(data.as_str()),
@@ -435,7 +435,7 @@ impl VectorSource {
         }
     }
 
-    /// Native PMTiles/MBTiles URL; materialized layers return `None`.
+    /// PMTiles/MBTiles URL for streaming tiles; materialized layers return `None`.
     pub fn tile_url(&self) -> Option<&str> {
         match &self.data {
             VectorData::Tiled { url } => Some(url),
@@ -972,6 +972,19 @@ mod geometry_tests;
 mod progress_tests;
 
 #[cfg(test)]
+fn validate_style_layers(source: &VectorSource, layers: &[Value]) -> Result<()> {
+    use mln_rs::{mln_builtins, mln_style::Style};
+
+    let registry = mln_builtins::registry();
+    let style = json!({"version": 8, "sources": { (SOURCE_ID): source.source_json() }, "layers": []});
+    let mut style = Style::from_json(registry.style(), &style.to_string())?;
+    for layer in layers {
+        style.add_layer_json(&layer.to_string(), None)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1013,7 +1026,7 @@ mod tests {
     }
 
     #[test]
-    fn mbtiles_uses_native_urls_and_metadata_without_materializing_features() -> Result<()> {
+    fn mbtiles_uses_archive_urls_and_metadata_without_materializing_features() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("vector # café.mbtiles");
         write_mbtiles(&path)?;
@@ -1022,12 +1035,12 @@ mod tests {
         assert_ne!(sources[0].id(), sources[1].id());
         assert_eq!(sources[0].source_json(), sources[1].source_json());
         for source in sources {
-            assert_native_mbtiles_source(&source, &path)?;
+            assert_mbtiles_source(&source, &path)?;
         }
         Ok(())
     }
 
-    fn assert_native_mbtiles_source(source: &VectorSource, path: &Path) -> Result<()> {
+    fn assert_mbtiles_source(source: &VectorSource, path: &Path) -> Result<()> {
         assert!(matches!(source.data, VectorData::Tiled { .. }));
         for (actual, expected) in source.bounds().into_iter().zip([-4.0, 49.0, 6.0, 53.0]) {
             assert!((actual - expected).abs() < 1e-8);
@@ -1035,15 +1048,15 @@ mod tests {
         let json = source.source_json();
         assert_eq!(json["type"], "vector");
         assert!(json.get("data").is_none(), "MBTiles must never become GeoJSON");
-        let native_url = json["url"].as_str().unwrap();
-        let encoded_path = native_url.strip_prefix("mbtiles://").unwrap();
+        let archive_url = json["url"].as_str().unwrap();
+        let encoded_path = archive_url.strip_prefix("mbtiles://").unwrap();
         assert!(encoded_path.starts_with('/'));
         assert!(!encoded_path.starts_with("file:"));
         assert_eq!(
             url::Url::parse(&format!("file://{encoded_path}"))?.to_file_path().unwrap(),
             path.canonicalize()?
         );
-        assert!(native_url.contains("%20%23%20caf%C3%A9"));
+        assert!(archive_url.contains("%20%23%20caf%C3%A9"));
         for layer in source.layers_json(0.5, "red") {
             assert_eq!(layer["source-layer"], source.name());
         }
@@ -1078,12 +1091,12 @@ mod tests {
     }
 
     #[test]
-    fn pmtiles_uses_native_urls_and_metadata_without_materializing_features() -> Result<()> {
+    fn pmtiles_uses_archive_urls_and_metadata_without_materializing_features() -> Result<()> {
         let directory = tempfile::tempdir()?;
         // URL escaping matters for local paths containing URL delimiters or Unicode.
         let path = directory.path().join("vector # café.pmtiles");
         write_empty_pmtiles(&path)?;
-        let sources = VectorSource::open(&path)?.context("Expected native PMTiles layers")?;
+        let sources = VectorSource::open(&path)?.context("Expected PMTiles layers")?;
         assert_eq!(sources.iter().map(|source| source.name()).collect::<Vec<_>>(), ["points", "polygons"]);
         for source in sources {
             assert!(matches!(source.data, VectorData::Tiled { .. }));
@@ -1093,10 +1106,10 @@ mod tests {
             let json = source.source_json();
             assert_eq!(json["type"], "vector");
             assert!(json.get("data").is_none());
-            let native_url = json["url"].as_str().unwrap();
-            let file_url = url::Url::parse(native_url.strip_prefix("pmtiles://").unwrap())?;
+            let archive_url = json["url"].as_str().unwrap();
+            let file_url = url::Url::parse(archive_url.strip_prefix("pmtiles://").unwrap())?;
             assert_eq!(file_url.to_file_path().unwrap(), path.canonicalize()?);
-            assert!(native_url.contains("%20%23%20caf%C3%A9"));
+            assert!(archive_url.contains("%20%23%20caf%C3%A9"));
             for layer in source.layers_json(0.5, "red") {
                 assert_eq!(layer["source-layer"], source.name());
             }
@@ -1137,7 +1150,9 @@ mod tests {
 
     fn assert_reversed_vector_layers(regular: &VectorSource, reversed: &VectorSource) -> Result<()> {
         let original = regular.color_expression("red");
-        for layer in reversed.layers_json(0.375, "red") {
+        let layers = reversed.layers_json(0.375, "red");
+        validate_style_layers(reversed, &layers)?;
+        for layer in layers {
             let kind = layer["type"].as_str().unwrap();
             let expression = &layer["paint"][format!("{kind}-color")];
             assert_eq!(expression[1], original[1]);
@@ -1148,7 +1163,6 @@ mod tests {
                 assert_eq!(expression[2][4 + ix * 2], original[2][4 + (PALETTE_STOPS - 1 - ix) * 2]);
             }
             assert_eq!(layer["paint"][format!("{kind}-opacity")], 0.375);
-            maplibre_native::AnyLayer::from_json_value(&layer)?;
         }
         Ok(())
     }
@@ -1205,11 +1219,11 @@ mod tests {
     }
 
     #[test]
-    fn color_map_direction_preserves_native_vector_cache_identity_without_reload() -> Result<()> {
+    fn color_map_direction_preserves_tiled_vector_cache_identity_without_reload() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("vector.mbtiles");
         write_mbtiles(&path)?;
-        let source = VectorSource::open(&path)?.context("Expected native vector layers")?.remove(0);
+        let source = VectorSource::open(&path)?.context("Expected tiled vector layers")?.remove(0);
         std::fs::remove_file(path)?;
         let reversed = source.with_color_map_direction(ColorMapDirection::Reversed)?;
         assert_shared_vector_snapshot(&source, &reversed);

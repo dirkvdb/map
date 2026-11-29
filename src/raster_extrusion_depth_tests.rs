@@ -4,180 +4,60 @@
 //! The oracle shares production XYW, sampling, indices and shading; only its near
 //! distance is enlarged. It is not an independent world-coordinate oracle.
 
-use std::cell::Cell;
+use mln_rs::glam::{DMat4, DVec3};
+use mln_rs::mln_engine::camera::TransformState;
+use mln_rs::mln_engine::tile::UnwrappedTileID;
+use mln_rs::mln_style::constants::EXTENT;
+use mln_rs::mln_style::geo::LatLng;
+use mln_rs::mln_style::size::Size;
+use mln_rs::mln_style::types::{ProjectionDefinition, ProjectionType};
 
 use super::*;
-use crate::map_readback::GpuReadback;
 use crate::raster_layer::extrusion_tests::paint_depth_with_clear;
 use crate::raster_tiles::test_support::device;
-use maplibre_native::{CameraUpdate, Continuous, ImageRenderer, ImageRendererBuilder, LatLng};
 
 const CENTER: [f64; 2] = [10.0, 49.0];
 const GOLD: [u8; 4] = [224, 176, 64, 255];
 const GRID: u32 = 256;
 
-struct CaptureLayer(Rc<RefCell<Option<WgpuLayerParameters>>>);
-
-impl WgpuCustomLayer for CaptureLayer {
-    fn render(&mut self, _: &mut wgpu::RenderPass<'_>, parameters: &WgpuLayerParameters) {
-        *self.0.borrow_mut() = Some(parameters.clone());
-    }
+fn camera_frame(zoom: f64, offset: f64) -> Result<RasterFrame> {
+    let world = 512.0 * zoom.exp2();
+    let longitude = CENTER[0] + offset * 360.0 / world;
+    let latitude = CENTER[1];
+    let mut camera = TransformState::default();
+    // Keep W at the full viewport scale before cropping XY in depth_uniform.
+    camera.set_size(Size::new(512, 512));
+    let definition = ProjectionDefinition::new(ProjectionType::Globe).at_zoom(zoom);
+    camera.set_projection_definition(&definition);
+    camera.set_lat_lng_zoom(&LatLng::new(latitude, longitude)?, zoom);
+    camera.set_pitch(55_f64.to_radians());
+    camera.set_angle(-(37.0 + offset * 0.01).to_radians());
+    let view = camera.view();
+    let data = view.projection_data(&UnwrappedTileID::new(0, 0, 0));
+    let extent = f64::from(EXTENT);
+    let world_per_tile_unit = world / extent;
+    let projection = data.fallback_matrix * DMat4::from_scale(DVec3::new(1.0 / world_per_tile_unit, 1.0 / world_per_tile_unit, 1.0));
+    let mercator_projection = data.fallback_matrix * DMat4::from_scale(DVec3::new(extent, extent, 1.0));
+    Ok(RasterFrame {
+        width: f64::from(view.size().width),
+        height: f64::from(view.size().height),
+        latitude,
+        longitude,
+        zoom: view.zoom(),
+        projection: projection.to_cols_array(),
+        mercator_projection: mercator_projection.to_cols_array(),
+        globe: view.is_globe(),
+        projection_transition: definition.transition_state(),
+        globe_projection: data.main_matrix.to_cols_array(),
+        globe_clipping_plane: data.clipping_plane.to_array(),
+        depth_offset: 0.0,
+        color_format: wgpu::TextureFormat::Rgba8Unorm,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        depth_test: false,
+    })
 }
 
-struct NativeCamera {
-    renderer: ImageRenderer<Continuous>,
-    captured: Rc<RefCell<Option<WgpuLayerParameters>>>,
-}
-
-impl NativeCamera {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self> {
-        Self::with_builder(device, queue, ImageRendererBuilder::new())
-    }
-
-    fn with_builder(device: &wgpu::Device, queue: &wgpu::Queue, builder: ImageRendererBuilder) -> Result<Self> {
-        let captured = Rc::new(RefCell::new(None));
-        // Keep native W at the real viewport scale, even when later cropping XY
-        // to the central 64 pixels for inexpensive oracle readbacks.
-        let mut renderer = builder.build_continuous_renderer();
-        renderer.set_device_queue(device.clone(), queue.clone());
-        renderer.load_style_from_json_str(r#"{"version":8,"sources":{},"layers":[]}"#).wait()?;
-        renderer.style().add_wgpu_custom_layer("capture", CaptureLayer(Rc::clone(&captured)), None)?;
-        renderer.set_globe(true);
-        Ok(Self { renderer, captured })
-    }
-
-    fn with_bars(device: &wgpu::Device, queue: &wgpu::Queue, mode: Rc<NativeBarMode>, builder: ImageRendererBuilder) -> Result<Self> {
-        let mut camera = Self::with_builder(device, queue, builder)?;
-        let style = r##"{"version":8,"sources":{},"layers":[{"id":"background","type":"background","paint":{"background-color":"#e0e0e0"}}]}"##;
-        camera.renderer.load_style_from_json_str(style).wait()?;
-        // Reloading the style removes the original capture layer.
-        camera
-            .renderer
-            .style()
-            .add_wgpu_custom_layer("capture", CaptureLayer(Rc::clone(&camera.captured)), None)?;
-        camera
-            .renderer
-            .style()
-            .add_wgpu_custom_layer("bars", NativeBars::new(device, queue, mode), None)?;
-        camera.renderer.set_globe(true);
-        Ok(camera)
-    }
-
-    fn native_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, readback: &mut GpuReadback, zoom: f64, offset: f64) -> Result<image::RgbaImage> {
-        // parameters() renders synchronously; do not read an earlier pending frame.
-        self.renderer.take_texture();
-        self.parameters(zoom, offset);
-        let texture = self.renderer.take_texture().expect("Native camera must publish the current frame");
-        readback.read(&texture, device, queue)
-    }
-
-    fn parameters(&mut self, zoom: f64, offset: f64) -> WgpuLayerParameters {
-        let longitude = CENTER[0] + offset * 360.0 / (512.0 * zoom.exp2());
-        self.renderer.update_camera(
-            &CameraUpdate::new()
-                .center(LatLng {
-                    lat: CENTER[1],
-                    lng: longitude,
-                })
-                .zoom(zoom)
-                .pitch(55.0)
-                .bearing(37.0 + offset * 0.01),
-        );
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            self.captured.borrow_mut().take();
-            self.renderer.render_once();
-            if let Some(parameters) = self.captured.borrow_mut().take() {
-                assert!(parameters.globe && parameters.projection_transition > 0.0);
-                assert!((parameters.zoom - zoom).abs() < 1e-6);
-                return parameters;
-            }
-            assert!(Instant::now() < deadline, "Native globe camera did not render");
-        }
-    }
-}
-
-#[derive(Default)]
-struct NativeBarMode {
-    direct: Cell<bool>,
-    accepted: Cell<Option<bool>>,
-    cell_pixels: Cell<f64>,
-    target_size: Cell<Option<[u32; 2]>>,
-    depth_size: Cell<Option<[u32; 2]>>,
-}
-
-struct NativeBars {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    mode: Rc<NativeBarMode>,
-    resources: Option<(RasterPipeline, DrawTile)>,
-    depth: Option<RasterDepth>,
-    composite: Option<RasterComposite>,
-}
-
-impl NativeBars {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, mode: Rc<NativeBarMode>) -> Self {
-        Self {
-            device: device.clone(),
-            queue: queue.clone(),
-            mode,
-            resources: None,
-            depth: None,
-            composite: None,
-        }
-    }
-}
-
-impl WgpuCustomLayer for NativeBars {
-    fn private_depth(&mut self, _parameters: &WgpuLayerParameters, size: [u32; 2]) -> Option<wgpu::TextureView> {
-        self.mode.target_size.set(Some(size));
-        if !self.mode.direct.get() {
-            return None;
-        }
-        self.depth = Some(RasterDepth::prepare(self.depth.take(), &self.device, size));
-        let view = &self.depth.as_ref().unwrap().view;
-        self.mode.depth_size.set(Some([view.texture().width(), view.texture().height()]));
-        Some(view.clone())
-    }
-
-    fn render(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &WgpuLayerParameters) {
-        self.mode.accepted.set(Some(parameters.private_depth));
-        let (resources, draw) = self.resources.get_or_insert_with(|| {
-            let resources = RasterPipeline::new(&self.device, (parameters.color_format, 0x30, false, true));
-            let palette: Vec<_> = (0..256).flat_map(|_| GOLD).collect();
-            write_texture(&self.queue, &resources.palettes[0], &palette, 256, 1, 4);
-            let tile = varying_heights(&self.device, &self.queue);
-            let draw = resources.draw_tile(&self.device, (None, None), Some(&tile), None);
-            (resources, draw)
-        });
-        assert_eq!(resources.formats.0, parameters.color_format);
-        let mut uniform = depth_uniform(parameters, self.mode.cell_pixels.get());
-        // Undo only the oracle's XY crop; draw at the native attachment size.
-        for column in uniform.matrix.iter_mut().chain(uniform.projection.globe_matrix.iter_mut()) {
-            column[0] /= 8.0;
-            column[1] /= 8.0;
-        }
-        self.queue.write_buffer(&draw.uniform, 0, bytemuck::bytes_of(&uniform));
-        let render = |pass: &mut wgpu::RenderPass<'_>| {
-            pass.set_pipeline(&resources.extrusion_pipeline);
-            pass.set_bind_group(0, &draw.bindings, &[]);
-            draw_pixels(pass, uniform.extrusion, uniform.geometry, &resources.extrusion_indices, uniform.projection);
-        };
-        if parameters.private_depth {
-            assert_eq!(parameters.depth_format, 0x30);
-            assert!(!parameters.depth_test);
-            // No private encoder/submission: record into the actual bridge pass.
-            render(pass);
-        } else {
-            let target = RasterComposite::prepare(self.composite.take(), &self.device, parameters, 1.0);
-            target.render_surface(&self.device, &self.queue, parameters, |surface, _| render(surface));
-            target.composite(pass, &self.queue, 1.0);
-            self.composite = Some(target);
-        }
-    }
-}
-
-fn depth_uniform(parameters: &WgpuLayerParameters, cell_pixels: f64) -> DrawUniform {
+fn depth_uniform(parameters: &RasterFrame, cell_pixels: f64) -> DrawUniform {
     let world = 512.0 * parameters.zoom.exp2();
     let latitude = CENTER[1].to_radians();
     let center = [CENTER[0] / 360.0 + 0.5, 0.5 - latitude.tan().asinh() / std::f64::consts::TAU];
@@ -239,12 +119,12 @@ fn varying_heights(device: &wgpu::Device, queue: &wgpu::Queue) -> TileTexture {
 }
 
 fn oracle_pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, near: f32) -> wgpu::RenderPipeline {
-    let projection = include_str!("raster_projection.wgsl").replace("fn project_volume(", "fn native_project_volume(");
-    // Never use native_project_volume's Z: independently accumulated global Z
-    // and W can cancel differently. W-near is monotonic in camera distance.
+    let projection = include_str!("raster_projection.wgsl").replace("fn project_volume(", "fn production_project_volume(");
+    // Keep XYW but replace production's reversed Z with a forward-depth
+    // reference, W-near, that has a different quantization error.
     let wrapper = format!(
         "fn project_volume(uv: vec2<f32>, height: f32) -> vec4<f32> {{\n\
-         var position = native_project_volume(uv, height);\n\
+         var position = production_project_volume(uv, height);\n\
          if raster_projection_active() {{ position.z = position.w - {near:.1}; }}\n\
          return position;\n}}"
     );
@@ -362,7 +242,7 @@ fn assert_oracle_near_plane_cannot_clip(uniform: &DrawUniform) {
 }
 
 fn assert_visible_faces(image: &image::RgbaImage) {
-    // GpuReadback returns native-host BGRA bytes, despite its RgbaImage type.
+    // GpuReadback returns BGRA bytes, despite its RgbaImage type.
     let top = [GOLD[2], GOLD[1], GOLD[0], GOLD[3]];
     let tops = image.pixels().filter(|pixel| pixel.0 == top).count();
     let walls = image.pixels().filter(|pixel| pixel[3] == 255 && pixel[2] + 8 < top[2]).count();
@@ -373,73 +253,10 @@ fn assert_visible_faces(image: &image::RgbaImage) {
 }
 
 #[test]
-#[ignore = "requires a native graphics device; local background style, no network"]
-fn gpu_native_globe_private_depth_uses_actual_fractional_odd_viewport_extent() -> Result<()> {
-    let (device, queue) = device()?;
-    let mode = Rc::new(NativeBarMode::default());
-    mode.direct.set(true);
-    mode.cell_pixels.set(1.0);
-    let builder = ImageRendererBuilder::new()
-        .with_size(101.try_into().unwrap(), 103.try_into().unwrap())
-        .with_pixel_ratio(1.5);
-    let mut camera = NativeCamera::with_bars(&device, &queue, Rc::clone(&mode), builder)?;
-    camera.renderer.take_texture();
-    let parameters = camera.parameters(10.0, 0.0);
-    assert_eq!([parameters.width, parameters.height], [101.0, 103.0]);
-    assert!(!parameters.private_depth, "The native capture layer did not request private depth");
-    assert_eq!(
-        mode.target_size.get(),
-        Some([151, 154]),
-        "Use native's truncated physical extent, not logical size or rounding"
-    );
-    assert_eq!(mode.depth_size.get(), mode.target_size.get());
-    assert_eq!(mode.accepted.get(), Some(true), "The bridge must accept the framebuffer-matching depth view");
-    let texture = camera.renderer.take_texture().expect("Native camera must publish the current frame");
-    assert_eq!([texture.width(), texture.height()], [151, 154]);
-    let image = GpuReadback::new(&device).read(&texture, &device, &queue)?;
-    assert_visible_faces(&image::imageops::crop_imm(&image, 43, 45, 64, 64).to_image());
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires a native graphics device; local background style, no network"]
-fn gpu_native_globe_private_depth_matches_composite_roundtrips() -> Result<()> {
-    let (device, queue) = device()?;
-    let mode = Rc::new(NativeBarMode::default());
-    let mut camera = NativeCamera::with_bars(&device, &queue, Rc::clone(&mode), ImageRendererBuilder::new())?;
-    let mut readback = GpuReadback::new(&device);
-    for (zoom, cell_pixels) in [(8.0, 0.5), (10.0, 1.0), (11.5, 2.0)] {
-        mode.cell_pixels.set(cell_pixels);
-        for offset in [-0.125, 0.125] {
-            mode.direct.set(false);
-            mode.accepted.set(None);
-            let reference = camera.native_frame(&device, &queue, &mut readback, zoom, offset)?;
-            assert_eq!(reference.dimensions(), (512, 512));
-            assert_eq!(mode.accepted.get(), Some(false));
-            assert_visible_faces(&image::imageops::crop_imm(&reference, 224, 224, 64, 64).to_image());
-            // Keep the host, pipelines and targets alive across both directions.
-            for direct in [true, false, true] {
-                mode.direct.set(direct);
-                mode.accepted.set(None);
-                let actual = camera.native_frame(&device, &queue, &mut readback, zoom, offset)?;
-                assert_eq!(actual.dimensions(), reference.dimensions());
-                assert_eq!(mode.accepted.get(), Some(direct), "Bridge did not accept the requested depth mode");
-                assert_visible_faces(&image::imageops::crop_imm(&actual, 224, 224, 64, 64).to_image());
-                let mismatches = color_mismatches(&actual, &reference);
-                eprintln!("native zoom={zoom}, cell={cell_pixels}, offset={offset}, direct={direct}: {mismatches}/262144 pixels differ by >3");
-                assert_eq!(mismatches, 0, "Native direct/composite roundtrip changed final color");
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires a native graphics device; local empty style, no network"]
+#[ignore = "requires a wgpu-compatible graphics device"]
 fn gpu_globe_varying_nonzero_heights_match_high_precision_w_depth() -> Result<()> {
     let (device, queue) = device()?;
-    let mut camera = NativeCamera::new(&device, &queue)?;
-    let resources = RasterPipeline::new(&device, (0x16, 0x30, false, true));
+    let resources = RasterPipeline::new(&device, (wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::TextureFormat::Depth32Float), false, true));
     let palette: Vec<_> = (0..256).flat_map(|_| GOLD).collect();
     write_texture(&queue, &resources.palettes[0], &palette, 256, 1, 4);
     let tile = varying_heights(&device, &queue);
@@ -447,9 +264,11 @@ fn gpu_globe_varying_nonzero_heights_match_high_precision_w_depth() -> Result<()
     let oracle = oracle_pipeline(&device, &resources.layout, 128.0);
     let control = oracle_pipeline(&device, &resources.layout, 32.0);
     // Include both sides of the full-globe snap and near-completed blends.
-    for (zoom, cell_pixels) in [(8.0, 0.5), (10.0, 1.0), (11.0, 2.0), (11.002, 2.0), (11.5, 2.0), (11.99, 2.0)] {
+    for (zoom, cell_pixels) in [(8.0, 0.5), (10.0, 1.0), (11.0005, 2.0), (11.002, 2.0), (11.5, 2.0), (11.99, 2.0)] {
         for offset in [-0.125, 0.0, 0.125] {
-            let parameters = camera.parameters(zoom, offset);
+            let parameters = camera_frame(zoom, offset)?;
+            assert!(parameters.globe && parameters.projection_transition > 0.0);
+            assert!((parameters.zoom - zoom).abs() < 1e-6);
             let uniform = depth_uniform(&parameters, cell_pixels);
             assert_oracle_near_plane_cannot_clip(&uniform);
             let reference = render_depth(&device, &queue, &oracle, &resources, &draw, &uniform, 1.0)?;

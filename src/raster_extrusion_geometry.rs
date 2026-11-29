@@ -2,8 +2,7 @@
 
 use std::cmp::Ordering;
 
-use maplibre_native::WgpuLayerParameters;
-
+use crate::raster_layer::RasterFrame;
 use crate::raster_tiles::VisibleTile;
 
 const CLIP_EPSILON: f64 = 1e-6;
@@ -12,7 +11,7 @@ const TARGET_PIXELS: f64 = 0.5;
 
 /// Curved globe cells cannot use the affine Mercator LOD or traversal estimate.
 /// Keep their source detail; optional averaging is applied independently.
-pub fn projected_plan(parameters: &WgpuLayerParameters, matrix: &[[f32; 4]; 4], extrusion: [f32; 4], opaque: bool) -> [u32; 4] {
+pub fn projected_plan(parameters: &RasterFrame, matrix: &[[f32; 4]; 4], extrusion: [f32; 4], opaque: bool) -> [u32; 4] {
     if parameters.globe && parameters.projection_transition > 0.0 {
         return [1, 1, 0, 0];
     }
@@ -131,7 +130,7 @@ pub fn instance_count(extrusion: [f32; 4], geometry: [u32; 4]) -> u32 {
 /// Equal depths use `(z, y, x)` ties. Invalid depths follow valid depths and retain
 /// their input order; a wholly invalid projection leaves the slice unchanged.
 /// No tile matrix or temporary depth collection is built for comparisons.
-pub fn sort_tiles(parameters: &WgpuLayerParameters, tiles: &mut [VisibleTile]) {
+pub fn sort_tiles(parameters: &RasterFrame, tiles: &mut [VisibleTile]) {
     let world = 512.0 * parameters.zoom.exp2();
     tiles.sort_by(
         |a, b| match (tile_depth(&parameters.projection, world, a), tile_depth(&parameters.projection, world, b)) {

@@ -11,15 +11,15 @@ use gpui_kit::{
 use crate::map_camera::{MapCamera, mercator_y};
 use crate::map_renderer::{MapRequest, Viewport};
 
-/// Logical display size; native rendering may use a larger offscreen viewport.
+/// Logical display size; the renderer may use a larger offscreen viewport.
 const PREVIEW_WIDTH: NonZeroU32 = NonZeroU32::new(640).unwrap();
 const PREVIEW_HEIGHT: NonZeroU32 = NonZeroU32::new(320).unwrap();
 
 mod annotations;
 
 #[cfg(test)]
-#[path = "extent_map/native_tests.rs"]
-mod native_tests;
+#[path = "extent_map/render_tests.rs"]
+mod render_tests;
 
 /// Native source grid values, not dimensions or resolution of the preview.
 #[derive(Clone, Debug)]
@@ -110,7 +110,7 @@ impl ExtentMap {
         self
     }
 
-    /// A native-compatible render, downscaled for display when the preview needs negative zoom.
+    /// An offscreen render, downscaled for display when the preview needs negative zoom.
     pub(super) fn basemap_request(&self, scale: f32) -> Option<MapRequest> {
         let (camera, render_scale) = self.camera?.for_native_preview_render();
         Some(MapRequest {

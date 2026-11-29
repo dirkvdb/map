@@ -3,9 +3,9 @@
 use std::collections::HashSet;
 
 use geo::{Coordinate, LatLonBounds};
-use maplibre_native::WgpuLayerParameters;
 
 use super::{VisibleTile, extrusion_height, intersects_bounds, normalized_mercator, selected_zoom};
+use crate::raster_layer::RasterFrame;
 use crate::raster_source::RasterSource;
 
 // Invalid/pathological projections must not turn into unlimited world-copy or tile scans.
@@ -29,7 +29,7 @@ type Plane = [f64; 4];
 /// Unusable or unbounded projections fall back to a finite camera-centered viewport
 /// (at most 1024 world copies). A fixed traversal budget also permits conservative
 /// coarsening for pathological inputs. Flat coverage APIs are unaffected.
-pub fn visible_tiles(parameters: &WgpuLayerParameters, sources: &[(&RasterSource, f32)], tile_limit: usize) -> Vec<VisibleTile> {
+pub fn visible_tiles(parameters: &RasterFrame, sources: &[(&RasterSource, f32)], tile_limit: usize) -> Vec<VisibleTile> {
     let Some(mut z) = sources.iter().map(|(source, _)| selected_zoom(parameters, source)).max() else {
         return Vec::new();
     };
@@ -49,7 +49,7 @@ pub fn visible_tiles(parameters: &WgpuLayerParameters, sources: &[(&RasterSource
 
 /// Maximum projection-input height in meters across all active/fading sources.
 /// The shared conversion is independent of coverage zoom and cache contents.
-pub fn maximum_height(parameters: &WgpuLayerParameters, sources: &[(&RasterSource, f32)]) -> f64 {
+pub fn maximum_height(parameters: &RasterFrame, sources: &[(&RasterSource, f32)]) -> f64 {
     sources
         .iter()
         .map(|(source, height)| extrusion_height::maximum(parameters, source, *height))
@@ -60,7 +60,7 @@ pub fn maximum_height(parameters: &WgpuLayerParameters, sources: &[(&RasterSourc
 /// `maxheight` is physical meters, unlike the style heights passed to [`visible_tiles`].
 /// Active globe, non-finite projection/height, or unsupported zoom inputs fail
 /// open; this helper never enumerates tiles.
-pub fn tile_visible(parameters: &WgpuLayerParameters, tile: VisibleTile, maxheight: f64) -> bool {
+pub fn tile_visible(parameters: &RasterFrame, tile: VisibleTile, maxheight: f64) -> bool {
     if super::active_globe(parameters) || !(0..=22).contains(&tile.z) || !maxheight.is_finite() {
         return true;
     }
@@ -76,7 +76,7 @@ struct View {
 }
 
 impl View {
-    fn new(parameters: &WgpuLayerParameters, height: f64) -> Self {
+    fn new(parameters: &RasterFrame, height: f64) -> Self {
         let origin = camera_origin(parameters);
         let planes = clip_planes(parameters, origin, height);
         let bounds = planes.as_ref().and_then(|planes| slab_bounds(planes, origin));
@@ -156,13 +156,13 @@ fn sort_tiles(tiles: &mut [VisibleTile], origin: [f64; 2]) {
     });
 }
 
-fn camera_origin(parameters: &WgpuLayerParameters) -> [f64; 2] {
+fn camera_origin(parameters: &RasterFrame) -> [f64; 2] {
     let point = normalized_mercator(Coordinate::latlon(parameters.latitude, parameters.longitude));
     let finite = |value: f64| if value.is_finite() { value } else { 0.5 };
     [finite(point.x()).clamp(-MAX_WORLD_OFFSET, MAX_WORLD_OFFSET), finite(point.y())]
 }
 
-fn fallback_bounds(parameters: &WgpuLayerParameters, [x, y]: [f64; 2]) -> [f64; 4] {
+fn fallback_bounds(parameters: &RasterFrame, [x, y]: [f64; 2]) -> [f64; 4] {
     let world = 512.0 * parameters.zoom.exp2();
     let half_span = |pixels: f64| {
         let span = pixels / (2.0 * world);
@@ -183,7 +183,7 @@ fn bounded_copies([left, top, right, bottom]: [f64; 4]) -> bool {
         && left.abs().max(right.abs()) <= MAX_WORLD_OFFSET + MAX_WORLD_COPIES
 }
 
-fn clip_planes(parameters: &WgpuLayerParameters, origin: [f64; 2], height: f64) -> Option<[Plane; 6]> {
+fn clip_planes(parameters: &RasterFrame, origin: [f64; 2], height: f64) -> Option<[Plane; 6]> {
     let world = 512.0 * parameters.zoom.exp2();
     if !world.is_finite() || world <= 0.0 || !height.is_finite() {
         return None;

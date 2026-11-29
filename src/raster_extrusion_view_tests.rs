@@ -5,7 +5,7 @@ use anyhow::Result;
 use super::*;
 use crate::raster_tiles::{test_support::parameters, tests::coverage_source};
 
-fn orthographic(zoom: f64, longitude: f64, latitude: f64, half_span: f64, bearing: f64) -> WgpuLayerParameters {
+fn orthographic(zoom: f64, longitude: f64, latitude: f64, half_span: f64, bearing: f64) -> RasterFrame {
     let mut p = parameters(zoom);
     p.longitude = longitude;
     p.latitude = latitude;
@@ -268,7 +268,7 @@ fn slab_bounds_keep_camera_inside_slab_and_near_plane_intersections() {
     assert!(expected.is_subset(&actual));
 }
 
-fn sample_inside_clip(p: &WgpuLayerParameters, tile: VisibleTile, height: f64) -> bool {
+fn sample_inside_clip(p: &RasterFrame, tile: VisibleTile, height: f64) -> bool {
     let world = 512.0 * p.zoom.exp2();
     let n = f64::from(1_u32 << tile.z);
     let x = (tile.x as f64 + 0.5) / n * world;

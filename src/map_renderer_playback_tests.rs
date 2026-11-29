@@ -1,10 +1,18 @@
-//! Worker/native integration regressions. GPU cases use local data and no style URLs.
+//! Worker playback regressions. GPU cases use local data and no style URLs.
 
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, ensure};
 use gdal::Metadata as _;
+use gpui_kit::RenderImage;
 use inf::colormap::ColorMapPreset;
 
-use super::*;
-use crate::raster_playback::PlaybackStyle;
+use super::{BasemapStyle, MapFrame, MapRenderer, MapRequest, MapSource, RenderRequest, Viewport, tests};
+use crate::map_camera::MapCamera;
+use crate::raster_playback::{PlaybackFrame, PlaybackRequest, PlaybackStyle};
+use crate::raster_source::RasterSource;
 
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -26,7 +34,7 @@ impl Fixture {
         ensure!(bands.len() == 43, "Fixture must expose every COG band");
         ensure!(
             bands[0].metadata().source_format == tiler::LayerSourceType::CloudOptimizedGeoTiff,
-            "Fixture must use native COG reads"
+            "Fixture must use the COG tile reader"
         );
         Ok(Self { _directory: directory, bands })
     }
@@ -96,7 +104,7 @@ fn send(renderer: &MapRenderer, map: MapRequest, command: PlaybackRequest) -> Re
     renderer.render_layer(map, Some(MapSource::Multiband(anchor, command)), 1.0, false, BasemapStyle::Dark, false)
 }
 
-fn receive_matching(frames: &async_channel::Receiver<MapFrame>, matches: impl Fn(&MapFrame) -> bool) -> Result<MapFrame> {
+fn receive_matching(frames: &async_channel::Receiver<MapFrame>, mut matches: impl FnMut(&MapFrame) -> bool) -> Result<MapFrame> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         ensure!(Instant::now() < deadline, "Local playback worker did not deliver the expected frame");
@@ -121,95 +129,70 @@ fn ready_revision(frame: &MapFrame, revision: u64) -> bool {
         .is_some_and(|playback| playback.revision() == revision && !playback.is_buffering())
 }
 
-fn settled_native(fixture: &Fixture) -> Result<(NativeMap, RenderRequest, RgbaImage)> {
-    settled_native_request(fixture.render_request(fixture.command(0.0, 1, false)))
+fn settled_revision(frame: &MapFrame, revision: u64) -> bool {
+    frame.settled && ready_revision(frame, revision)
 }
 
-fn settled_native_request(request: RenderRequest) -> Result<(NativeMap, RenderRequest, RgbaImage)> {
-    let mut map = NativeMap::with_style(request.map.viewport, Some(tests::DARK_STYLE))?;
-    map.apply_render_request(&request)?;
-    let image = settle(&mut map)?;
-    Ok((map, request, image))
+fn settled_frame(frames: &async_channel::Receiver<MapFrame>, revision: u64) -> Result<MapFrame> {
+    receive_matching(frames, |frame| settled_revision(frame, revision))
 }
 
-fn settle(map: &mut NativeMap) -> Result<RgbaImage> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut image = None;
-    loop {
-        ensure!(Instant::now() < deadline, "Local native playback did not settle");
-        if let Some(texture) = map.poll_frame()? {
-            image = Some(map.read_frame(&texture)?);
-        }
-        if map.is_settled() {
-            return image.context("Settled playback must produce a readback");
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-}
-
-fn freeze_native_callbacks(map: &mut NativeMap) {
-    map.renderer.map_observer().set_did_become_idle_callback(|| {});
-    map.renderer.set_render_requested_callback(|| {});
-    map.needs_frame.set(false);
+fn reference_image(fixture: &Fixture, command: PlaybackRequest) -> Result<Arc<RenderImage>> {
+    let renderer = MapRenderer::with_test_style(tests::DARK_STYLE)?;
+    let revision = command.revision();
+    send(&renderer, fixture.map_request(), command)?;
+    settled_frame(&renderer.frames(), revision)?.image
 }
 
 #[test]
 #[ignore = "requires a wgpu-compatible graphics device; local COG and style, no network"]
-fn manual_band_changes_publish_intermediate_fades_and_settle_at_the_selected_band() -> Result<()> {
+fn worker_manual_band_changes_publish_intermediate_fades_and_settle_at_the_selected_band() -> Result<()> {
     let fixture = Fixture::new()?;
+    let incoming = reference_image(&fixture, fixture.command(42.0, 2, false))?;
+    let incoming = incoming.as_bytes(0).context("Missing selected band readback")?;
     for position in [0.0, 0.25, 19.25] {
-        assert_cold_band_fade(&fixture, position)?;
+        assert_worker_band_fade(&fixture, position, incoming)?;
     }
     Ok(())
 }
 
-fn assert_cold_band_fade(fixture: &Fixture, position: f64) -> Result<()> {
-    let (mut map, mut request, outgoing) = settled_native_request(fixture.render_request(fixture.command(position, 1, false)))?;
-    request.reduce_motion = true;
-    request.playback = Some(fixture.command(42.0, 2, false));
-    let (_, _, incoming) = settled_native_request(request.clone())?;
+fn assert_worker_band_fade(fixture: &Fixture, position: f64, incoming: &[u8]) -> Result<()> {
+    let renderer = MapRenderer::with_test_style(tests::DARK_STYLE)?;
+    let frames = renderer.frames();
+    send(&renderer, fixture.map_request(), fixture.command(position, 1, false))?;
+    let outgoing = settled_frame(&frames, 1)?.image?;
+    let outgoing = outgoing.as_bytes(0).context("Missing outgoing band readback")?;
     assert_ne!(outgoing, incoming);
-    request.reduce_motion = false;
-    request.playback = Some(fixture.command(42.0, 4, false));
-    map.apply_render_request(&request)?;
-    assert!(
-        map.numeric.borrow().playback_frame().unwrap().is_buffering(),
-        "The selected window must not already be cached"
-    );
-    assert_native_band_fade(&mut map, &outgoing, &incoming)?;
-    assert_eq!(map.numeric.borrow().playback_frame().unwrap().position(), 42.0);
+
+    send(&renderer, fixture.map_request(), fixture.command(42.0, 2, false))?;
+    let settled = receive_band_fade(&frames, outgoing, incoming)?;
+    assert_eq!(settled.playback.unwrap().position(), 42.0);
+    assert_eq!(settled.image?.as_bytes(0), Some(incoming));
     Ok(())
 }
 
-fn assert_native_band_fade(map: &mut NativeMap, outgoing: &RgbaImage, incoming: &RgbaImage) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+fn receive_band_fade(frames: &async_channel::Receiver<MapFrame>, outgoing: &[u8], incoming: &[u8]) -> Result<MapFrame> {
     let mut blended = false;
-    let mut final_image = None;
-    while !map.is_settled() {
-        ensure!(Instant::now() < deadline, "Manual band fade did not settle");
-        if let Some(texture) = map.poll_frame()? {
-            let image = map.read_frame(&texture)?;
-            assert_fade_pixel_bounds(&image, outgoing, incoming);
-            blended |= &image != outgoing && &image != incoming;
-            final_image = Some(image);
+    let settled = receive_matching(frames, |frame| {
+        if !frame.playback.is_some_and(|playback| playback.revision() == 2) {
+            return false;
         }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(blended, "The native frame pump must publish the fade, not just its final band");
-    assert!(final_image.as_ref() == Some(incoming));
-    Ok(())
+        let image = frame.image.as_ref().unwrap().as_bytes(0).unwrap();
+        assert_fade_pixel_bounds(image, outgoing, incoming);
+        blended |= image != outgoing && image != incoming;
+        settled_revision(frame, 2)
+    })?;
+    assert!(blended, "The worker must publish the fade, not just its final band");
+    Ok(settled)
 }
 
-fn assert_fade_pixel_bounds(image: &RgbaImage, outgoing: &RgbaImage, incoming: &RgbaImage) {
-    for ((pixel, from), to) in image.pixels().zip(outgoing.pixels()).zip(incoming.pixels()) {
-        for channel in 0..4 {
-            let lower = from[channel].min(to[channel]).saturating_sub(1);
-            let upper = from[channel].max(to[channel]).saturating_add(1);
-            assert!(
-                (lower..=upper).contains(&pixel[channel]),
-                "Fade pixel {pixel:?} must stay between {from:?} and {to:?}, never disappear"
-            );
-        }
+fn assert_fade_pixel_bounds(image: &[u8], outgoing: &[u8], incoming: &[u8]) {
+    assert_eq!(image.len(), outgoing.len());
+    assert_eq!(image.len(), incoming.len());
+    for ((&channel, &from), &to) in image.iter().zip(outgoing).zip(incoming) {
+        let lower = from.min(to).saturating_sub(1);
+        let upper = from.max(to).saturating_add(1);
+        assert!((lower..=upper).contains(&channel), "Fade channel {channel} must stay between {from} and {to}");
     }
 }
 
@@ -369,134 +352,57 @@ fn assert_cleared_worker(renderer: &MapRenderer, frames: &async_channel::Receive
 
 #[test]
 #[ignore = "requires a wgpu-compatible graphics device; local COG and style, no network"]
-fn paused_ready_playback_does_not_renew_an_expired_native_deadline() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let (mut map, _, _) = settled_native(&fixture)?;
-    freeze_native_callbacks(&mut map);
-    map.idle.set(true);
-    let expired = Instant::now() - Duration::from_secs(1);
-    map.deadline = expired;
-    assert!(map.poll_frame()?.is_none());
-    assert_eq!(map.deadline, expired, "A paused, ready raster must not extend the native loading deadline");
-    map.needs_frame.set(true);
-    assert!(map.poll_frame().unwrap_err().to_string().contains("timed out"));
-    assert_eq!(map.deadline, expired);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires a wgpu-compatible graphics device; local COG and style, no network"]
-fn playing_raster_does_not_exempt_stalled_native_work_from_timeout() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let (mut map, mut request, _) = settled_native(&fixture)?;
-    request.playback = Some(fixture.command(0.0, 2, true));
-    map.apply_render_request(&request)?;
-    assert!(!map.numeric.borrow().is_loading());
-    freeze_native_callbacks(&mut map);
-    map.idle.set(false);
-    let expired = Instant::now() - Duration::from_secs(1);
-    map.deadline = expired;
-    assert!(map.poll_frame().unwrap_err().to_string().contains("timed out"));
-    assert_eq!(map.deadline, expired);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires a wgpu-compatible graphics device; local COG and style, no network"]
-fn playing_buffered_raster_does_not_renew_deadline_even_when_native_is_idle() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let (mut map, mut request, _) = settled_native(&fixture)?;
-    request.playback = Some(fixture.command(42.5, 2, true));
-    map.apply_render_request(&request)?;
-    assert!(
-        map.numeric.borrow().is_loading(),
-        "The last partial window must not have been prefetched at band zero"
-    );
-    freeze_native_callbacks(&mut map);
-    map.idle.set(true);
-    let expired = Instant::now() - Duration::from_secs(1);
-    map.deadline = expired;
-    assert!(map.poll_frame().unwrap_err().to_string().contains("timed out"));
-    assert_eq!(map.deadline, expired);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires a wgpu-compatible graphics device; local COG and style, no network"]
-fn ready_playing_raster_renews_deadline_without_changing_the_native_camera() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let (mut map, mut request, _) = settled_native(&fixture)?;
-    let camera_updates = map.camera_updates;
-    request.playback = Some(fixture.command(0.0, 2, true));
-    map.apply_render_request(&request)?;
-    freeze_native_callbacks(&mut map);
-    map.idle.set(true);
-    map.deadline = Instant::now() - Duration::from_secs(1);
-    assert!(map.poll_frame()?.is_some());
-    assert!(map.deadline > Instant::now());
-    assert_eq!(map.camera_updates, camera_updates);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires a wgpu-compatible graphics device; local COG and style, no network"]
-fn shared_band_range_drag_renders_latest_colors_without_changing_anchor_or_clock() -> Result<()> {
+fn worker_shared_band_range_drag_renders_latest_colors_without_changing_dataset_or_clock() -> Result<()> {
     let fixture = Fixture::new()?;
     let command = fixture.command(3.25, 7, false);
-    let (mut map, mut request, before) = settled_native_request(fixture.render_request(command.clone()))?;
-    let camera_updates = map.camera_updates;
-    let anchor = map.raster.as_ref().unwrap().id();
-    std::fs::remove_file(&fixture.bands[0].metadata().path)?;
-    // Simulate a selected-band anchor from the UI; playback must ignore it.
-    request.raster = Some(fixture.bands[3].clone());
-    let mut after = before.clone();
-    for maximum in 601..=700 {
-        request.playback = Some(command.clone().with_style(PlaybackStyle::default().with_range((0.0, maximum as f32))?));
-        map.apply_render_request(&request)?;
-        after = settle(&mut map)?;
-    }
-    assert_ne!(before.as_raw(), after.as_raw());
-    assert_eq!(map.raster.as_ref().unwrap().id(), anchor);
-    assert_eq!(map.numeric.borrow().playback_frame().unwrap().position(), 3.25);
-    assert_eq!(map.camera_updates, camera_updates);
-    assert_final_range_matches_legacy(&fixture, &mut map, request, &after)
+    let expected = reference_image(&fixture, command.clone().with_style(range_style(700.0)?))?;
+    let renderer = MapRenderer::with_test_style(tests::DARK_STYLE)?;
+    let frames = renderer.frames();
+    send(&renderer, fixture.map_request(), command.clone())?;
+    assert_ne!(settled_frame(&frames, 7)?.image?.as_bytes(0), expected.as_bytes(0));
+
+    send_range_drag(&renderer, &fixture, command)?;
+    // The final request is tagged by its selected-band anchor, not a new revision.
+    let tag = fixture.bands[3].metadata().id;
+    let after = receive_matching(&frames, |frame| frame.raster_layer_id == Some(tag) && settled_revision(frame, 7))?;
+    assert_eq!(after.playback, Some(PlaybackFrame::new(fixture.bands[0].metadata().id, 7, 3.25, false)));
+    assert_eq!(after.image?.as_bytes(0), expected.as_bytes(0));
+    Ok(())
 }
 
-fn assert_final_range_matches_legacy(fixture: &Fixture, map: &mut NativeMap, mut request: RenderRequest, after: &RgbaImage) -> Result<()> {
-    // The final pixels must exactly match a direct legacy source restyle.
-    let styled = fixture
-        .bands
-        .iter()
-        .map(|band| band.restyled(ColorMapPreset::Gray, (0.0, 700.0)))
-        .collect::<Result<Vec<_>>>()?;
-    request.playback = Some(PlaybackRequest::new(styled, 0.0, 7, false, 2.0, true));
-    map.apply_render_request(&request)?;
-    let expected = settle(map)?;
-    assert_eq!(after.as_raw(), expected.as_raw());
-    Ok(())
+fn range_style(maximum: f32) -> Result<PlaybackStyle> {
+    PlaybackStyle::default().with_range((0.0, maximum))
+}
+
+fn send_range_drag(renderer: &MapRenderer, fixture: &Fixture, command: PlaybackRequest) -> Result<()> {
+    for maximum in 601..700 {
+        send(renderer, fixture.map_request(), command.clone().with_style(range_style(maximum as f32)?))?;
+    }
+    // Mimic the UI sending a selected-band anchor; pixels must still follow playback.
+    let source = MapSource::Multiband(fixture.bands[3].clone(), command.with_style(range_style(700.0)?));
+    renderer.render_layer(fixture.map_request(), Some(source), 1.0, false, BasemapStyle::Dark, false)
 }
 
 #[test]
 #[ignore = "requires a wgpu-compatible graphics device; local COG and style, no network"]
-fn same_revision_restyle_changes_pixels_without_rewinding_or_updating_camera() -> Result<()> {
+fn worker_same_revision_restyle_changes_pixels_without_rewinding() -> Result<()> {
     let fixture = Fixture::new()?;
-    let request = fixture.render_request(fixture.command(3.25, 7, false));
-    let (mut map, mut request, before) = settled_native_request(request)?;
-    let updates = map.camera_updates;
-    let position = map.numeric.borrow().playback_frame().unwrap().position();
     let styled = fixture
         .bands
         .iter()
         .map(|band| band.restyled(ColorMapPreset::Turbo, (0.0, 600.0)))
         .collect::<Result<Vec<_>>>()?;
-    request.raster = Some(styled[0].clone());
+    let renderer = MapRenderer::with_test_style(tests::DARK_STYLE)?;
+    let frames = renderer.frames();
+    send(&renderer, fixture.map_request(), fixture.command(3.25, 7, false))?;
+    let before = settled_frame(&frames, 7)?;
+    let pixels = before.image?;
+
     // A stale position in a same-revision style snapshot must not become a seek.
-    request.playback = Some(PlaybackRequest::new(styled, 0.0, 7, false, 2.0, true));
-    map.apply_render_request(&request)?;
-    let after = settle(&mut map)?;
-    assert_ne!(before.as_raw(), after.as_raw());
-    assert_eq!(map.numeric.borrow().playback_frame().unwrap().position(), position);
-    assert_eq!(map.camera_updates, updates);
-    assert!(map.camera == Some(request.map.camera));
+    send(&renderer, fixture.map_request(), PlaybackRequest::new(styled, 0.0, 7, false, 2.0, true))?;
+    let after = receive_matching(&frames, |frame| {
+        settled_revision(frame, 7) && frame.image.as_ref().unwrap().as_bytes(0) != pixels.as_bytes(0)
+    })?;
+    assert_eq!(after.playback, before.playback);
     Ok(())
 }
