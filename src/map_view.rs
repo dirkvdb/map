@@ -11,14 +11,16 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Sizable, Theme, TitleBar, alert::Alert};
 use gpui_kit::{
     Anchor, App, AppContext, Bounds, Context, CursorStyle, DispatchPhase, Entity, ExternalPaths, FocusHandle, HoverListenerMode, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, TestSupportExt, Window, canvas, deferred, div, img, rems,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, TestSupportExt, Window, canvas, div, rems,
 };
+
+#[cfg(test)]
+use gpui_kit::{ObjectFit, RenderImage, StyledImage, img};
 
 use crate::background::BackgroundChoice;
 use crate::feature_info::FeatureInfo;
 use crate::map_camera::MapCamera;
-use crate::map_renderer::presentation::{self, NativePresentation, PresentationMode};
 use crate::map_renderer::{BasemapStyle, FrameOutput, MapFrame, MapRenderer, MapRequest, MapSource, Viewport};
 use crate::pixel_info::PixelInfo;
 use crate::raster_panel::{ClearRasters, FitRaster, OpenDataset, RasterPanel, ToggleRasterControls};
@@ -27,7 +29,6 @@ use crate::raster_source::RasterSource;
 use crate::shortcuts::key_binding;
 use crate::vector_source::VectorSource;
 
-#[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), gpui_texture_probe))]
 #[path = "map_view_shared.rs"]
 mod shared;
 
@@ -201,17 +202,14 @@ pub struct MapView {
     _raster_subscription: Subscription,
     _raster_observation: Subscription,
     _theme_observation: Subscription,
-    // Shutdown joins the renderer before releasing the native surface.
     renderer: Option<MapRenderer>,
-    native_surface: Option<NativePresentation>,
-    gpu_only: bool,
-    #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), gpui_texture_probe))]
     shared: Option<shared::SharedPresentation>,
     has_presented: bool,
     drag: Option<MapDrag>,
     coast: Option<MapCoast>,
     coast_frame_pending: bool,
     focus: FocusHandle,
+    #[cfg(test)]
     image: Option<Arc<RenderImage>>,
     traced_frame_vector: Option<u64>,
     error: Option<SharedString>,
@@ -220,38 +218,17 @@ pub struct MapView {
 
 impl MapView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mode = PresentationMode::from_env();
-        let gpu_only = mode == PresentationMode::SharedTexture;
-        if gpu_only {
-            #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), gpui_texture_probe))]
-            match Self::open_shared(window, cx) {
-                Ok(mut view) => {
-                    view.gpu_only = true;
-                    return view;
-                }
-                Err(error) => log::warn!("Shared map textures unavailable; trying a native surface: {error:#}"),
-            }
-            #[cfg(not(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), gpui_texture_probe)))]
-            log::debug!("Shared map textures need the patched desktop build; trying a native surface");
-        }
-        let mut view = Self::with_renderer(None, window, cx);
-        view.gpu_only = gpu_only;
-        if mode == PresentationMode::Readback {
-            view.install_renderer(MapRenderer::new(), cx);
-        } else {
-            view.start_presentation(window, cx);
-        }
+        let mut view = Self::without_renderer(window, cx);
+        view.start_shared(window, cx);
         view
     }
 
-    fn with_renderer(renderer: Option<MapRenderer>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn without_renderer(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let entity = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            let _ = entity.update(cx, |view, _| view.stop_direct_renderer(window));
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = entity.update(cx, |view, _| view.stop_renderer());
             true
         });
-        let task = renderer.as_ref().map(|renderer| Self::watch_frames(renderer, cx));
-        let feature_task = renderer.as_ref().map(|renderer| Self::watch_feature_results(renderer, cx));
         let raster_panel = cx.new(|cx| RasterPanel::new(window, cx));
         let background = cx.new(|cx| SelectState::new(crate::background::choices(), Some(IndexPath::default()), window, cx));
         let background_subscription = cx.subscribe(&background, |view, _, _: &SelectEvent<Vec<BackgroundChoice>>, cx| view.request_render(cx));
@@ -260,14 +237,15 @@ impl MapView {
         let theme_observation = cx.observe_global::<Theme>(|view, cx| view.request_render(cx));
         let raster_subscription = cx.subscribe(&raster_panel, |view, _, event, cx| view.apply_raster_event(event, cx));
         cx.on_app_quit(|view, _| {
-            view.renderer.take();
+            view.stop_renderer();
             async {}
         })
         .detach();
-        cx.on_release_in(window, |view, window, cx| {
-            view.stop_direct_renderer(window);
+        cx.on_release_in(window, |view, _window, _cx| {
+            view.stop_renderer();
+            #[cfg(test)]
             if let Some(image) = view.image.take() {
-                cx.drop_image(image, Some(window));
+                _cx.drop_image(image, Some(_window));
             }
         })
         .detach();
@@ -289,7 +267,7 @@ impl MapView {
             feature_info: cx.new(|_| FeatureInfo::new()),
             vector_hover: None,
             hover_revision: 0,
-            _feature_task: feature_task,
+            _feature_task: None,
             pointer: None,
             raster: None,
             playback: None,
@@ -300,20 +278,18 @@ impl MapView {
             _raster_subscription: raster_subscription,
             _raster_observation: raster_observation,
             _theme_observation: theme_observation,
-            renderer,
-            native_surface: None,
-            gpu_only: false,
-            #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), gpui_texture_probe))]
+            renderer: None,
             shared: None,
             has_presented: false,
             drag: None,
             coast: None,
             coast_frame_pending: false,
             focus,
+            #[cfg(test)]
             image: None,
             traced_frame_vector: None,
             error: None,
-            _frames_task: task,
+            _frames_task: None,
         }
     }
 
@@ -384,7 +360,7 @@ impl MapView {
             while let Ok(frame) = frames.recv().await
                 && this.update_in(cx, |view, window, cx| view.apply_frame(frame, window, cx)).is_ok()
             {}
-            let _ = this.update_in(cx, |view, window, cx| view.direct_renderer_stopped(window, cx));
+            let _ = this.update_in(cx, |view, _, cx| view.renderer_stopped(cx));
         })
     }
 
@@ -433,11 +409,14 @@ impl MapView {
     }
 
     fn apply_frame(&mut self, frame: MapFrame, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(error) = self.check_direct_frame(&frame) {
-            self.fall_back(&error, window, cx);
-            return;
-        }
         if !self.frame_is_current(&frame, cx) {
+            // A shared-texture worker stops on error, even if its request was
+            // superseded by a resize or settings change before the error arrived.
+            if self.renderer.as_ref().is_some_and(MapRenderer::is_viewport)
+                && let Err(error) = &frame.output
+            {
+                self.fail_presentation(error, cx);
+            }
             return;
         }
         if let Some(playback) = frame.playback {
@@ -445,53 +424,47 @@ impl MapView {
             self.raster_panel.update(cx, |panel, cx| panel.apply_playback_frame(playback, window, cx));
             self.update_pixel_info(cx);
         }
-        let needs_repaint = match frame.output {
-            Ok(output) => {
-                self.trace_vector_frame(frame.vector_layer_id, cx);
-                let recovered = self.error.take().is_some();
-                let changed = self.apply_output(output, window, cx);
-
-                if frame.settled
-                    && let Some(source) = frame.vector_layer_id
-                {
-                    self.raster_panel.update(cx, |panel, cx| panel.complete_vector_render(source, cx));
-                }
-                changed || recovered
-            }
+        let output = match frame.output {
+            Ok(output) => output,
             Err(error) => {
-                log::error!("Map rendering failed (background {:?}): {error:#}", frame.basemap);
-                self.error = Some(format!("Couldn’t load the map. {error}").into());
-                if let Some(source) = frame.vector_layer_id {
-                    self.raster_panel.update(cx, |panel, cx| panel.complete_vector_render(source, cx));
-                }
-                true
+                self.fail_presentation(&error, cx);
+                self.complete_vector_render(frame.vector_layer_id, cx);
+                return;
             }
         };
-        if needs_repaint {
+        self.trace_vector_frame(frame.vector_layer_id, cx);
+        let recovered = self.error.take().is_some();
+        let changed = self.apply_output(output, window, cx);
+        if frame.settled {
+            self.complete_vector_render(frame.vector_layer_id, cx);
+        }
+        if changed || recovered {
             cx.notify();
         }
     }
 
-    fn check_direct_frame(&mut self, frame: &MapFrame) -> anyhow::Result<()> {
-        if !self.is_direct() {
-            return Ok(());
-        }
-        match &frame.output {
-            Err(error) => Err(anyhow::anyhow!("{error:#}")),
-            Ok(FrameOutput::Presented) if self.viewport == Some(frame.viewport) => {
-                self.native_surface.as_mut().map_or(Ok(()), NativePresentation::frame_presented)
-            }
-            _ => Ok(()),
+    fn complete_vector_render(&self, source: Option<u64>, cx: &mut Context<Self>) {
+        if let Some(source) = source {
+            self.raster_panel.update(cx, |panel, cx| panel.complete_vector_render(source, cx));
         }
     }
 
-    fn apply_output(&mut self, output: FrameOutput, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn apply_output(&mut self, output: FrameOutput, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         match output {
-            FrameOutput::Image(image) => {
-                self.replace_image(image, window, cx);
+            FrameOutput::Texture => !std::mem::replace(&mut self.has_presented, true),
+            FrameOutput::Image(_image) => {
+                #[cfg(test)]
+                if self.shared.is_none() {
+                    self.replace_image(_image, _window, _cx);
+                    self.has_presented = true;
+                    return true;
+                }
+                self.fail_presentation(
+                    &anyhow::anyhow!("The interactive viewport received a CPU image instead of a shared GPU texture"),
+                    _cx,
+                );
                 true
             }
-            FrameOutput::Presented | FrameOutput::Texture => !std::mem::replace(&mut self.has_presented, true),
         }
     }
 
@@ -518,6 +491,7 @@ impl MapView {
         self.traced_frame_vector = layer_id;
     }
 
+    #[cfg(test)]
     fn replace_image(&mut self, image: Arc<RenderImage>, window: &mut Window, cx: &mut Context<Self>) {
         if self.image.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &image))
             && let Some(previous) = self.image.replace(image)
@@ -570,118 +544,57 @@ impl MapView {
             })
             .or_else(|| self.vector.clone().map(|source| MapSource::Vector(source, vector_color)));
         if let Err(error) = renderer.render_layer(request, source, self.opacity, reduce_motion, basemap, self.tile_boundaries) {
-            log::error!("Could not queue map rendering (background {basemap:?}): {error:#}");
-            self.error = Some(format!("Couldn’t load the map. {error}").into());
-            if let Some(source) = self.vector.as_ref().map(|source| source.id()) {
-                self.raster_panel.update(cx, |panel, cx| panel.complete_vector_render(source, cx));
-            }
+            self.fail_presentation(&error.context(format!("Could not queue map rendering ({basemap:?})")), cx);
+            self.complete_vector_render(self.vector.as_ref().map(|source| source.id()), cx);
+            return;
         }
         cx.notify();
     }
 
-    fn is_direct(&self) -> bool {
-        #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), gpui_texture_probe))]
-        if self.shared.is_some() {
-            return true;
-        }
-        self.native_surface.is_some()
-    }
-
-    fn direct_renderer_stopped(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.is_direct() && self.renderer.is_some() {
-            self.fall_back(&anyhow::anyhow!("Direct map renderer stopped"), window, cx);
+    fn renderer_stopped(&mut self, cx: &mut Context<Self>) {
+        if self.renderer.is_some() {
+            self.fail_presentation(&anyhow::anyhow!("Map rendering thread stopped"), cx);
         }
     }
 
-    fn stop_direct_renderer(&mut self, window: &Window) {
-        if !self.is_direct() {
-            return;
-        }
+    fn stop_renderer(&mut self) {
+        self._frames_task.take();
+        self._feature_task.take();
         self.renderer.take();
-        if let Some(child) = self.native_surface.take() {
-            child.remove(window);
-        }
-        #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), gpui_texture_probe))]
         self.shared.take();
         self.has_presented = false;
     }
 
-    fn fall_back(&mut self, error: &anyhow::Error, window: &Window, cx: &mut Context<Self>) {
-        let failed_native = self.native_surface.is_some();
-        self.stop_direct_renderer(window);
-        if !self.gpu_only {
-            log::warn!("Direct map presentation failed; using readback: {error:#}");
-            self.install_renderer(MapRenderer::new(), cx);
-        } else if failed_native {
-            self.report_gpu_failure(error, cx);
-        } else {
-            log::warn!("Shared map presentation failed; trying a native surface: {error:#}");
-            self.start_presentation(window, cx);
-        }
-    }
-
-    fn start_presentation(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let native = self.start_native(window);
-        match native {
-            Ok(renderer) => self.install_renderer(Ok(renderer), cx),
-            Err(error) if self.gpu_only => self.report_gpu_failure(&error, cx),
-            Err(error) => {
-                log::warn!("Native map presentation unavailable; using readback: {error:#}");
-                self.install_renderer(MapRenderer::new(), cx);
-            }
-        }
-    }
-
-    fn start_native(&mut self, window: &Window) -> anyhow::Result<MapRenderer> {
-        let (renderer, mut child) = presentation::open(window)?;
-        if let (Some(bounds), Some(viewport)) = (self.bounds, self.viewport)
-            && let Err(error) = child.set_bounds(bounds.to_device_pixels(viewport.scale))
-        {
-            drop(renderer);
-            child.remove(window);
-            return Err(error);
-        }
-        self.native_surface = Some(child);
-        Ok(renderer)
-    }
-
-    fn report_gpu_failure(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
-        log::warn!("GPU-only map presentation unavailable: {error:#}");
-        self.error = Some(format!("Couldn’t present the map on the GPU. {error}").into());
+    fn fail_presentation(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        self.stop_renderer();
+        log::warn!("Shared map presentation unavailable: {error:#}");
+        self.error = Some(format!("Couldn’t present the map on the GPU. {error:#}").into());
         cx.notify();
     }
 
     fn retry(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.stop_direct_renderer(window);
-        if self.gpu_only {
-            self.start_presentation(window, cx);
-        } else {
-            self.install_renderer(MapRenderer::new(), cx);
-        }
+        self.stop_renderer();
+        self.start_shared(window, cx);
     }
 
-    fn install_renderer(&mut self, renderer: anyhow::Result<MapRenderer>, cx: &mut Context<Self>) {
-        let renderer = match renderer {
-            Ok(renderer) => renderer,
-            Err(error) => {
-                self.error = Some(format!("Couldn’t load the map. {error}").into());
-                cx.notify();
-                return;
-            }
-        };
+    fn install_renderer(&mut self, renderer: MapRenderer, cx: &mut Context<Self>) -> anyhow::Result<()> {
         self._frames_task = Some(Self::watch_frames(&renderer, cx));
         self._feature_task = Some(Self::watch_feature_results(&renderer, cx));
         self.vector_hover = None;
         self.renderer = Some(renderer);
+        if let Some(viewport) = self.viewport {
+            self.resize_shared(viewport)?;
+        }
+        self.error = None;
         self.requested = None;
         self.request_render(cx);
+        Ok(())
     }
 
-    /// Extent previews render on a worker of their own, so the main map keeps
-    /// its request and camera. Fixtures without a renderer get no preview worker.
+    /// Extent previews use a separate readback renderer; it cannot change the viewport session.
     fn preview_renderer(&self) -> Option<MapRenderer> {
         self.renderer.as_ref()?;
-        MapRenderer::new()
+        MapRenderer::for_extent_preview()
             .map_err(|error| log::warn!("Could not start the extent preview renderer: {error:#}"))
             .ok()
     }
@@ -867,7 +780,6 @@ impl MapView {
         let view = cx.entity().downgrade();
         let previous_bounds = self.bounds;
         let previous_viewport = self.viewport;
-        #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), gpui_texture_probe))]
         let (paint, shared_view) = (self.shared.as_ref().map(|shared| shared.paint.clone()), view.clone());
         let drag_move = cx.listener(|view, event: &MouseMoveEvent, window, cx| view.drag_map(event, window, cx));
         let drag_end = cx.listener(|view, event: &MouseUpEvent, window, cx| {
@@ -878,10 +790,9 @@ impl MapView {
 
         canvas(
             move |bounds, window, cx| Self::measure_map(view, bounds, previous_bounds, previous_viewport, window, cx),
-            move |_bounds, _, window, _cx| {
-                #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), gpui_texture_probe))]
+            move |bounds, _, window, cx| {
                 if let Some(paint) = &paint {
-                    Self::paint_shared(paint, _bounds, window, _cx, shared_view);
+                    Self::paint_shared(paint, bounds, window, cx, shared_view);
                 }
                 Self::track_map_drag(window, drag_move, drag_end);
             },
@@ -912,21 +823,15 @@ impl MapView {
             scale: window.scale_factor(),
         };
         if previous_viewport != Some(viewport) || previous_bounds != Some(bounds) {
-            window.defer(cx, move |window, cx| {
-                let _ = view.update(cx, |view, cx| view.update_map_layout(bounds, viewport, window, cx));
+            window.defer(cx, move |_, cx| {
+                let _ = view.update(cx, |view, cx| view.update_map_layout(bounds, viewport, cx));
             });
         }
     }
 
-    fn update_map_layout(&mut self, bounds: Bounds<Pixels>, viewport: Viewport, window: &Window, cx: &mut Context<Self>) {
-        #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), gpui_texture_probe))]
+    fn update_map_layout(&mut self, bounds: Bounds<Pixels>, viewport: Viewport, cx: &mut Context<Self>) {
         if let Err(error) = self.resize_shared(viewport) {
-            self.fall_back(&error, window, cx);
-        }
-        if let Some(child) = &mut self.native_surface
-            && let Err(error) = child.set_bounds(bounds.to_device_pixels(viewport.scale))
-        {
-            self.fall_back(&error, window, cx);
+            self.fail_presentation(&error, cx);
         }
         self.apply_viewport(bounds, viewport, cx);
     }
@@ -1009,15 +914,11 @@ impl MapView {
                 }
             }))
             .child(self.render_map_canvas(cx));
-        if self.native_surface.is_some() {
-            // The workspace hitbox is behind the native view. Accept drops
-            // on the map hitbox as well when it is on the overlay surface.
-            surface = surface.on_drop(cx.listener(Self::drop_files));
-        }
+        #[cfg(test)]
         if let Some(image) = &self.image {
             surface = surface.child(img(image.clone()).absolute().size_full().object_fit(ObjectFit::Fill));
         }
-        if self.error.is_none() && self.image.is_none() && !self.has_presented {
+        if self.error.is_none() && !self.has_presented {
             surface = surface.child(
                 div()
                     .absolute()
@@ -1209,7 +1110,7 @@ impl MapView {
     fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         TitleBar::new()
             .on_close_window(cx.listener(|view, _, window, _| {
-                view.stop_direct_renderer(window);
+                view.stop_renderer();
                 window.remove_window();
             }))
             .child(
@@ -1235,25 +1136,7 @@ impl MapView {
 
     fn render_map_content(&self, surface: impl IntoElement, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let controls = self.render_map_overlays(window, cx);
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            // Native surfaces occlude the base GPUI hitboxes, even where
-            // their visual content could be left alone. Stack the map's
-            // own input above the swapchain and below the floating controls.
-            .child(self.above_map(surface))
-            .child(self.above_map(controls))
-    }
-
-    fn above_map(&self, element: impl IntoElement) -> gpui_kit::AnyElement {
-        if self.native_surface.is_some() {
-            deferred(element).into_any_element()
-        } else {
-            element.into_any_element()
-        }
+        div().relative().flex().flex_col().flex_1().min_h_0().child(surface).child(controls)
     }
 
     fn render_map_overlays(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1305,7 +1188,7 @@ impl MapView {
 impl Render for MapView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let surface = self.render_surface(cx);
-        let alerts = self.above_map(self.render_alerts(cx));
+        let alerts = self.render_alerts(cx);
         div()
             .id("raster-workspace")
             .key_context("RasterWorkspace")
@@ -1381,7 +1264,7 @@ mod tests {
     fn app_quit_stops_the_renderer_even_when_the_map_entity_is_retained(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (view, _window) = open_test_map(size(px(800.), px(600.)), cx);
-        let renderer = MapRenderer::new().unwrap();
+        let renderer = MapRenderer::for_extent_preview().unwrap();
         let frames = renderer.frames();
         cx.update(|cx| view.update(cx, |view, _| view.renderer = Some(renderer)));
         cx.quit();
@@ -2862,7 +2745,7 @@ mod tests {
         let mut view = None;
         let handle = cx.open_window(size(px(1200.0), px(760.0)), |window, cx| {
             let map = cx.new(|cx| {
-                let mut map = MapView::with_renderer(None, window, cx);
+                let mut map = MapView::without_renderer(window, cx);
                 // Pump worker channels on the deterministic test thread instead
                 // of registering listeners that accept foreign-thread wakeups.
                 map.renderer = Some(renderer);
@@ -3636,19 +3519,48 @@ mod tests {
     }
 
     fn new_test_map(window: &mut Window, cx: &mut Context<MapView>) -> MapView {
-        MapView::with_renderer(None, window, cx)
+        MapView::without_renderer(window, cx)
     }
 
     #[gpui_kit::test]
-    fn gpu_only_reports_an_unavailable_surface_without_starting_readback(cx: &mut TestAppContext) {
+    fn unavailable_shared_textures_do_not_start_readback(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (view, handle) = open_test_map(size(px(800.), px(600.)), cx);
         cx.update_window(handle.into(), |_, window, cx| {
             view.update(cx, |view, cx| {
-                view.gpu_only = true;
-                view.start_presentation(window, cx);
-                assert!(view.renderer.is_none(), "A headless window must not fall back to readback in GPU-only mode");
+                view.start_shared(window, cx);
+                assert!(view.renderer.is_none(), "A headless window must not fall back to readback");
                 assert!(view.error.is_some(), "The missing GPU surface should be reported");
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_frame_reports_the_gpu_error_even_after_resize(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, handle) = open_test_map(size(px(800.), px(600.)), cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                let frame = MapFrame {
+                    viewport: Viewport {
+                        width: NonZeroU32::MIN,
+                        height: NonZeroU32::MIN,
+                        scale: 1.0,
+                    },
+                    basemap: BasemapStyle::Dark,
+                    tile_boundaries: false,
+                    globe: false,
+                    raster_layer_id: None,
+                    vector_layer_id: None,
+                    settled: false,
+                    playback: None,
+                    output: Err(anyhow::anyhow!("GPU device lost")),
+                };
+                view.renderer = Some(MapRenderer::for_viewport().unwrap());
+                assert!(!view.frame_is_current(&frame, cx));
+                view.apply_frame(frame, window, cx);
+                assert!(view.error.as_ref().is_some_and(|error| error.contains("GPU device lost")));
             });
         })
         .unwrap();

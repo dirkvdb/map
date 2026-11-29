@@ -2943,8 +2943,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast"
 version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a069272b90d908d15152711b38153edabcf67a5dcc490123197af7fd9ad78d9d"
+source = "git+https://github.com/dirkvdb/gpui-fast?rev=d737dae90cde062becb4f8f09e1c123d620c051d#d737dae90cde062becb4f8f09e1c123d620c051d"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -3015,8 +3014,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-apple"
 version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94395e1c8cc1e0795d3bac933d8701582eb3e6b274db09919dca24eab379d801"
+source = "git+https://github.com/dirkvdb/gpui-fast?rev=d737dae90cde062becb4f8f09e1c123d620c051d#d737dae90cde062becb4f8f09e1c123d620c051d"
 dependencies = [
  "anyhow",
  "async-task",
@@ -3055,8 +3053,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-linux"
 version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a92c93a4828b4d54f47bad288950da47f2fbaa51bd8b845ac5ef14d86c5f7c8e"
+source = "git+https://github.com/dirkvdb/gpui-fast?rev=d737dae90cde062becb4f8f09e1c123d620c051d#d737dae90cde062becb4f8f09e1c123d620c051d"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -3100,8 +3097,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-macos"
 version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a33d8962910c761956b806a318f8ae4d2b582066cc440a6be3502ddaaa1272cb"
+source = "git+https://github.com/dirkvdb/gpui-fast?rev=d737dae90cde062becb4f8f09e1c123d620c051d#d737dae90cde062becb4f8f09e1c123d620c051d"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -3140,9 +3136,8 @@ dependencies = [
 
 [[package]]
 name = "gpui-fast-macros"
-version = "0.1.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16cfa16e2c6ccbd380a63404fb13c121e6251e5de66b53917c02b295394725e2"
+version = "0.1.15"
+source = "git+https://github.com/dirkvdb/gpui-fast?rev=d737dae90cde062becb4f8f09e1c123d620c051d#d737dae90cde062becb4f8f09e1c123d620c051d"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -3153,8 +3148,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-platform"
 version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27afaeacefaeeb7b3c509a6447375afa13dbf17f9fa4a99c534d6bad59b48b47"
+source = "git+https://github.com/dirkvdb/gpui-fast?rev=d737dae90cde062becb4f8f09e1c123d620c051d#d737dae90cde062becb4f8f09e1c123d620c051d"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -3170,8 +3164,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-web"
 version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cebce373802858838045347792f4aa634591a73739582664ac2019a0348bbff1"
+source = "git+https://github.com/dirkvdb/gpui-fast?rev=d737dae90cde062becb4f8f09e1c123d620c051d#d737dae90cde062becb4f8f09e1c123d620c051d"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3200,8 +3193,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-wgpu"
 version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c02b5c6805781c8978d568df0bd62845a728bc9ac176ec8c4337b65a5daf41f"
+source = "git+https://github.com/dirkvdb/gpui-fast?rev=d737dae90cde062becb4f8f09e1c123d620c051d#d737dae90cde062becb4f8f09e1c123d620c051d"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3228,8 +3220,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-windows"
 version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e07b0bad5ff42b905882f91797540299a6747a1a34d07696083e3be3bb580c67"
+source = "git+https://github.com/dirkvdb/gpui-fast?rev=d737dae90cde062becb4f8f09e1c123d620c051d#d737dae90cde062becb4f8f09e1c123d620c051d"
 dependencies = [
  "accesskit",
  "accesskit_windows",

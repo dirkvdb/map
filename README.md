@@ -11,17 +11,8 @@ A GPUI desktop geospatial viewer with a vector basemap rendered by `mln-rs` (Map
 
 ## Build and run
 
-To run the main Map app with the same shared-texture support as the packaged
-builds, run this from the repository root inside the development shell (requires
-Python and Git; the dataset is optional):
-
-```sh
-python3 scripts/run_texture_probe.py --map --release path/to/data.tif
-```
-
-`just run` uses the same patched build. On Windows, use `py -3` if `python3`
-is not on your `PATH`. Plain Cargo builds are also supported, but build against
-unpatched GPUI and use native GPU surfaces:
+Run these commands from the repository root inside the development shell.
+`just run` uses the same Cargo build.
 
 ```sh
 cargo build --locked --release
@@ -34,88 +25,32 @@ Palette and range edits reuse cached raw GPU tiles without regenerating PNGs. Ti
 
 ## Main map presentation
 
-Packaged Linux, macOS, and Windows builds and patched development builds prefer
-shared GPU textures. MapLibre renders into a texture ring that GPUI composites
-in the same paint. The platforms share the buffer ring and paint loop: Linux
-uses GPUI's wgpu device and queue on Wayland or X11, macOS uses GPUI's Metal
-device and queue, and Windows uses shared textures and GPU-side fences between
-Direct3D 12 and Direct3D 11. The map worker still handles local sources and data
-requests. Map controls and dialogs remain GPUI overlays, and extent previews
-still use readback.
+Map uses shared GPU textures for the main viewport on Linux, macOS, and Windows.
+MapLibre renders into a texture ring that GPUI composites in the same paint.
+Linux uses GPUI’s wgpu device and queue on Wayland or X11, macOS uses GPUI’s
+Metal device and queue, and Windows shares textures between Direct3D 12 and
+Direct3D 11 with GPU-side fences. The interactive viewport requires a shared
+GPU texture and has no CPU readback mode. If GPU setup or rendering fails, Map
+shows the error without switching renderers. The static Geospatial extent
+preview in Dataset properties uses a separate renderer and may read back pixels.
 
-| `MAP_GPU_PRESENT` | Main viewport |
-| --- | --- |
-| Unset or `texture` | Prefer shared GPU textures. If unavailable, try a native GPU composition surface. Report an error if neither works; no CPU readback. Plain Cargo builds start with the native GPU surface. |
-| `1` | Use a native GPU composition surface, with CPU readback on failure. |
-| `0` | Force CPU readback. |
+`Cargo.toml` pins the GPUI Fast 0.1.15 [Map fork](https://github.com/dirkvdb/gpui-fast/tree/map-gpui-fast-0.1.15)
+for both development and packaged builds. The Windows MinGW packager still
+patches the separate `gpui-pre-windows` dependency for runtime HLSL compilation.
 
-On Linux or macOS:
+Set `RUST_LOG=map=info,map::frame_timing=debug` to check presentation. Main map
+frames should log `output=texture` and `readback_us=0`.
 
-```sh
-MAP_GPU_PRESENT=0 python3 scripts/run_texture_probe.py --map --release path/to/data.tif
-```
-
-On Windows (PowerShell):
-
-```powershell
-$env:MAP_GPU_PRESENT = '0'
-py -3 scripts/run_texture_probe.py --map --release path/to/data.tif
-```
-
-When using a native surface, compositors that configure the swapchain as opaque
-can render transparent map areas black (for example, with the `None` basemap).
-
-To compare, run the same dataset and window size with `MAP_GPU_PRESENT` unset
-and with `MAP_GPU_PRESENT=0`.
-Set `RUST_LOG=map=info,map::frame_timing=debug` to log `render_us` (frame demand to
-renderer completion) and `readback_us` (readback plus conversion to a GPUI image;
-zero for direct presentation). These timings do not include GPUI image upload or
-compositor latency. Look for `output=texture` for shared textures,
-`output=surface` for native GPU surfaces, or `output=image` for CPU readback.
-Both GPU paths should report `readback_us=0`.
-
-Linux has been exercised on Wayland and XWayland. The Windows and macOS
-adapters still need native GPU runtime testing.
-
-### Standalone probe
+### Standalone shared-texture probe (Linux)
 
 ```sh
-cargo run --locked --release --example wayland_present
+cargo run --locked --release --example texture_present
+MAP_TEXTURE_PROBE_SMOKE=1 cargo run --locked --release --example texture_present
 ```
 
-This standalone example needs Linux, Wayland, and a Vulkan-capable GPU. It uses
-an offline GeoJSON fixture and presents `mln-rs` frames directly to a GPUI Fast
-child surface. Click the GPUI zoom control (or press `Z`) and resize the window
-to exercise the GPU path. The probe checks that the session supports presentation
-but not readback, and logs presented frames without accessing their pixels.
-
-The standalone probe does not exercise the app’s raster layers or map tools.
-
-### Standalone shared-texture probe
-
-```sh
-python3 scripts/run_texture_probe.py
-python3 scripts/run_texture_probe.py --smoke
-# Select GPUI's X11 backend on a session that also offers X11 or XWayland:
-env -u WAYLAND_DISPLAY python3 scripts/run_texture_probe.py --smoke
-```
-
-This standalone probe renders an offline, partially transparent GeoJSON layer
-into a ring of GPUI-owned wgpu textures. GPUI composites them beneath its zoom
-button. There is no CPU pixel readback, GPU transfer copy, or native child
-surface. MapLibre keeps its background runtime, but GPUI services its graphics
-work during paint, before GPUI submits its own draw on the shared queue. The
-probe does not wait for GPU completion in paint.
-
-Click **Zoom in** or resize the window to exercise it. The probe retains the
-last texture until the resized session delivers a frame. The smoke run changes
-the viewport size and checks for two frames at alternating zoom levels on each
-side of the resize. It logs the backend, texture slot, frame size, and scale.
-
-The runner and packagers apply a common hook and one backend patch to copies
-of the pinned `gpui-fast` crates under `target/gpui-texture-probe/`. They leave
-Cargo's cache and the lockfile unchanged. The standalone probe remains Linux-only. Color and alpha
-parity with readback have not been verified.
+The offline probe draws a GeoJSON layer into GPUI textures. The smoke run zooms,
+resizes, then exits after four painted frames. Unset `WAYLAND_DISPLAY` to use
+X11 on a session with X11 or XWayland.
 
 ## Offline renderer tests
 

@@ -35,7 +35,7 @@ impl SharedPresentation {
         let watch = cx.spawn_in(window, async move |view, cx| {
             loop {
                 let event = receive.recv().await.ok()?;
-                view.update_in(cx, |view, window, cx| view.shared_event(event, window, cx)).ok()?;
+                view.update_in(cx, |view, _, cx| view.shared_event(event, cx)).ok()?;
             }
         });
         Ok(Self {
@@ -141,7 +141,11 @@ impl SharedPaint {
         let Some(active) = &self.active else { return Ok(None) };
         let result = active.driver.service();
         if active.driver.is_finished() {
+            let current = active.generation == self.generation;
             self.active = None;
+            if current {
+                result?;
+            }
             return Ok(None);
         }
         result?;
@@ -179,19 +183,23 @@ impl SharedPaint {
 }
 
 impl MapView {
-    pub(super) fn open_shared(window: &mut Window, cx: &mut Context<Self>) -> Result<Self> {
-        let shared = SharedPresentation::new(window, cx)?;
-        let mut view = Self::with_renderer(Some(MapRenderer::new()?), window, cx);
-        view.shared = Some(shared);
-        Ok(view)
+    pub(super) fn start_shared(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.open_shared(window, cx) {
+            self.fail_presentation(&error, cx);
+        }
     }
 
-    fn shared_event(&mut self, event: DriverEvent, window: &Window, cx: &mut Context<Self>) {
+    fn open_shared(&mut self, window: &Window, cx: &mut Context<Self>) -> Result<()> {
+        self.shared = Some(SharedPresentation::new(window, cx)?);
+        self.install_renderer(MapRenderer::for_viewport()?, cx)
+    }
+
+    fn shared_event(&mut self, event: DriverEvent, cx: &mut Context<Self>) {
         let Some(shared) = &self.shared else { return };
         if let DriverEvent::Attach(generation, session) = event {
             match ActiveSession::new(generation, session) {
                 Ok(active) => shared.paint.borrow_mut().active = Some(active),
-                Err(error) => return self.fall_back(&error, window, cx),
+                Err(error) => return self.fail_presentation(&error, cx),
             }
         }
         cx.notify();
@@ -213,12 +221,12 @@ impl MapView {
         }
         // GPUI can replay the current scene. Insert the consumer-to-producer
         // sync and return the slot only after GPUI submits its replacement.
-        window.defer(cx, move |window, cx| {
-            let _ = view.update(cx, |view, cx| view.finish_shared_paint(result, window, cx));
+        window.defer(cx, move |_, cx| {
+            let _ = view.update(cx, |view, cx| view.finish_shared_paint(result, cx));
         });
     }
 
-    fn finish_shared_paint(&mut self, result: Result<Option<DisplayFrame>>, window: &Window, cx: &mut Context<Self>) {
+    fn finish_shared_paint(&mut self, result: Result<Option<DisplayFrame>>, cx: &mut Context<Self>) {
         let Some(shared) = &self.shared else { return };
         let mut paint = shared.paint.borrow_mut();
         let (retired, result) = match result {
@@ -230,7 +238,7 @@ impl MapView {
             // Never give the producer a sampled slot if synchronization failed.
             paint.active.take();
             drop(paint);
-            self.fall_back(&error, window, cx);
+            self.fail_presentation(&error, cx);
         }
         drop(retired);
     }

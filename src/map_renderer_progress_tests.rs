@@ -73,8 +73,8 @@ fn render_activity_after_idle_requires_another_idle_transition() {
 #[test]
 fn a_presented_frame_can_notify_readiness_without_supplying_an_image() {
     let mut progress = FrameProgress::default();
-    let (first, settled) = progress.update(Some(FrameOutput::Presented), false).unwrap();
-    assert!(matches!(first, FrameOutput::Presented));
+    let (first, settled) = progress.update(Some(FrameOutput::Texture), false).unwrap();
+    assert!(matches!(first, FrameOutput::Texture));
     assert!(!settled);
 
     let (finished, settled) = progress.update(None, true).unwrap();

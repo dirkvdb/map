@@ -29,7 +29,7 @@ let
     targets = [ "x86_64-pc-windows-gnu" ];
   };
   # Cargo's paths override changes source only, preserving the locked dependency
-  # graph and leaving ordinary development builds on the upstream crate.
+  # graph. GPUI Fast itself is pinned to the shared-texture fork in Cargo.toml.
   patchWindowsCrate =
     name: patch:
     let
@@ -46,7 +46,6 @@ let
       };
       patches = [ patch ];
     };
-  gpuiWindows = patchWindowsCrate "gpui-fast-windows" ./gpui-windows-shaders.patch;
   gpuiPreWindows = patchWindowsCrate "gpui-pre-windows" ./gpui-pre-windows-shaders.patch;
 in
 assert lib.assertMsg pkgs.stdenv.hostPlatform.isLinux "Windows cross-compilation requires Linux";
@@ -68,7 +67,6 @@ pkgs.writeText "map-windows-package.json" (
     libraryPath = lib.makeLibraryPath (map libraryOutput libraries);
 
     gdal = "${targetPkgs.pkg-mod-gdal}";
-    gpuiWindows = "${gpuiWindows}";
     gpuiPreWindows = "${gpuiPreWindows}";
   }
 )

@@ -25,7 +25,7 @@ impl Harness {
         });
         let mut view = None;
         let window = cx.open_window(size(px(1000.0), px(1100.0)), |window, cx| {
-            let map = cx.new(|cx| MapView::with_renderer(None, window, cx));
+            let map = cx.new(|cx| MapView::without_renderer(window, cx));
             view = Some(map.clone());
             Root::new(map, window, cx)
         });

@@ -9,7 +9,7 @@ fn with_map(cx: &mut TestAppContext, test: impl FnOnce(&gpui_kit::Entity<MapView
     cx.update(gpui_kit::init);
     let mut view = None;
     let handle = cx.open_window(size(px(1000.), px(800.)), |window, cx| {
-        let map = cx.new(|cx| MapView::with_renderer(None, window, cx));
+        let map = cx.new(|cx| MapView::without_renderer(window, cx));
         view = Some(map.clone());
         gpui_kit::base::Root::new(map, window, cx)
     });

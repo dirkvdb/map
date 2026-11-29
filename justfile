@@ -15,7 +15,7 @@ test_release test_name='':
 test: test_release
 
 run args='':
-    python3 scripts/run_texture_probe.py --map --release -- {{ args }}
+    cargo run --locked --release -- {{ args }}
 
 [windows]
 set shell := ["pwsh", "-NoLogo", "-NoProfile", "-Command"]

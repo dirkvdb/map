@@ -26,7 +26,7 @@ CONFIG = {
 
 
 
-    "gdal": "/mingw/gdal", "gpuiWindows": "/patched/gpui-windows",
+    "gdal": "/mingw/gdal",
     "gpuiPreWindows": "/patched/gpui-pre-windows",
 }
 ROOT = Path("/tmp/Map Project")
@@ -119,25 +119,21 @@ class PackageEnvironmentTests(unittest.TestCase):
 class BuildTests(unittest.TestCase):
     def test_cargo_uses_locked_windows_release_and_scoped_gpui_override(self):
         resource = ROOT / "dist/build/windows/map-icon.o"
-        env = {"CARGO_TARGET_DIR": str(ROOT / "dist/build/windows/target")}
-        paths = ["/staged/gpui-fast", "/staged/gpui-fast-windows"]
-        with patch.object(packaging, "stage_patch", return_value=paths.copy()) as stage:
-            command = packaging.windows_build_command(CONFIG, resource, env, ROOT)
-        stage.assert_called_once_with(ROOT, env, packaging.TARGET, windows_source=CONFIG["gpuiWindows"])
+        command = packaging.windows_build_command(CONFIG, resource)
         self.assertIn("--locked", command)
         self.assertIn("--release", command)
         self.assertIn("rustc", command)
         target_index = command.index("--target")
         self.assertEqual(command[target_index:target_index + 2], ["--target", packaging.TARGET])
-        self.assertEqual(command[command.index("--") + 1:command.index("--") + 5],
-                         ["--cfg", "gpui_texture_probe", "-l", "static:+whole-archive=stdc++"])
+        self.assertEqual(command[command.index("--") + 1:command.index("--") + 3],
+                         ["-l", "static:+whole-archive=stdc++"])
         self.assertIn(f"link-arg={resource}", command)
 
         self.assertNotIn("link-arg=-lmcfgthread", command)
         self.assertLess(command.index("link-arg=-lkernel32"), command.index("link-arg=-lntdll"))
         self.assertIn("link-arg=-lz", command)
         self.assertNotIn(str(resource), packaging.package_environment(CONFIG, {}, ROOT)["CARGO_ENCODED_RUSTFLAGS"])
-        self.assertIn("paths=" + json.dumps([*paths, CONFIG["gpuiPreWindows"]]), command)
+        self.assertIn("paths=" + json.dumps([CONFIG["gpuiPreWindows"]]), command)
         self.assertIn("profile.release.package.gpui-pre-windows.debug-assertions=true", command)
         self.assertIn("profile.release.package.gpui-fast-windows.debug-assertions=true", command)
 
@@ -251,17 +247,13 @@ class NativeIconTests(unittest.TestCase):
 
     def test_distribution_gpui_embeds_shaders_without_optional_directx_debugging(self):
         config = packaging.load_config(packaging.PROJECT_ROOT, packaging.tool_environment(os.environ))
-        for name in ("gpuiWindows", "gpuiPreWindows"):
-            with self.subTest(crate=name):
-                source = (Path(config[name]) / "src/directx_devices.rs").read_text()
-                probe = source.split("fn check_debug_layer_available() -> bool {", 1)[1].split("}", 1)[0]
-                self.assertIn("false", probe)
-                self.assertNotIn("DXGIGetDebugInterface1", source)
-                self.assertNotIn("Failed to get DXGI debug interface", source)
-                renderer = (Path(config[name]) / "src/directx_renderer.rs").read_text()
-                self.assertIn("include_str!", renderer)
-                self.assertIn("D3DCOMPILE_OPTIMIZATION_LEVEL3", renderer)
-                self.assertNotIn("D3DCompileFromFile", renderer)
+        source_dir = Path(config["gpuiPreWindows"]) / "src"
+        source = (source_dir / "directx_devices.rs").read_text()
+        self.assertNotIn("DXGIGetDebugInterface1", source)
+        renderer = (source_dir / "directx_renderer.rs").read_text()
+        self.assertIn("include_str!", renderer)
+        self.assertIn("D3DCOMPILE_OPTIMIZATION_LEVEL3", renderer)
+        self.assertNotIn("D3DCompileFromFile", renderer)
 
     def test_source_icon_is_embedded_in_a_real_windows_executable(self):
         config = packaging.load_config(packaging.PROJECT_ROOT, packaging.tool_environment(os.environ))

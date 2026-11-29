@@ -13,7 +13,7 @@ fn open_map(cx: &mut TestAppContext) -> (Entity<MapView>, AnyWindowHandle) {
     });
     let mut view = None;
     let handle = cx.open_window(size(px(900.0), px(600.0)), |window, cx| {
-        let map = cx.new(|cx| MapView::with_renderer(None, window, cx));
+        let map = cx.new(|cx| MapView::without_renderer(window, cx));
         view = Some(map.clone());
         Root::new(map, window, cx)
     });

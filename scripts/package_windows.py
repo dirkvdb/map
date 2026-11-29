@@ -12,7 +12,6 @@ import subprocess
 from pathlib import Path
 
 from appimage_bundle import tool_environment
-from gpui_texture_build import build_command, stage_patch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TARGET = "x86_64-pc-windows-gnu"
@@ -32,7 +31,7 @@ def package_environment(config, environ, root):
     if platform.system() != "Linux":
         raise ValueError("Windows cross-compilation requires Linux")
     required = ("target", "cc", "cxx", "ar", "rc", "objdump", "magick", "toolPath",
-                "pkgConfigPath", "libraryPath", "gdal", "gpuiWindows", "gpuiPreWindows")
+                "pkgConfigPath", "libraryPath", "gdal", "gpuiPreWindows")
     missing = [key for key in required if not isinstance(config.get(key), str) or not config[key]]
     if missing:
         raise ValueError("Missing Windows package configuration: " + ", ".join(missing))
@@ -117,24 +116,19 @@ def prepare_resources(config, env, root):
     return resource
 
 
-def windows_build_command(config, resource, env, root):
-    paths = stage_patch(root, env, TARGET, windows_source=config["gpuiWindows"])
-    paths.append(config["gpuiPreWindows"])
-    return build_command(
-        paths, target=TARGET,
-        # Select GPUI's runtime compiler, patched to use embedded, optimized HLSL.
-        cargo_args=(
-            "--config", "profile.release.package.gpui-fast-windows.debug-assertions=true",
-            "--config", "profile.release.package.gpui-pre-windows.debug-assertions=true",
-        ),
-        rustc_args=(
-            # Keep later unqualified -lstdc++ requests from extracting DLL import
-            # thunks for symbols first referenced by GDAL and its native dependencies.
-            "-l", "static:+whole-archive=stdc++", "-C", f"link-arg={resource}",
-            # Resolve HDF5's zlib dependency after its consumers.
-            "-C", "link-arg=-lz", "-C", "link-arg=-lkernel32", "-C", "link-arg=-lntdll",
-        ),
-    )
+def windows_build_command(config, resource):
+    return [
+        "cargo", "rustc", "--locked", "--release", "--bin", "map", "--target", TARGET,
+        "--config", "paths=" + json.dumps([config["gpuiPreWindows"]]),
+        # Select the optimized runtime HLSL compiler in both GPUI variants.
+        "--config", "profile.release.package.gpui-fast-windows.debug-assertions=true",
+        "--config", "profile.release.package.gpui-pre-windows.debug-assertions=true",
+        # Keep later unqualified -lstdc++ requests from extracting DLL import
+        # thunks for symbols first referenced by GDAL and its native dependencies.
+        "--", "-l", "static:+whole-archive=stdc++", "-C", f"link-arg={resource}",
+        # Resolve HDF5's zlib dependency after its consumers.
+        "-C", "link-arg=-lz", "-C", "link-arg=-lkernel32", "-C", "link-arg=-lntdll",
+    ]
 
 
 def package_executable(binary, output, config, env):
@@ -178,7 +172,7 @@ def main():
         env = package_environment(config, os.environ, PROJECT_ROOT)
         check_build_inputs(config)
         resource = prepare_resources(config, env, PROJECT_ROOT)
-        command = windows_build_command(config, resource, env, PROJECT_ROOT)
+        command = windows_build_command(config, resource)
         print(shlex.join(command), flush=True)
         if args.check:
             for name in (f"CC_{TARGET_KEY}", f"CXX_{TARGET_KEY}", "GDAL_HOME", "CARGO_TARGET_DIR"):

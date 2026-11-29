@@ -16,7 +16,7 @@ use mln_rs::{
 use serde_json::{Value, json};
 
 use super::shared::TextureTarget;
-use super::{BasemapStyle, FeatureQuery, FrameOutput, MapRequest, PlaybackFrame, PreparedTarget, RasterSource, RenderRequest, VectorSource, Viewport};
+use super::{BasemapStyle, FeatureQuery, FrameOutput, MapRequest, PlaybackFrame, RasterSource, RenderRequest, VectorSource, Viewport};
 use crate::raster_layer::RasterLayer;
 use crate::raster_playback::PlaybackRequest;
 
@@ -58,7 +58,7 @@ pub(super) struct RustMap {
 }
 
 impl RustMap {
-    pub(super) fn new(request: &RenderRequest, json: Option<&str>, target: Option<PreparedTarget>) -> Result<Self> {
+    pub(super) fn new(request: &RenderRequest, json: Option<&str>) -> Result<Self> {
         let viewport = request.map.viewport;
         let size = viewport_size(viewport);
         let registry = numeric::registry()?;
@@ -71,11 +71,11 @@ impl RustMap {
         options.map.constrain_mode = constrain_mode(request.unconstrained_camera);
         let (map, created) = runtime.create_map(options)?;
         created.wait()?;
-        let texture = request.texture.as_deref();
-        let (frames, options) = Frames::new(target.is_some(), texture.map(|texture| texture.generation));
+        let texture = request.target.shared();
+        let (frames, options) = Frames::new(texture.map(|texture| texture.generation));
         let (session, numeric) = match texture {
             Some(texture) => attach_texture(&map, viewport, options, texture)?,
-            None => attach(&map, viewport, options, target)?,
+            None => attach_offscreen(&map, viewport, options)?,
         };
         load_style(&map, request.basemap, json)?;
         Ok(Self {
@@ -291,10 +291,10 @@ impl RustMap {
     }
 
     pub(super) fn needs_new_target(&self, request: &RenderRequest) -> bool {
-        if let Some(texture) = &request.texture {
+        if let Some(texture) = request.target.shared() {
             return self.frames.texture != Some(texture.generation);
         }
-        !self.frames.presentation && self.viewport.scale != request.map.viewport.scale
+        self.viewport.scale != request.map.viewport.scale
     }
 
     pub(super) fn is_settled(&self) -> bool {
@@ -330,7 +330,6 @@ impl RustMap {
 struct Frames {
     request: u64,
     in_flight: Option<(u64, Instant)>,
-    presentation: bool,
     texture: Option<u64>,
     redraw: Arc<AtomicBool>,
     ready: mpsc::Receiver<()>,
@@ -340,7 +339,7 @@ struct Frames {
 }
 
 impl Frames {
-    fn new(presentation: bool, texture: Option<u64>) -> (Self, AttachOptions) {
+    fn new(texture: Option<u64>) -> (Self, AttachOptions) {
         let redraw = Arc::new(AtomicBool::new(false));
         let (notify, ready) = mpsc::sync_channel(1);
         let options = AttachOptions {
@@ -356,7 +355,6 @@ impl Frames {
         let frames = Self {
             request: 0,
             in_flight: None,
-            presentation,
             texture,
             redraw,
             ready,
@@ -432,7 +430,6 @@ impl Frames {
             let size = view.extent.size;
             let (name, readback) = match output {
                 FrameOutput::Image(_) => ("image", rendered.elapsed()),
-                FrameOutput::Presented => ("surface", Duration::ZERO),
                 FrameOutput::Texture => ("texture", Duration::ZERO),
             };
             log::debug!(target: "map::frame_timing", "output={} frame={} {}x{} scale={} render_us={} readback_us={}",
@@ -447,9 +444,6 @@ impl Frames {
             // GPUI acquires the slot in the same paint that submits it. The
             // worker forwards only its normal playback and readiness metadata.
             return Ok(FrameOutput::Texture);
-        }
-        if self.presentation {
-            return Ok(FrameOutput::Presented);
         }
         let pixels = to_bgra(bounded(session.read_texture()?)?)?;
         Ok(FrameOutput::from_pixels(pixels))
@@ -493,30 +487,12 @@ impl RasterAttachment {
     }
 }
 
-fn attach(map: &Map, viewport: Viewport, options: AttachOptions, surface: Option<PreparedTarget>) -> Result<(RenderSession, NumericState)> {
+fn attach_offscreen(map: &Map, viewport: Viewport, options: AttachOptions) -> Result<(RenderSession, NumericState)> {
     let size = viewport_size(viewport);
-    let (surface, device) = match surface {
-        Some(surface) => {
-            let (surface, device) = surface.into_parts();
-            (Some(surface), device)
-        }
-        None => (None, Device::with_backend(BackendType::WebGPU, DeviceOptions::default())?),
-    };
+    let device = Device::with_backend(BackendType::WebGPU, DeviceOptions::default())?;
     let numeric = numeric_layer(&device, viewport.scale)?;
-    let presenting = surface.is_some();
-    let target = match surface {
-        Some(surface) => RenderTarget::Surface {
-            size,
-            surface,
-            device: Some(device),
-        },
-        None => RenderTarget::Offscreen { size, device: Some(device) },
-    };
-    let (session, attached) = map.attach(target, options)?;
+    let (session, attached) = map.attach(RenderTarget::Offscreen { size, device: Some(device) }, options)?;
     bounded(attached)?;
-    if presenting {
-        verify_presentation(&session)?;
-    }
     Ok((session, numeric))
 }
 
@@ -545,16 +521,6 @@ fn numeric_layer(device: &Device, scale: f32) -> Result<NumericState> {
     let mut numeric = RasterLayer::new(webgpu.device().clone(), webgpu.queue().clone())?;
     numeric.set_pixel_ratio(scale);
     Ok(Arc::new(Mutex::new(numeric)))
-}
-
-fn verify_presentation(session: &RenderSession) -> Result<()> {
-    let capabilities = session.capabilities()?;
-    ensure!(
-        capabilities.presentation && !capabilities.readback,
-        "Expected a presentation-only render session"
-    );
-    log::info!("Native map presentation active (CPU readback disabled)");
-    Ok(())
 }
 
 fn load_style(map: &Map, basemap: BasemapStyle, json: Option<&str>) -> Result<()> {

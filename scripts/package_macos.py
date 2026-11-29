@@ -12,8 +12,6 @@ import subprocess
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from gpui_texture_build import build_command, rust_host, stage_patch
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SETUP_VARIABLES = (
     "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "GDAL_HOME", "CARGO_TARGET_DIR", "CC", "CXX", "SDKROOT",
@@ -179,8 +177,7 @@ def build_dmg(env, root):
 
     run("/usr/bin/sips", "--js", "scripts/macos_icons.js",
         "data/icon-iOS-Default-1024@1x.png", "--out", "dist")
-    paths = stage_patch(root, env, rust_host(root, env))
-    run(*build_command(paths))
+    run("cargo", "build", "--locked", "--release", "--bin", "map")
     release = Path(env["CARGO_TARGET_DIR"]) / "release"
     check_dependencies(str(release / "map"))
     subprocess.run(["cargo", "bundle", "--release", "--format", "osx"],

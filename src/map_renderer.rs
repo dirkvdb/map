@@ -14,20 +14,12 @@ use crate::vector_source::VectorSource;
 #[path = "map_renderer/mln.rs"]
 mod mln;
 
-#[path = "map_renderer/surface.rs"]
-mod surface;
-
-#[path = "map_renderer/presentation.rs"]
-pub(crate) mod presentation;
-
 #[path = "map_renderer/shared.rs"]
 pub(crate) mod shared;
 
 use shared::TextureTarget;
 
 use mln::RustMap;
-use surface::NativeTarget;
-use surface::PreparedTarget;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Viewport {
@@ -59,7 +51,6 @@ pub struct MapFrame {
 #[derive(Clone)]
 pub enum FrameOutput {
     Image(Arc<RenderImage>),
-    Presented,
     Texture,
 }
 
@@ -71,7 +62,7 @@ impl FrameOutput {
     pub fn into_image(self) -> Result<Arc<RenderImage>> {
         match self {
             Self::Image(image) => Ok(image),
-            Self::Presented | Self::Texture => anyhow::bail!("Presented map frames have no CPU image"),
+            Self::Texture => anyhow::bail!("Presented map frames have no CPU image"),
         }
     }
 
@@ -79,7 +70,7 @@ impl FrameOutput {
     pub(crate) fn image(&self) -> Option<&Arc<RenderImage>> {
         match self {
             Self::Image(image) => Some(image),
-            Self::Presented | Self::Texture => None,
+            Self::Texture => None,
         }
     }
 }
@@ -105,7 +96,22 @@ struct RenderRequest {
     tile_boundaries: bool,
     globe: bool,
     enqueued_at: Option<Instant>,
-    texture: Option<Arc<TextureTarget>>,
+    target: MapRenderTarget,
+}
+
+#[derive(Clone)]
+enum MapRenderTarget {
+    Shared(Arc<TextureTarget>),
+    ExtentPreview,
+}
+
+impl MapRenderTarget {
+    fn shared(&self) -> Option<&TextureTarget> {
+        match self {
+            Self::Shared(texture) => Some(texture),
+            Self::ExtentPreview => None,
+        }
+    }
 }
 
 impl RenderRequest {
@@ -152,7 +158,7 @@ impl FeatureQueryResult {
 #[derive(Default)]
 struct RendererOptions {
     style_json: Option<String>,
-    target: Option<NativeTarget>,
+    requires_texture: bool,
 }
 
 pub struct MapRenderer {
@@ -165,21 +171,25 @@ pub struct MapRenderer {
     unconstrained_camera: bool,
     globe: bool,
     texture: Option<Arc<TextureTarget>>,
+    requires_texture: bool,
 }
 
 impl MapRenderer {
-    pub fn new() -> Result<Self> {
+    pub(crate) fn for_extent_preview() -> Result<Self> {
         Self::start_worker(RendererOptions::default())
     }
 
-    pub(crate) fn for_surface(target: NativeTarget) -> Result<Self> {
+    pub(crate) fn for_viewport() -> Result<Self> {
         Self::start_worker(RendererOptions {
-            target: Some(target),
+            requires_texture: true,
             ..Default::default()
         })
     }
 
-    #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), gpui_texture_probe))]
+    pub(crate) fn is_viewport(&self) -> bool {
+        self.requires_texture
+    }
+
     pub(crate) fn set_texture(&mut self, target: TextureTarget) {
         self.texture = Some(Arc::new(target));
     }
@@ -216,6 +226,7 @@ impl MapRenderer {
         let pending_result = feature_results.clone();
         // Keep rendering and tile processing off the GPUI thread. Drop joins
         // the worker so it releases map resources before process teardown.
+        let requires_texture = options.requires_texture;
         let worker = std::thread::Builder::new()
             .name("map-renderer".into())
             .spawn(move || run_renderer(receiver, frame_sender, pending_frame, query_receiver, feature_sender, pending_result, options))
@@ -230,6 +241,7 @@ impl MapRenderer {
             unconstrained_camera: false,
             globe: false,
             texture: None,
+            requires_texture,
         })
     }
 
@@ -242,6 +254,11 @@ impl MapRenderer {
         basemap: BasemapStyle,
         tile_boundaries: bool,
     ) -> Result<()> {
+        let target = if self.requires_texture {
+            MapRenderTarget::Shared(self.texture.clone().context("Map viewport has no shared GPU texture")?)
+        } else {
+            MapRenderTarget::ExtentPreview
+        };
         let (raster, playback, vector, vector_color) = match source {
             Some(MapSource::Raster(source)) => (Some(source), None, None, String::new()),
             Some(MapSource::Multiband(source, playback)) => (Some(source), Some(playback), None, String::new()),
@@ -264,7 +281,7 @@ impl MapRenderer {
                 tile_boundaries,
                 globe: self.globe,
                 enqueued_at: log::log_enabled!(target: "map::vector_load", log::Level::Info).then(Instant::now),
-                texture: self.texture.clone(),
+                target,
             })
             .context("Map rendering thread stopped")?;
         Ok(())
@@ -342,9 +359,6 @@ fn run_renderer(
     pending_result: async_channel::Receiver<FeatureQueryResult>,
     options: RendererOptions,
 ) {
-    let surface_failure = options.target.as_ref().map(NativeTarget::failure);
-    let mut target = options.target.map(NativeTarget::prepare);
-    let presenting = target.is_some();
     let mut map = None;
     let mut current_request: Option<RenderRequest> = None;
     let mut next_frame = Instant::now();
@@ -372,16 +386,8 @@ fn run_renderer(
         let Some(current_request) = &mut current_request else { continue };
 
         let frame_started = Instant::now();
-        let output = poll_map_frame(
-            &mut map,
-            current_request,
-            request_changed,
-            next_frame,
-            options.style_json.as_deref(),
-            &mut target,
-        );
-        let output = surface_failure.as_ref().map_or(Ok(()), surface::SurfaceFailure::check).and(output);
-        let stop = (presenting || current_request.texture.is_some()) && output.is_err();
+        let output = poll_map_frame(&mut map, current_request, request_changed, next_frame, options.style_json.as_deref());
+        let stop = current_request.target.shared().is_some() && output.is_err();
         query_progress.update(map.as_mut(), matches!(&output, Ok(Some(_))));
         let Some((output, settled)) = progress.update_result(&mut map, output) else {
             // Poll for resource and fade updates without busy-waiting.
@@ -527,16 +533,11 @@ fn poll_map_frame(
     mut request_changed: bool,
     next_frame: Instant,
     style_json: Option<&str>,
-    target: &mut Option<Result<PreparedTarget>>,
 ) -> Result<Option<FrameOutput>> {
     request.resume_playback(map.as_ref().and_then(RustMap::playback_frame));
     if map.as_ref().is_none_or(|map| map.needs_new_target(request)) {
         drop(map.take());
-        *map = Some(initialize_map(
-            request,
-            style_json,
-            target.take().transpose().context("GPU presentation unavailable")?,
-        )?);
+        *map = Some(initialize_map(request, style_json)?);
         request_changed = true;
     }
     let map = map.as_mut().context("Map renderer unavailable")?;
@@ -545,15 +546,15 @@ fn poll_map_frame(
     }
     // GPUI already paces shared-texture submissions. Do not make a new
     // input request wait for a second, independent worker clock.
-    if Instant::now() < next_frame && (!request_changed || request.texture.is_none()) {
+    if Instant::now() < next_frame && (!request_changed || request.target.shared().is_none()) {
         return Ok(None);
     }
     map.poll_frame()
 }
 
-fn initialize_map(request: &RenderRequest, style_json: Option<&str>, target: Option<PreparedTarget>) -> Result<RustMap> {
+fn initialize_map(request: &RenderRequest, style_json: Option<&str>) -> Result<RustMap> {
     let started = request.enqueued_at.map(|_| Instant::now());
-    let map = RustMap::new(request, style_json, target)?;
+    let map = RustMap::new(request, style_json)?;
     if let (Some(source), Some(started)) = (&request.vector, started) {
         log::info!(target: "map::vector_load", "source={} renderer initialization and basemap style load: elapsed={:?}",
             source.id(), started.elapsed());
@@ -582,12 +583,27 @@ mod tests {
 
     #[test]
     fn dropping_renderer_joins_the_idle_worker_and_closes_its_output_channels() {
-        let renderer = MapRenderer::new().unwrap();
+        let renderer = MapRenderer::for_extent_preview().unwrap();
         let frames = renderer.frames();
         let features = renderer.feature_results();
         drop(renderer);
         assert!(frames.is_closed(), "The worker must exit before drop returns");
         assert!(features.is_closed(), "The worker must close its feature results channel");
+    }
+
+    #[test]
+    fn viewport_renderer_rejects_a_request_without_shared_textures() {
+        let renderer = MapRenderer::for_viewport().unwrap();
+        let request = MapRequest {
+            viewport: Viewport {
+                width: NonZeroU32::MIN,
+                height: NonZeroU32::MIN,
+                scale: 1.0,
+            },
+            camera: MapCamera::default(),
+        };
+        let error = renderer.render(request).unwrap_err();
+        assert!(error.to_string().contains("no shared GPU texture"));
     }
 
     #[test]
@@ -606,6 +622,7 @@ mod tests {
             unconstrained_camera: false,
             globe: false,
             texture: None,
+            requires_texture: false,
         };
         let map = MapRequest {
             viewport: Viewport {

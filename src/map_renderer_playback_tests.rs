@@ -69,7 +69,7 @@ impl Fixture {
             tile_boundaries: false,
             globe: false,
             enqueued_at: None,
-            texture: None,
+            target: super::MapRenderTarget::ExtentPreview,
         }
     }
 }

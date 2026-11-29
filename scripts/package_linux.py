@@ -10,7 +10,6 @@ import shlex
 import subprocess
 
 from appimage_bundle import build_appimage, tool_environment
-from gpui_texture_build import build_command, stage_patch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -127,8 +126,7 @@ def main():
                 print(f"{name}={env[name]}")
             return
         target = config["target"]
-        paths = stage_patch(PROJECT_ROOT, env, target)
-        command = build_command(paths, target=target)
+        command = ["cargo", "build", "--locked", "--release", "--bin", "map", "--target", target]
         print(shlex.join(command), flush=True)
         subprocess.run(command, cwd=PROJECT_ROOT, env=env, check=True)
         binary = Path(env["CARGO_TARGET_DIR"]) / config["target"] / "release/map"
