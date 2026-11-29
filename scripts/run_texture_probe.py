@@ -1,83 +1,68 @@
 #!/usr/bin/env python3
-"""Build and run the standalone Linux GPU texture probe with local Cargo overrides."""
+"""Run Map or the Linux texture probe with local GPUI overrides."""
 
 import argparse
-import hashlib
+
 import json
 import os
 from pathlib import Path
-import shutil
+
 import subprocess
 import sys
-import tempfile
+
+from gpui_texture_build import build_command, rust_host, stage_patch
 
 ROOT = Path(__file__).resolve().parent.parent
-PATCH = ROOT / "examples/texture_present/gpui-fast.patch"
-CRATES = ("gpui-fast", "gpui-fast-linux", "gpui-fast-wgpu")
-VERSION = "0.1.15"
 
 
-def stage_patch():
-    host = next(line.removeprefix("host: ") for line in subprocess.check_output(["rustc", "-vV"], text=True).splitlines() if line.startswith("host: "))
-    metadata = subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", host], cwd=ROOT
-    )
-    sources = {
-        package["name"]: Path(package["manifest_path"]).parent
-        for package in json.loads(metadata)["packages"]
-        if package["name"] in CRATES and package["version"] == VERSION and (package["source"] or "").startswith("registry+")
-    }
-    if set(sources) != set(CRATES):
-        raise ValueError(f"Expected the three gpui-fast {VERSION} registry packages in Cargo.lock")
-    digest = hashlib.sha256(PATCH.read_bytes()).hexdigest()[:16]
-    staging = ROOT / "target/gpui-texture-probe"
-    staging.mkdir(parents=True, exist_ok=True)
-    destination = staging / f"{VERSION}-{digest}"
-    if not destination.exists():
-        with tempfile.TemporaryDirectory(dir=staging) as directory:
-            tree = Path(directory) / "sources"
-            for name, source in sources.items():
-                shutil.copytree(source, tree / name)
-            subprocess.run(["git", "apply", str(PATCH)], cwd=tree, check=True)
-            tree.rename(destination)
-    return [str(destination / name) for name in CRATES]
-
-
-def build(paths):
-    command = ["cargo", "rustc", "--locked", "--example", "texture_present",
-               "--message-format=json-render-diagnostics", "--config", "paths=" + json.dumps(paths), "--", "--cfg", "gpui_texture_probe"]
+def build(paths, app, release):
+    target = "map" if app else "texture_present"
+    command = build_command(paths, release=release, example=not app,
+                            cargo_args=("--message-format=json-render-diagnostics",))
     executable = None
     with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True) as process:
         for line in process.stdout:
             event = json.loads(line)
-            if event.get("reason") == "compiler-artifact" and event["target"]["name"] == "texture_present":
+            if event.get("reason") == "compiler-artifact" and event["target"]["name"] == target:
                 executable = event.get("executable")
         if process.wait():
             raise subprocess.CalledProcessError(process.returncode, command)
     if not executable:
-        raise ValueError("Cargo did not produce a texture probe executable")
+        raise ValueError(f"Cargo did not produce the {target} executable")
     return executable
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-only", action="store_true")
-    parser.add_argument("--smoke", action="store_true", help="zoom and exit after four painted frames")
+    parser.add_argument("--release", action="store_true", help="use an optimized build for performance testing")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--map", action="store_true", help="run the main app with shared GPU textures")
+    modes.add_argument("--smoke", action="store_true", help="zoom, resize the viewport, and exit after four painted frames")
+    parser.add_argument("files", nargs="*", help="datasets to open with --map")
     args = parser.parse_args()
-    if sys.platform != "linux":
-        parser.error("the GPUI patch only exposes the Linux wgpu renderer")
-    executable = build(stage_patch())
+    if sys.platform not in ("linux", "darwin", "win32"):
+        parser.error("shared textures require Linux, macOS, or Windows")
+    if sys.platform != "linux" and not args.map:
+        parser.error("the standalone probe is Linux-only; use --map on this platform")
+    if args.files and not args.map:
+        parser.error("dataset paths require --map")
+    env = os.environ.copy()
+    host = rust_host(ROOT, env)
+    paths = stage_patch(ROOT, env, host)
+    executable = build(paths, args.map, args.release)
     if args.build_only:
         print(executable)
         return
-    env = os.environ.copy()
     if args.smoke:
         env["MAP_TEXTURE_PROBE_SMOKE"] = "1"
-    os.execve(executable, [executable], env)
+    if sys.platform == "win32":
+        return subprocess.run([executable, *args.files], env=env, check=False).returncode
+    os.execve(executable, [executable, *args.files], env)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(f"Texture probe: {error}")

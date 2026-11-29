@@ -11,7 +11,17 @@ A GPUI desktop geospatial viewer with a vector basemap rendered by `mln-rs` (Map
 
 ## Build and run
 
-Run these commands inside the development shell. No renderer feature flag or environment variable is needed.
+To run the main Map app with the same shared-texture support as the packaged
+builds, run this from the repository root inside the development shell (requires
+Python and Git; the dataset is optional):
+
+```sh
+python3 scripts/run_texture_probe.py --map --release path/to/data.tif
+```
+
+`just run` uses the same patched build. On Windows, use `py -3` if `python3`
+is not on your `PATH`. Plain Cargo builds are also supported, but build against
+unpatched GPUI and use native GPU surfaces:
 
 ```sh
 cargo build --locked --release
@@ -22,40 +32,50 @@ The development shell includes the host `sqlite3` executable needed if `proj-sys
 
 Palette and range edits reuse cached raw GPU tiles without regenerating PNGs. Tile boundary debugging is available for numeric raster tiles only.
 
-## Direct GPU presentation
+## Main map presentation
 
-By default, the main map bypasses CPU readback using a GPUI composition
-surface: Vulkan on Linux (Wayland or X11), Direct3D 12 with DirectComposition
-on Windows, or Metal on macOS. The map worker still handles local sources,
-styling, extrusion, and playback. Map controls and dialogs remain GPUI overlays,
-and extent previews still use readback. If the surface, compositor, or renderer
-fails, the app falls back to readback. Leaving `MAP_GPU_PRESENT` unset is
-equivalent to setting it to `1`. To force CPU readback, set `MAP_GPU_PRESENT=0`.
+Packaged Linux, macOS, and Windows builds and patched development builds prefer
+shared GPU textures. MapLibre renders into a texture ring that GPUI composites
+in the same paint. The platforms share the buffer ring and paint loop: Linux
+uses GPUI's wgpu device and queue on Wayland or X11, macOS uses GPUI's Metal
+device and queue, and Windows uses shared textures and GPU-side fences between
+Direct3D 12 and Direct3D 11. The map worker still handles local sources and data
+requests. Map controls and dialogs remain GPUI overlays, and extent previews
+still use readback.
+
+| `MAP_GPU_PRESENT` | Main viewport |
+| --- | --- |
+| Unset or `texture` | Prefer shared GPU textures. If unavailable, try a native GPU composition surface. Report an error if neither works; no CPU readback. Plain Cargo builds start with the native GPU surface. |
+| `1` | Use a native GPU composition surface, with CPU readback on failure. |
+| `0` | Force CPU readback. |
 
 On Linux or macOS:
 
 ```sh
-MAP_GPU_PRESENT=0 cargo run --locked --release --bin map -- path/to/data.tif
+MAP_GPU_PRESENT=0 python3 scripts/run_texture_probe.py --map --release path/to/data.tif
 ```
 
 On Windows (PowerShell):
 
 ```powershell
 $env:MAP_GPU_PRESENT = '0'
-cargo run --locked --release --bin map -- path/to/data.tif
+py -3 scripts/run_texture_probe.py --map --release path/to/data.tif
 ```
 
-On compositors that configure the swapchain as opaque, transparent map areas
-(for example, with the `None` basemap) can appear black. Use readback if you need
-the GPUI theme background in those areas.
+When using a native surface, compositors that configure the swapchain as opaque
+can render transparent map areas black (for example, with the `None` basemap).
 
 To compare, run the same dataset and window size with `MAP_GPU_PRESENT` unset
 and with `MAP_GPU_PRESENT=0`.
 Set `RUST_LOG=map=info,map::frame_timing=debug` to log `render_us` (frame demand to
 renderer completion) and `readback_us` (readback plus conversion to a GPUI image;
 zero for direct presentation). These timings do not include GPUI image upload or
-compositor latency. Look for `output=surface` and `readback_us=0` to confirm
-that direct presentation is active.
+compositor latency. Look for `output=texture` for shared textures,
+`output=surface` for native GPU surfaces, or `output=image` for CPU readback.
+Both GPU paths should report `readback_us=0`.
+
+Linux has been exercised on Wayland and XWayland. The Windows and macOS
+adapters still need native GPU runtime testing.
 
 ### Standalone probe
 
@@ -71,7 +91,7 @@ but not readback, and logs presented frames without accessing their pixels.
 
 The standalone probe does not exercise the app’s raster layers or map tools.
 
-## Experimental shared GPU texture probe (Linux)
+### Standalone shared-texture probe
 
 ```sh
 python3 scripts/run_texture_probe.py
@@ -83,18 +103,19 @@ env -u WAYLAND_DISPLAY python3 scripts/run_texture_probe.py --smoke
 This standalone probe renders an offline, partially transparent GeoJSON layer
 into a ring of GPUI-owned wgpu textures. GPUI composites them beneath its zoom
 button. There is no CPU pixel readback, GPU transfer copy, or native child
-surface. Click **Zoom in** or resize the window to exercise it. The smoke run
-exits after painting four frames at alternating zoom levels and logs the active
-display backend, frame generations, and texture slots.
+surface. MapLibre keeps its background runtime, but GPUI services its graphics
+work during paint, before GPUI submits its own draw on the shared queue. The
+probe does not wait for GPU completion in paint.
 
-The runner applies a small patch to copies of the pinned `gpui-fast` crates under
-`target/gpui-texture-probe/`. It leaves Cargo's cache, the lockfile, and the main
-app's rendering paths unchanged. The GPU path requires a working Linux wgpu
-window; this probe does not add Windows or macOS support or verify color parity
-with the app's readback renderer. The probe rebuilds its render session on
-resize. On Wayland, GPUI occasionally reports a recoverable swapchain
-configuration error during startup; the shared-queue interaction with
-swapchain reconfiguration needs further testing before app integration.
+Click **Zoom in** or resize the window to exercise it. The probe retains the
+last texture until the resized session delivers a frame. The smoke run changes
+the viewport size and checks for two frames at alternating zoom levels on each
+side of the resize. It logs the backend, texture slot, frame size, and scale.
+
+The runner and packagers apply a common hook and one backend patch to copies
+of the pinned `gpui-fast` crates under `target/gpui-texture-probe/`. They leave
+Cargo's cache and the lockfile unchanged. The standalone probe remains Linux-only. Color and alpha
+parity with readback have not been verified.
 
 ## Offline renderer tests
 

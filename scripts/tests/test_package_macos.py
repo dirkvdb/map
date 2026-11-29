@@ -595,6 +595,10 @@ class NativeIconTests(unittest.TestCase):
 
 
 class BuildDmgTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(packaging, "rust_host", return_value="aarch64-apple-darwin"))
+        self.stage = self.enterContext(patch.object(packaging, "stage_patch", return_value=["/patched/gpui-fast"]))
+
     def test_checks_artifacts_before_bundling_signing_and_disk_image_creation(self):
         with tempfile.TemporaryDirectory(prefix="map-package-") as temporary:
             root = Path(temporary)
@@ -621,9 +625,13 @@ class BuildDmgTests(unittest.TestCase):
             ))
             binary_check.assert_called_once_with(str(release / "map"))
             app_check.assert_called_once_with(release / "bundle/osx/Map.app")
-            build = next(index for index, (kind, value) in enumerate(events) if kind == "run" and value[:2] == ["cargo", "build"])
+            build = next(index for index, (kind, value) in enumerate(events) if kind == "run" and value[:2] == ["cargo", "rustc"])
             bundle = next(index for index, (kind, value) in enumerate(events) if kind == "run" and value[:2] == ["cargo", "bundle"])
-            self.assertIn("--locked", events[build][1])
+            self.stage.assert_called_once_with(root, env, "aarch64-apple-darwin")
+            self.assertEqual(events[build][1], [
+                "cargo", "rustc", "--locked", "--config", 'paths=["/patched/gpui-fast"]',
+                "--bin", "map", "--release", "--", "--cfg", "gpui_texture_probe",
+            ])
             self.assertLess(build, events.index(("binary", str(release / "map"))))
             self.assertLess(events.index(("binary", str(release / "map"))), bundle)
             app_guard = events.index(("app", release / "bundle/osx/Map.app"))

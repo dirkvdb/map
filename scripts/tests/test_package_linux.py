@@ -351,6 +351,7 @@ class MainTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"PATH": "/tools/bin"}, clear=True))
         self.load = self.enterContext(patch.object(packaging, "load_config", return_value=CONFIG))
         self.prepare = self.enterContext(patch.object(packaging, "prepare_build"))
+        self.stage = self.enterContext(patch.object(packaging, "stage_patch", return_value=["/patched/gpui-fast"]))
         self.run = self.enterContext(patch.object(packaging.subprocess, "run"))
         self.bundle = self.enterContext(patch.object(packaging, "build_appimage"))
 
@@ -369,6 +370,7 @@ class MainTests(unittest.TestCase):
         for name in ("CC", "CXX", "GDAL_HOME", "CARGO_TARGET_DIR",
                      "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
             self.assertIn(f"{name}={env[name]}", lines)
+        self.stage.assert_not_called()
         self.run.assert_not_called()
         self.bundle.assert_not_called()
 
@@ -378,6 +380,7 @@ class MainTests(unittest.TestCase):
             config = {**CONFIG, "arch": arch, "target": target}
             self.load.return_value = config
             self.prepare.reset_mock()
+            self.stage.reset_mock()
             self.run.reset_mock()
             self.bundle.reset_mock()
             with self.subTest(arch=arch), \
@@ -388,8 +391,10 @@ class MainTests(unittest.TestCase):
             env = self.prepare.call_args.args[0]
             self.assertEqual(env["ARCH"], arch)
             self.prepare.assert_called_once_with(env)
+            self.stage.assert_called_once_with(ROOT, env, target)
             self.run.assert_called_once_with(
-                ["cargo", "build", "--release", "--locked", "--bin", "map", "--target", target],
+                ["cargo", "rustc", "--locked", "--config", 'paths=["/patched/gpui-fast"]',
+                 "--bin", "map", "--release", "--target", target, "--", "--cfg", "gpui_texture_probe"],
                 cwd=ROOT, env=env, check=True)
             self.bundle.assert_called_once_with(
                 Path(env["CARGO_TARGET_DIR"]) / target / "release/map", config, ROOT, env)
@@ -401,7 +406,7 @@ class MainTests(unittest.TestCase):
             FileNotFoundError("missing packaging tool"),
             subprocess.CalledProcessError(2, ["cargo", "build"]),
         )
-        stages = (self.load, self.prepare, self.run, self.bundle)
+        stages = (self.load, self.prepare, self.stage, self.run, self.bundle)
         for index, stage in enumerate(stages):
             for error in errors:
                 with self.subTest(stage=index, error=error):

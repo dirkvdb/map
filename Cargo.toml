@@ -36,14 +36,18 @@ wgpu = "=30.0.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Match GPUI's IUnknown type when downcasting the composition visual handle.
-windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition"] }
+windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Security"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLCommandQueue", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture"] }
 
 [dev-dependencies]
 gpui-kit = { version = "*", features = ["test-support"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 sqlite = { path = "infra-rs/crates/sqlite" }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 gpui-fast-wgpu = "=0.1.15"
 
 [lints.rust]

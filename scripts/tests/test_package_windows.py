@@ -25,7 +25,7 @@ CONFIG = {
     "libraryPath": "/mingw/gdal/lib:/mingw/curl/lib",
 
 
-    "cflags": "-isystem/mingw/mcfgthread/include",
+
     "gdal": "/mingw/gdal", "gpuiWindows": "/patched/gpui-windows",
     "gpuiPreWindows": "/patched/gpui-pre-windows",
 }
@@ -95,6 +95,7 @@ class PackageEnvironmentTests(unittest.TestCase):
         self.assertIn("-Cdebuginfo=1", flags)
         self.assertIn("-Ctarget-feature=+crt-static", flags)
         self.assertIn("-Clink-arg=-static", flags)
+        self.assertNotIn("-Clink-arg=-lmcfgthread", flags)
         self.assertIn("-Lnative=/mingw/gdal/lib", flags)
         self.assertNotIn("RUSTFLAGS", env)
 
@@ -118,19 +119,25 @@ class PackageEnvironmentTests(unittest.TestCase):
 class BuildTests(unittest.TestCase):
     def test_cargo_uses_locked_windows_release_and_scoped_gpui_override(self):
         resource = ROOT / "dist/build/windows/map-icon.o"
-        command = packaging.build_command(CONFIG, resource)
+        env = {"CARGO_TARGET_DIR": str(ROOT / "dist/build/windows/target")}
+        paths = ["/staged/gpui-fast", "/staged/gpui-fast-windows"]
+        with patch.object(packaging, "stage_patch", return_value=paths.copy()) as stage:
+            command = packaging.windows_build_command(CONFIG, resource, env, ROOT)
+        stage.assert_called_once_with(ROOT, env, packaging.TARGET, windows_source=CONFIG["gpuiWindows"])
         self.assertIn("--locked", command)
         self.assertIn("--release", command)
         self.assertIn("rustc", command)
         target_index = command.index("--target")
-        self.assertEqual(command[target_index:target_index + 3], ["--target", packaging.TARGET, "--"])
+        self.assertEqual(command[target_index:target_index + 2], ["--target", packaging.TARGET])
+        self.assertEqual(command[command.index("--") + 1:command.index("--") + 5],
+                         ["--cfg", "gpui_texture_probe", "-l", "static:+whole-archive=stdc++"])
         self.assertIn(f"link-arg={resource}", command)
-        self.assertEqual(command[command.index("--") + 1:command.index("--") + 3], ["-l", "static:+whole-archive=stdc++"])
-        self.assertLess(command.index("link-arg=-lmcfgthread"), command.index("link-arg=-lkernel32"))
+
+        self.assertNotIn("link-arg=-lmcfgthread", command)
         self.assertLess(command.index("link-arg=-lkernel32"), command.index("link-arg=-lntdll"))
         self.assertIn("link-arg=-lz", command)
         self.assertNotIn(str(resource), packaging.package_environment(CONFIG, {}, ROOT)["CARGO_ENCODED_RUSTFLAGS"])
-        self.assertIn("paths=" + json.dumps([CONFIG["gpuiWindows"], CONFIG["gpuiPreWindows"]]), command)
+        self.assertIn("paths=" + json.dumps([*paths, CONFIG["gpuiPreWindows"]]), command)
         self.assertIn("profile.release.package.gpui-pre-windows.debug-assertions=true", command)
         self.assertIn("profile.release.package.gpui-fast-windows.debug-assertions=true", command)
 

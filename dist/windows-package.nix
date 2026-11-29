@@ -13,7 +13,6 @@ let
     with targetPkgs;
     [
       pkg-mod-gdal
-      windows.mcfgthreads
       windows.pthreads
     ]
   );
@@ -67,7 +66,6 @@ pkgs.writeText "map-windows-package.json" (
     ];
     pkgConfigPath = lib.makeSearchPathOutput "dev" "lib/pkgconfig" ([ packagePkgConfig ] ++ libraries);
     libraryPath = lib.makeLibraryPath (map libraryOutput libraries);
-    cflags = "-isystem${lib.getDev targetPkgs.windows.mcfgthreads}/include";
 
     gdal = "${targetPkgs.pkg-mod-gdal}";
     gpuiWindows = "${gpuiWindows}";

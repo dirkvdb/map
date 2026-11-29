@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::component::{ActiveTheme as _, TitleBar, button::Button};
@@ -14,8 +13,8 @@ use mln_rs::mln_engine::camera::{CameraOptions, CameraUpdate};
 use mln_rs::mln_style::size::Size;
 use mln_rs::mln_webgpu::BorrowedTextures;
 use mln_rs::{
-    AcquiredFrame, AttachOptions, BorrowedRing, Completion, ConsumerSync, DemandMode, Device, FrameDemand, FrameDisposition, GpuSync, LogicalExtent, Map,
-    MapOptions, RenderSession, RenderTarget, Runtime, RuntimeOptions, SyncKind, SyncKinds,
+    AcquiredFrame, AttachOptions, BorrowedRing, Completion, ConsumerSync, DemandMode, Device, Driver, DriverWork, FrameDemand, FrameDisposition, GpuSync,
+    LogicalExtent, Map, MapOptions, RenderSession, RenderTarget, Runtime, RuntimeOptions, SyncKind, SyncKinds,
 };
 use wgpu::rwh::{HasDisplayHandle as _, RawDisplayHandle};
 
@@ -46,6 +45,7 @@ pub(super) fn run() -> Result<()> {
                 extent: None,
                 zoomed: false,
                 smoke,
+                before_smoke_resize: None,
                 painted: count,
                 failure: error.clone(),
             })
@@ -67,6 +67,7 @@ struct Probe {
     extent: Option<LogicalExtent>,
     zoomed: bool,
     smoke: bool,
+    before_smoke_resize: Option<Size>,
     painted: Rc<Cell<u32>>,
     failure: Rc<RefCell<Option<SharedString>>>,
 }
@@ -77,7 +78,8 @@ impl Probe {
             return;
         }
         self.extent = Some(extent);
-        match Presentation::new(extent, self.zoomed, window, cx) {
+        let previous = self.presentation.as_ref().and_then(|p| p.paint.borrow().displayed_texture());
+        match Presentation::new(extent, self.zoomed, previous, window, cx) {
             Ok(presentation) => self.presentation = Some(presentation),
             Err(error) => self.fail(error, cx),
         }
@@ -103,16 +105,26 @@ impl Probe {
         }
     }
 
-    fn on_painted(&mut self, zoom: Option<f64>, cx: &mut Context<Self>) {
-        if !self.smoke || zoom.is_none_or(|zoom| (zoom - zoom_level(self.zoomed)).abs() > 0.001) {
+    fn on_painted(&mut self, frame: PaintedMap, cx: &mut Context<Self>) {
+        if !self.smoke || !self.is_expected_frame(frame) {
             return;
         }
-        self.painted.set(self.painted.get() + 1);
-        if self.painted.get() == SMOKE_FRAMES {
-            cx.quit();
-        } else {
-            self.toggle_zoom(cx);
+        let count = self.painted.get() + 1;
+        self.painted.set(count);
+        match count {
+            SMOKE_FRAMES => cx.quit(),
+            2 => {
+                self.before_smoke_resize = Some(frame.extent.size);
+                // Resize the canvas even if the window manager tiles the window.
+                cx.notify();
+                self.toggle_zoom(cx);
+            }
+            _ => self.toggle_zoom(cx),
         }
+    }
+
+    fn is_expected_frame(&self, frame: PaintedMap) -> bool {
+        self.extent == Some(frame.extent) && self.before_smoke_resize != Some(frame.extent.size) && (frame.zoom - zoom_level(self.zoomed)).abs() <= 0.001
     }
 
     fn fail(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
@@ -127,8 +139,8 @@ impl Probe {
 
     fn finish_paint(&mut self, result: Result<Option<FrameSwap>>, cx: &mut Context<Self>) {
         match result.and_then(|swap| swap.map(FrameSwap::release).transpose()) {
-            Ok(Some(zoom)) => self.on_painted(zoom, cx),
-            Ok(None) => {}
+            Ok(Some(Some(frame))) => self.on_painted(frame, cx),
+            Ok(_) => {}
             Err(error) => self.fail(error, cx),
         }
     }
@@ -137,7 +149,8 @@ impl Probe {
         let resize = cx.entity().downgrade();
         let painted = resize.clone();
         let extent = self.extent;
-        let buffer = self.presentation.as_ref().map(|presentation| presentation.buffer.clone());
+        let inset = px(if self.before_smoke_resize.is_some() { 64. } else { 0. });
+        let paint = self.presentation.as_ref().map(|presentation| presentation.paint.clone());
         canvas(
             move |bounds, window, cx| {
                 let size = Size::new(f32::from(bounds.size.width).round() as u32, f32::from(bounds.size.height).round() as u32);
@@ -150,8 +163,8 @@ impl Probe {
                 });
             },
             move |bounds, (), window, cx| {
-                let Some(buffer) = &buffer else { return };
-                let result = buffer.borrow_mut().paint(bounds, window);
+                let Some(paint) = &paint else { return };
+                let result = paint.borrow_mut().paint(bounds, window);
                 if matches!(result, Ok(None)) {
                     return;
                 }
@@ -161,7 +174,10 @@ impl Probe {
             },
         )
         .absolute()
-        .size_full()
+        .top_0()
+        .left_0()
+        .right(inset)
+        .bottom(inset)
     }
 }
 
@@ -200,37 +216,28 @@ impl Render for Probe {
     }
 }
 
-#[derive(Clone, Copy)]
 enum Wake {
     Draw,
-    Frame,
+    Paint,
+    Failed(mln_rs::Error),
 }
 
 struct Presentation {
     _watch: Task<Option<()>>,
-    session: RenderSession,
     map: Map,
-    buffer: Rc<RefCell<GpuBuffer>>,
+    wake: async_channel::Sender<Wake>,
+    paint: Rc<RefCell<MapPaint>>,
 }
 
 impl Presentation {
-    fn new(extent: LogicalExtent, zoomed: bool, window: &mut Window, cx: &mut Context<Probe>) -> Result<Self> {
-        let (buffer, target) = create_target(&window_context(window)?, extent)?;
-        let map = create_map(extent)?;
-        let (send, receive) = async_channel::unbounded();
-        let frames = send.clone();
-        let options = AttachOptions {
-            redraw_wake: Some(Arc::new(move || {
-                let _ = send.try_send(Wake::Draw);
-            })),
-            frame_wake: Some(Arc::new(move || {
-                let _ = frames.try_send(Wake::Frame);
-            })),
-            producer_sync_kinds: SyncKinds::of(&[SyncKind::QueueOrder]),
-            ..Default::default()
-        };
-        let (session, attached) = map.attach(target, options)?;
-        wait(attached)?;
+    fn new(extent: LogicalExtent, zoomed: bool, previous: Option<Rc<WgpuDynamicTexture>>, window: &mut Window, cx: &mut Context<Probe>) -> Result<Self> {
+        let gpu = window_context(window)?;
+        let (textures, target) = create_target(&gpu, extent)?;
+        let (wake, receive) = async_channel::unbounded();
+        let map = create_map(extent, &wake)?;
+        let (session, attached) = map.attach(target, attach_options(&wake))?;
+        report_errors(attached, &wake);
+        let driver = session.take_driver_work()?;
         let caps = session.capabilities()?;
         ensure!(
             caps.frame_acquisition && !caps.readback && caps.consumer_sync_kinds.contains(SyncKind::QueueOrder),
@@ -242,87 +249,160 @@ impl Presentation {
                 view.update(cx, |view, cx| view.on_wake(wake, cx)).ok()?;
             }
         });
+        let paint = Rc::new(RefCell::new(MapPaint {
+            driver,
+            session,
+            gpu,
+            textures,
+            shown: None,
+            previous,
+        }));
         let presentation = Self {
             _watch: watch,
-            session,
             map,
-            buffer: Rc::new(RefCell::new(buffer)),
+            wake,
+            paint,
         };
         presentation.set_zoom(zoomed)?;
         Ok(presentation)
     }
 
     fn set_zoom(&self, zoomed: bool) -> Result<()> {
-        wait(self.map.update_camera(CameraUpdate {
-            camera: CameraOptions {
-                zoom: Some(zoom_level(zoomed)),
+        report_errors(
+            self.map.update_camera(CameraUpdate {
+                camera: CameraOptions {
+                    zoom: Some(zoom_level(zoomed)),
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        })?)?;
-        self.session.demand_frame(FrameDemand::new(DemandMode::Force, 0))?;
+            })?,
+            &self.wake,
+        );
+        self.paint.borrow().session.demand_frame(FrameDemand::new(DemandMode::Force, 0))?;
         Ok(())
     }
 
     fn on_wake(&self, wake: Wake) -> Result<bool> {
-        if matches!(wake, Wake::Draw) {
-            self.session.demand_frame(FrameDemand::new(DemandMode::IfChanged, 0))?;
-            return Ok(false);
+        match wake {
+            Wake::Draw => {
+                self.paint.borrow().session.demand_frame(FrameDemand::new(DemandMode::IfChanged, 0))?;
+                Ok(false)
+            }
+            Wake::Paint => Ok(true),
+            Wake::Failed(error) => Err(error.into()),
         }
+    }
+}
+
+fn attach_options(wake: &async_channel::Sender<Wake>) -> AttachOptions {
+    let draw = wake.clone();
+    let driver_work = wake.clone();
+    let frame = wake.clone();
+    AttachOptions {
+        driver: Driver::CallerThread,
+        redraw_wake: Some(Arc::new(move || {
+            let _ = draw.try_send(Wake::Draw);
+        })),
+        driver_work_wake: Some(Arc::new(move || {
+            let _ = driver_work.try_send(Wake::Paint);
+        })),
+        frame_wake: Some(Arc::new(move || {
+            let _ = frame.try_send(Wake::Paint);
+        })),
+        producer_sync_kinds: SyncKinds::of(&[SyncKind::QueueOrder]),
+    }
+}
+
+struct MapPaint {
+    driver: DriverWork,
+    session: RenderSession,
+    gpu: WgpuContext,
+    textures: Vec<Rc<WgpuDynamicTexture>>,
+    shown: Option<AcquiredFrame>,
+    previous: Option<Rc<WgpuDynamicTexture>>,
+}
+
+impl MapPaint {
+    fn displayed_texture(&self) -> Option<Rc<WgpuDynamicTexture>> {
+        self.shown
+            .as_ref()
+            .map(|frame| self.textures[frame.slot()].clone())
+            .or_else(|| self.previous.clone())
+    }
+
+    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> Result<Option<FrameSwap>> {
+        ensure!(!self.gpu.device_lost(), "GPUI's shared GPU device was lost");
+        // This is the only place MapLibre can submit to GPUI's queue. The UI
+        // thread cannot be reconfiguring its swapchain at the same time.
+        self.driver.service()?;
+        let Some(next) = self.acquire()? else {
+            if let Some(texture) = self.displayed_texture() {
+                texture.paint(window, bounds)?;
+            }
+            return Ok(None);
+        };
+        self.textures[next.slot()].paint(window, bounds)?;
+        let frame = next.result().view.map(|view| PaintedMap {
+            zoom: view.camera.zoom,
+            extent: view.extent,
+        });
+        log_frame(&next, frame);
+        // GPUI can replay the current scene. Retire its frame (or the last
+        // texture from before a resize) only after the replacement is presented.
+        Ok(Some(FrameSwap {
+            retired: self.shown.replace(next),
+            _previous: self.previous.take(),
+            frame,
+        }))
+    }
+
+    fn acquire(&self) -> Result<Option<AcquiredFrame>> {
         for frame in self.session.drain_frame_results()? {
             ensure!(frame.disposition != FrameDisposition::Failed, "{:?}", self.session.snapshot()?.failure);
         }
-        let Some(frame) = self.session.acquire_frame()? else { return Ok(false) };
+        let Some(frame) = self.session.acquire_frame()? else { return Ok(None) };
         ensure!(
             frame.producer_sync().kind == SyncKind::QueueOrder,
             "Expected a submitted texture on GPUI's queue"
         );
-        self.buffer.borrow_mut().pending = Some(frame);
-        Ok(true)
+        Ok(Some(frame))
     }
 }
 
-struct GpuBuffer {
-    textures: Vec<WgpuDynamicTexture>,
-    shown: Option<AcquiredFrame>,
-    pending: Option<AcquiredFrame>,
+#[derive(Clone, Copy)]
+struct PaintedMap {
+    zoom: f64,
+    extent: LogicalExtent,
 }
 
-impl GpuBuffer {
-    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> Result<Option<FrameSwap>> {
-        let Some(frame) = self.pending.as_ref().or(self.shown.as_ref()) else {
-            return Ok(None);
-        };
-        self.textures[frame.slot()].paint(window, bounds)?;
-        let Some(next) = self.pending.take() else { return Ok(None) };
-        let zoom = next.result().view.map(|view| view.camera.zoom);
+fn log_frame(next: &AcquiredFrame, frame: Option<PaintedMap>) {
+    if let Some(frame) = frame {
         eprintln!(
-            "Painted GPU frame {} in slot {} (zoom {zoom:?}; CPU readback disabled)",
+            "Painted GPU frame {} in slot {} (zoom {}, {}×{} at {}×; CPU readback disabled)",
             next.result().frame_generation,
-            next.slot()
+            next.slot(),
+            frame.zoom,
+            frame.extent.size.width,
+            frame.extent.size.height,
+            frame.extent.scale_factor
         );
-        // GPUI can present the same scene again without repainting it. Retain its
-        // slot until a replacement scene is painted; retire it after window.present().
-        Ok(Some(FrameSwap {
-            retired: self.shown.replace(next),
-            zoom,
-        }))
     }
 }
 
 struct FrameSwap {
     retired: Option<AcquiredFrame>,
-    zoom: Option<f64>,
+    _previous: Option<Rc<WgpuDynamicTexture>>,
+    frame: Option<PaintedMap>,
 }
 
 impl FrameSwap {
-    fn release(self) -> Result<Option<f64>> {
+    fn release(self) -> Result<Option<PaintedMap>> {
         if let Some(frame) = self.retired {
             frame
                 .release(ConsumerSync::of(GpuSync::of(SyncKind::QueueOrder)))
                 .map_err(|(_, _, error)| error)?;
         }
-        Ok(self.zoom)
+        Ok(self.frame)
     }
 }
 
@@ -341,7 +421,7 @@ fn window_context(window: &Window) -> Result<WgpuContext> {
     Ok(gpu)
 }
 
-fn create_target(gpu: &WgpuContext, extent: LogicalExtent) -> Result<(GpuBuffer, RenderTarget)> {
+fn create_target(gpu: &WgpuContext, extent: LogicalExtent) -> Result<(Vec<Rc<WgpuDynamicTexture>>, RenderTarget)> {
     // Match mln-rs's conversion from logical pixels and the map's pixel ratio.
     let scale = extent.scale_factor as f32;
     let physical = Size::new((extent.size.width as f32 * scale) as u32, (extent.size.height as f32 * scale) as u32);
@@ -354,7 +434,7 @@ fn create_target(gpu: &WgpuContext, extent: LogicalExtent) -> Result<(GpuBuffer,
     for _ in 0..3 {
         let texture = gpu.create_dynamic_texture(size)?;
         targets.push(texture.target_texture()?);
-        textures.push(texture);
+        textures.push(Rc::new(texture));
     }
     let ring = BorrowedRing::webgpu(BorrowedTextures {
         textures: targets,
@@ -363,11 +443,7 @@ fn create_target(gpu: &WgpuContext, extent: LogicalExtent) -> Result<(GpuBuffer,
     });
     let device = Device::webgpu(gpu.instance.clone(), (*gpu.device).clone(), (*gpu.queue).clone(), gpu.color_texture_format());
     Ok((
-        GpuBuffer {
-            textures,
-            shown: None,
-            pending: None,
-        },
+        textures,
         RenderTarget::Borrowed {
             size: extent.size,
             ring,
@@ -376,21 +452,22 @@ fn create_target(gpu: &WgpuContext, extent: LogicalExtent) -> Result<(GpuBuffer,
     ))
 }
 
-fn create_map(extent: LogicalExtent) -> Result<Map> {
+fn create_map(extent: LogicalExtent, wake: &async_channel::Sender<Wake>) -> Result<Map> {
     let runtime = Runtime::new(&RuntimeOptions::default())?;
     let mut options = MapOptions::default();
     options.map.size = extent.size;
     options.map.pixel_ratio = extent.scale_factor as f32;
     let (map, created) = runtime.create_map(options)?;
-    wait(created)?;
-    wait(map.set_style_json(STYLE)?)?;
+    report_errors(created, wake);
+    report_errors(map.set_style_json(STYLE)?, wake);
     Ok(map)
 }
 
-fn wait<T: Send + 'static>(completion: Completion<T>) -> Result<T> {
-    let (send, receive) = std::sync::mpsc::channel();
+fn report_errors<T: Send + 'static>(completion: Completion<T>, wake: &async_channel::Sender<Wake>) {
+    let wake = wake.clone();
     completion.on_complete(move |result| {
-        let _ = send.send(result);
+        if let Err(error) = result {
+            let _ = wake.try_send(Wake::Failed(error));
+        }
     });
-    Ok(receive.recv_timeout(Duration::from_secs(5)).context("MapLibre probe command timed out")??)
 }

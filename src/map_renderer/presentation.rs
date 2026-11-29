@@ -37,16 +37,34 @@ impl NativePresentation {
     }
 }
 
-pub(crate) fn open(window: &Window) -> Result<Option<(MapRenderer, NativePresentation)>> {
-    if std::env::var_os("MAP_GPU_PRESENT").is_some_and(|value| value != "1") {
-        return Ok(None);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentationMode {
+    SharedTexture,
+    NativeSurface,
+    Readback,
+}
+
+impl PresentationMode {
+    pub(crate) fn from_env() -> Self {
+        Self::from_value(std::env::var("MAP_GPU_PRESENT").ok().as_deref())
     }
+
+    fn from_value(value: Option<&str>) -> Self {
+        match value {
+            Some("0") => Self::Readback,
+            Some("1") => Self::NativeSurface,
+            _ => Self::SharedTexture,
+        }
+    }
+}
+
+pub(crate) fn open(window: &Window) -> Result<(MapRenderer, NativePresentation)> {
     let display = window.display_handle()?.as_raw();
     let composition = window.enable_window_composition()?;
     let child = composition.create_native_surface()?;
     let presentation = NativePresentation { child, commit_pending: true };
     match start_renderer(display, &presentation.child) {
-        Ok(renderer) => Ok(Some((renderer, presentation))),
+        Ok(renderer) => Ok((renderer, presentation)),
         Err(error) => {
             presentation.remove(window);
             Err(error)
@@ -124,5 +142,23 @@ fn raw_target(display: RawDisplayHandle, window: wgpu::rwh::RawWindowHandle) -> 
     wgpu::SurfaceTargetUnsafe::RawHandle {
         raw_display_handle: Some(display),
         raw_window_handle: window,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PresentationMode;
+
+    #[test]
+    fn shared_textures_are_the_default() {
+        for value in [None, Some("texture"), Some(""), Some("typo")] {
+            assert_eq!(PresentationMode::from_value(value), PresentationMode::SharedTexture, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_modes_override_shared_textures() {
+        assert_eq!(PresentationMode::from_value(Some("0")), PresentationMode::Readback);
+        assert_eq!(PresentationMode::from_value(Some("1")), PresentationMode::NativeSurface);
     }
 }

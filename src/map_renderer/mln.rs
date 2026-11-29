@@ -15,6 +15,7 @@ use mln_rs::{
 };
 use serde_json::{Value, json};
 
+use super::shared::TextureTarget;
 use super::{BasemapStyle, FeatureQuery, FrameOutput, MapRequest, PlaybackFrame, PreparedTarget, RasterSource, RenderRequest, VectorSource, Viewport};
 use crate::raster_layer::RasterLayer;
 use crate::raster_playback::PlaybackRequest;
@@ -70,8 +71,12 @@ impl RustMap {
         options.map.constrain_mode = constrain_mode(request.unconstrained_camera);
         let (map, created) = runtime.create_map(options)?;
         created.wait()?;
-        let (frames, options) = Frames::new(target.is_some());
-        let (session, numeric) = attach(&map, viewport, options, target)?;
+        let texture = request.texture.as_deref();
+        let (frames, options) = Frames::new(target.is_some(), texture.map(|texture| texture.generation));
+        let (session, numeric) = match texture {
+            Some(texture) => attach_texture(&map, viewport, options, texture)?,
+            None => attach(&map, viewport, options, target)?,
+        };
         load_style(&map, request.basemap, json)?;
         Ok(Self {
             session,
@@ -263,10 +268,6 @@ impl RustMap {
         Ok(())
     }
 
-    pub(super) fn viewport(&self) -> Viewport {
-        self.viewport
-    }
-
     pub(super) fn apply_render_request(&mut self, request: &RenderRequest) -> Result<()> {
         self.update_style(request)?;
         self.update_view(request)?;
@@ -289,8 +290,11 @@ impl RustMap {
         self.frames.poll(&self.session, &self.numeric)
     }
 
-    pub(super) fn is_presenting(&self) -> bool {
-        self.frames.presentation
+    pub(super) fn needs_new_target(&self, request: &RenderRequest) -> bool {
+        if let Some(texture) = &request.texture {
+            return self.frames.texture != Some(texture.generation);
+        }
+        !self.frames.presentation && self.viewport.scale != request.map.viewport.scale
     }
 
     pub(super) fn is_settled(&self) -> bool {
@@ -327,6 +331,7 @@ struct Frames {
     request: u64,
     in_flight: Option<(u64, Instant)>,
     presentation: bool,
+    texture: Option<u64>,
     redraw: Arc<AtomicBool>,
     ready: mpsc::Receiver<()>,
     deadline: Option<Instant>,
@@ -335,7 +340,7 @@ struct Frames {
 }
 
 impl Frames {
-    fn new(presentation: bool) -> (Self, AttachOptions) {
+    fn new(presentation: bool, texture: Option<u64>) -> (Self, AttachOptions) {
         let redraw = Arc::new(AtomicBool::new(false));
         let (notify, ready) = mpsc::sync_channel(1);
         let options = AttachOptions {
@@ -352,6 +357,7 @@ impl Frames {
             request: 0,
             in_flight: None,
             presentation,
+            texture,
             redraw,
             ready,
             deadline: None,
@@ -421,20 +427,32 @@ impl Frames {
 
     fn frame_output(&self, session: &RenderSession, frame: FrameResult, started: Instant) -> Result<FrameOutput> {
         let rendered = Instant::now();
-        let output = if self.presentation {
-            FrameOutput::Presented
-        } else {
-            let pixels = to_bgra(bounded(session.read_texture()?)?)?;
-            FrameOutput::from_pixels(pixels)
-        };
+        let output = self.output(session)?;
         if let Some(view) = frame.view {
             let size = view.extent.size;
-            let readback = if self.presentation { Duration::ZERO } else { rendered.elapsed() };
+            let (name, readback) = match output {
+                FrameOutput::Image(_) => ("image", rendered.elapsed()),
+                FrameOutput::Presented => ("surface", Duration::ZERO),
+                FrameOutput::Texture => ("texture", Duration::ZERO),
+            };
             log::debug!(target: "map::frame_timing", "output={} frame={} {}x{} scale={} render_us={} readback_us={}",
-                if self.presentation { "surface" } else { "image" }, frame.frame_generation, size.width, size.height,
+                name, frame.frame_generation, size.width, size.height,
                 view.extent.scale_factor, (rendered - started).as_micros(), readback.as_micros());
         }
         Ok(output)
+    }
+
+    fn output(&self, session: &RenderSession) -> Result<FrameOutput> {
+        if self.texture.is_some() {
+            // GPUI acquires the slot in the same paint that submits it. The
+            // worker forwards only its normal playback and readiness metadata.
+            return Ok(FrameOutput::Texture);
+        }
+        if self.presentation {
+            return Ok(FrameOutput::Presented);
+        }
+        let pixels = to_bgra(bounded(session.read_texture()?)?)?;
+        Ok(FrameOutput::from_pixels(pixels))
     }
 
     fn note_rendered(&mut self, frame: FrameResult, raster_loading: bool) {
@@ -484,11 +502,7 @@ fn attach(map: &Map, viewport: Viewport, options: AttachOptions, surface: Option
         }
         None => (None, Device::with_backend(BackendType::WebGPU, DeviceOptions::default())?),
     };
-    let Device::WebGpu(webgpu) = &device else {
-        anyhow::bail!("Expected a WebGPU device")
-    };
-    let mut numeric = RasterLayer::new(webgpu.device().clone(), webgpu.queue().clone())?;
-    numeric.set_pixel_ratio(viewport.scale);
+    let numeric = numeric_layer(&device, viewport.scale)?;
     let presenting = surface.is_some();
     let target = match surface {
         Some(surface) => RenderTarget::Surface {
@@ -503,7 +517,34 @@ fn attach(map: &Map, viewport: Viewport, options: AttachOptions, surface: Option
     if presenting {
         verify_presentation(&session)?;
     }
-    Ok((session, Arc::new(Mutex::new(numeric))))
+    Ok((session, numeric))
+}
+
+fn attach_texture(map: &Map, viewport: Viewport, mut options: AttachOptions, texture: &TextureTarget) -> Result<(RenderSession, NumericState)> {
+    texture.configure(&mut options);
+    let device = texture.device();
+    let numeric = numeric_layer(&device, viewport.scale)?;
+    let (session, attached) = map.attach(
+        RenderTarget::Borrowed {
+            size: viewport_size(viewport),
+            ring: texture.ring.clone(),
+            device,
+        },
+        options,
+    )?;
+    texture.handoff(&session)?;
+    bounded(attached)?;
+    log::info!("Shared map textures active (CPU readback disabled)");
+    Ok((session, numeric))
+}
+
+fn numeric_layer(device: &Device, scale: f32) -> Result<NumericState> {
+    let Device::WebGpu(webgpu) = device else {
+        anyhow::bail!("Expected a WebGPU device")
+    };
+    let mut numeric = RasterLayer::new(webgpu.device().clone(), webgpu.queue().clone())?;
+    numeric.set_pixel_ratio(scale);
+    Ok(Arc::new(Mutex::new(numeric)))
 }
 
 fn verify_presentation(session: &RenderSession) -> Result<()> {

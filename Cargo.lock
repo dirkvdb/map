@@ -5311,6 +5311,8 @@ dependencies = [
  "inf",
  "log",
  "mln-rs",
+ "objc2 0.6.5",
+ "objc2-metal 0.3.2",
  "raster-tile",
  "serde",
  "serde_json",

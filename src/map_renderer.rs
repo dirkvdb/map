@@ -20,6 +20,11 @@ mod surface;
 #[path = "map_renderer/presentation.rs"]
 pub(crate) mod presentation;
 
+#[path = "map_renderer/shared.rs"]
+pub(crate) mod shared;
+
+use shared::TextureTarget;
+
 use mln::RustMap;
 use surface::NativeTarget;
 use surface::PreparedTarget;
@@ -55,6 +60,7 @@ pub struct MapFrame {
 pub enum FrameOutput {
     Image(Arc<RenderImage>),
     Presented,
+    Texture,
 }
 
 impl FrameOutput {
@@ -65,7 +71,7 @@ impl FrameOutput {
     pub fn into_image(self) -> Result<Arc<RenderImage>> {
         match self {
             Self::Image(image) => Ok(image),
-            Self::Presented => anyhow::bail!("Presented map frames have no CPU image"),
+            Self::Presented | Self::Texture => anyhow::bail!("Presented map frames have no CPU image"),
         }
     }
 
@@ -73,7 +79,7 @@ impl FrameOutput {
     pub(crate) fn image(&self) -> Option<&Arc<RenderImage>> {
         match self {
             Self::Image(image) => Some(image),
-            Self::Presented => None,
+            Self::Presented | Self::Texture => None,
         }
     }
 }
@@ -99,6 +105,7 @@ struct RenderRequest {
     tile_boundaries: bool,
     globe: bool,
     enqueued_at: Option<Instant>,
+    texture: Option<Arc<TextureTarget>>,
 }
 
 impl RenderRequest {
@@ -157,6 +164,7 @@ pub struct MapRenderer {
     feature_results: async_channel::Receiver<FeatureQueryResult>,
     unconstrained_camera: bool,
     globe: bool,
+    texture: Option<Arc<TextureTarget>>,
 }
 
 impl MapRenderer {
@@ -169,6 +177,11 @@ impl MapRenderer {
             target: Some(target),
             ..Default::default()
         })
+    }
+
+    #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), gpui_texture_probe))]
+    pub(crate) fn set_texture(&mut self, target: TextureTarget) {
+        self.texture = Some(Arc::new(target));
     }
 
     pub fn set_globe(&mut self, globe: bool) {
@@ -216,6 +229,7 @@ impl MapRenderer {
             feature_results,
             unconstrained_camera: false,
             globe: false,
+            texture: None,
         })
     }
 
@@ -250,6 +264,7 @@ impl MapRenderer {
                 tile_boundaries,
                 globe: self.globe,
                 enqueued_at: log::log_enabled!(target: "map::vector_load", log::Level::Info).then(Instant::now),
+                texture: self.texture.clone(),
             })
             .context("Map rendering thread stopped")?;
         Ok(())
@@ -305,6 +320,11 @@ impl MapRenderer {
 impl Drop for MapRenderer {
     fn drop(&mut self) {
         drop(self.sender.take());
+        if self.texture.is_some() {
+            // The caller-thread session can be waiting for GPUI to service it.
+            // Never join that waiter on the GPUI thread.
+            return;
+        }
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
@@ -361,7 +381,7 @@ fn run_renderer(
             &mut target,
         );
         let output = surface_failure.as_ref().map_or(Ok(()), surface::SurfaceFailure::check).and(output);
-        let stop = presenting && output.is_err();
+        let stop = (presenting || current_request.texture.is_some()) && output.is_err();
         query_progress.update(map.as_mut(), matches!(&output, Ok(Some(_))));
         let Some((output, settled)) = progress.update_result(&mut map, output) else {
             // Poll for resource and fade updates without busy-waiting.
@@ -510,10 +530,7 @@ fn poll_map_frame(
     target: &mut Option<Result<PreparedTarget>>,
 ) -> Result<Option<FrameOutput>> {
     request.resume_playback(map.as_ref().and_then(RustMap::playback_frame));
-    if map
-        .as_ref()
-        .is_none_or(|map| !map.is_presenting() && map.viewport().scale != request.map.viewport.scale)
-    {
+    if map.as_ref().is_none_or(|map| map.needs_new_target(request)) {
         drop(map.take());
         *map = Some(initialize_map(
             request,
@@ -526,7 +543,9 @@ fn poll_map_frame(
     if request_changed {
         map.apply_render_request(request)?;
     }
-    if Instant::now() < next_frame {
+    // GPUI already paces shared-texture submissions. Do not make a new
+    // input request wait for a second, independent worker clock.
+    if Instant::now() < next_frame && (!request_changed || request.texture.is_none()) {
         return Ok(None);
     }
     map.poll_frame()
@@ -586,6 +605,7 @@ mod tests {
             feature_results,
             unconstrained_camera: false,
             globe: false,
+            texture: None,
         };
         let map = MapRequest {
             viewport: Viewport {
