@@ -120,7 +120,7 @@ in
     LD_LIBRARY_PATH = lib.makeLibraryPath [
       pkgs.wayland
       pkgs.libxkbcommon
-      pkgs.xorg.libxcb
+      pkgs.libxcb
       pkgs.vulkan-loader
     ];
   };
