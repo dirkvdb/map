@@ -20,7 +20,7 @@ futures-lite = "2"
 gdal = "0.19"
 geo = { path = "infra-rs/crates/geo", default-features = false, features = ["gdal-static", "deflate"] }
 gpui-fps = { version = "0.9", features = ["gpui-fast"] }
-gpui-kit = { version = "0.9", features = ["gpui-fast"] }
+gpui-kit = { version = "0.10", features = ["gpui-fast"] }
 image = { version = "0.25", default-features = false }
 inf = { path = "infra-rs/crates/inf" }
 log = "0.4"
