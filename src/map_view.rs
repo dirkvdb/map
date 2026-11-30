@@ -1018,15 +1018,20 @@ impl MapView {
             .items_center()
             .gap_2()
             .child(
-                Button::new("open-raster")
-                    .small()
-                    .ghost()
-                    .icon(IconName::FolderOpen)
-                    .accessibility_label("Open dataset")
-                    .tooltip_with_action("Open dataset", &OpenDataset, Some("RasterWorkspace"))
-                    .loading(self.raster_panel.read(cx).is_loading())
-                    .disabled(self.raster_panel.read(cx).is_loading())
-                    .on_click(cx.listener(|view, _, _, cx| view.raster_panel.update(cx, |panel, cx| panel.prompt(cx)))),
+                div()
+                    // Windows falls back to native caption handling if the press propagates.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new("open-raster")
+                            .small()
+                            .ghost()
+                            .icon(IconName::FolderOpen)
+                            .accessibility_label("Open dataset")
+                            .tooltip_with_action("Open dataset", &OpenDataset, Some("RasterWorkspace"))
+                            .loading(self.raster_panel.read(cx).is_loading())
+                            .disabled(self.raster_panel.read(cx).is_loading())
+                            .on_click(cx.listener(|view, _, _, cx| view.raster_panel.update(cx, |panel, cx| panel.prompt(cx)))),
+                    ),
             )
             .child(self.raster_panel.update(cx, |panel, cx| panel.render_layer_selector(window, cx)))
             .children(self.raster_panel.read(cx).load_status().map(|status| {
@@ -2024,7 +2029,30 @@ mod tests {
         let (view, handle) = open_test_map(size(px(640.0), px(400.0)), cx);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click("open-raster", cx);
+            let position = window.find("open-raster").bounds().center();
+            let press = window.dispatch_event(
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!press.propagate, "The press must not reach native title-bar handling");
+            window.dispatch_event(
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
             assert!(view.read(cx).raster_panel.read(cx).is_loading());
             assert_eq!(window.find("open-raster").disabled(), Some(true));
             assert!(window.try_find("vector-load-progress").is_none());
