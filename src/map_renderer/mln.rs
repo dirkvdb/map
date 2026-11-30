@@ -400,13 +400,13 @@ impl Frames {
             let Some((request, started)) = self.in_flight else { continue };
             if frame.token == Some(request) {
                 self.in_flight = None;
-                return self.finish_frame(session, frame, numeric, started);
+                return self.finish_frame(session, &frame, numeric, started);
             }
         }
         Ok(None)
     }
 
-    fn finish_frame(&mut self, session: &RenderSession, frame: FrameResult, numeric: &NumericState, started: Instant) -> Result<Option<FrameOutput>> {
+    fn finish_frame(&mut self, session: &RenderSession, frame: &FrameResult, numeric: &NumericState, started: Instant) -> Result<Option<FrameOutput>> {
         if frame.disposition == FrameDisposition::Failed {
             return Err(session.snapshot()?.failure.context("mln-rs render session failed")?.into());
         }
@@ -423,10 +423,10 @@ impl Frames {
         Ok(Some(output))
     }
 
-    fn frame_output(&self, session: &RenderSession, frame: FrameResult, started: Instant) -> Result<FrameOutput> {
+    fn frame_output(&self, session: &RenderSession, frame: &FrameResult, started: Instant) -> Result<FrameOutput> {
         let rendered = Instant::now();
         let output = self.output(session)?;
-        if let Some(view) = frame.view {
+        if let Some(view) = &frame.view {
             let size = view.extent.size;
             let (name, readback) = match output {
                 FrameOutput::Image(_) => ("image", rendered.elapsed()),
@@ -449,7 +449,7 @@ impl Frames {
         Ok(FrameOutput::from_pixels(pixels))
     }
 
-    fn note_rendered(&mut self, frame: FrameResult, raster_loading: bool) {
+    fn note_rendered(&mut self, frame: &FrameResult, raster_loading: bool) {
         self.displayed = true;
         let settled = frame.mode == RenderMode::Full && !frame.needs_repaint && !raster_loading;
         if settled && !self.settled {

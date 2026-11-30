@@ -28,7 +28,7 @@ fn camera_frame(zoom: f64, offset: f64) -> Result<RasterFrame> {
     // Keep W at the full viewport scale before cropping XY in depth_uniform.
     camera.set_size(Size::new(512, 512));
     let definition = ProjectionDefinition::new(ProjectionType::Globe).at_zoom(zoom);
-    camera.set_projection_definition(&definition);
+    camera.set_projection(definition.into());
     camera.set_lat_lng_zoom(&LatLng::new(latitude, longitude)?, zoom);
     camera.set_pitch(55_f64.to_radians());
     camera.set_angle(-(37.0 + offset * 0.01).to_radians());

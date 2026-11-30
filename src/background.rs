@@ -300,8 +300,8 @@ mod tests {
             assert_eq!(source["maxzoom"], tiles.max_zoom);
             assert_eq!(source["tileSize"], 256);
             let parsed = Style::from_json(registry.style(), &json).unwrap();
-            assert!(parsed.get_source("background-tiles").is_some(), "Invalid source: {}", tiles.name);
-            assert!(parsed.get_layer("background-tiles").is_some(), "Invalid layer: {}", tiles.name);
+            assert!(parsed.source("background-tiles").is_some(), "Invalid source: {}", tiles.name);
+            assert!(parsed.layer("background-tiles").is_some(), "Invalid layer: {}", tiles.name);
         }
     }
 

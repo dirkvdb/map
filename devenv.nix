@@ -29,7 +29,7 @@ in
   languages.rust = {
     enable = true;
     channel = "stable";
-    version = "1.99.0";
+    version = "1.100.1";
     components = [
       "rustc"
       "cargo"
@@ -121,27 +121,29 @@ in
     '';
   };
 
-  enterShell = lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
-    # mln-rs-style links Apple's libicucore, which the Nix macOS SDK lacks.
-    # Keep the Nix compiler and geospatial libraries, but add Apple's link SDK.
-    if [ ! -e "$SDKROOT/usr/lib/libicucore.tbd" ] &&
-      map_link_sdk=$(env -u DEVELOPER_DIR -u SDKROOT /usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null) &&
-      [ -f "$map_link_sdk/usr/lib/libicucore.tbd" ]; then
-      export NIX_LDFLAGS="$NIX_LDFLAGS -syslibroot $map_link_sdk"
-    fi
-    unset map_link_sdk
-  '' + ''
-    NIX_CONFIG="$NIX_CONFIG
-    max-jobs = auto
-    cores = 0"
-    export NIX_CONFIG
+  enterShell =
+    lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+      # mln-rs-style links Apple's libicucore, which the Nix macOS SDK lacks.
+      # Keep the Nix compiler and geospatial libraries, but add Apple's link SDK.
+      if [ ! -e "$SDKROOT/usr/lib/libicucore.tbd" ] &&
+        map_link_sdk=$(env -u DEVELOPER_DIR -u SDKROOT /usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null) &&
+        [ -f "$map_link_sdk/usr/lib/libicucore.tbd" ]; then
+        export NIX_LDFLAGS="$NIX_LDFLAGS -syslibroot $map_link_sdk"
+      fi
+      unset map_link_sdk
+    ''
+    + ''
+      NIX_CONFIG="$NIX_CONFIG
+      max-jobs = auto
+      cores = 0"
+      export NIX_CONFIG
 
-    skill_dir="$DEVENV_ROOT/.agents/skills/rust-best-practices"
+      skill_dir="$DEVENV_ROOT/.agents/skills/rust-best-practices"
 
-    ${pkgs.coreutils}/bin/mkdir -p "$DEVENV_ROOT/.agents/skills"
-    ${pkgs.coreutils}/bin/rm -rf -- "$skill_dir"
-    ${pkgs.coreutils}/bin/cp -rL --no-preserve=mode -- \
-      "${inputs.s-stack}/skills/rust-best-practices" \
-      "$skill_dir"
-  '';
+      ${pkgs.coreutils}/bin/mkdir -p "$DEVENV_ROOT/.agents/skills"
+      ${pkgs.coreutils}/bin/rm -rf -- "$skill_dir"
+      ${pkgs.coreutils}/bin/cp -rL --no-preserve=mode -- \
+        "${inputs.s-stack}/skills/rust-best-practices" \
+        "$skill_dir"
+    '';
 }

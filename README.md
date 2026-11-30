@@ -41,16 +41,6 @@ patches the separate `gpui-pre-windows` dependency for runtime HLSL compilation.
 Set `RUST_LOG=map=info,map::frame_timing=debug` to check presentation. Main map
 frames should log `output=texture` and `readback_us=0`.
 
-### Standalone shared-texture probe (Linux)
-
-```sh
-cargo run --locked --release --example texture_present
-MAP_TEXTURE_PROBE_SMOKE=1 cargo run --locked --release --example texture_present
-```
-
-The offline probe draws a GeoJSON layer into GPUI textures. The smoke run zooms,
-resizes, then exits after four painted frames. Unset `WAYLAND_DISPLAY` to use
-X11 on a session with X11 or XWayland.
 
 ## Offline renderer tests
 
