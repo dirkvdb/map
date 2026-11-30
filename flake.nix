@@ -64,7 +64,13 @@
             cp -R ${infra-rs} "$out/infra-rs"
           '';
 
-          cargoLock.lockFile = ./Cargo.lock;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+            outputHashes = {
+              # All gpui-fast patches share this Git revision and source hash.
+              "gpui-fast-0.1.15" = "sha256-ih3f6HP03UqEqGT/kcJHRLkJ6CW3fpvaI+m7u2Elwac=";
+            };
+          };
 
           nativeBuildInputs = [
             pkgs.pkg-config
