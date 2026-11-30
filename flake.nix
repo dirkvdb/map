@@ -3,7 +3,7 @@
 
   inputs = {
     infra-rs = {
-      url = "https://github.com/VITObelgium/infra-rs/archive/refs/heads/main.tar.gz";
+      url = "github:VITObelgium/infra-rs/main";
       flake = false;
     };
 
@@ -37,7 +37,8 @@
             (pkgs-mod.lib.mkOverlay { static = true; })
           ];
         };
-        rustToolchain = pkgs.rust-bin.stable."1.99.0".minimal;
+
+        rustToolchain = pkgs.rust-bin.stable."1.100.1".minimal;
         rustPlatform = pkgs.makeRustPlatform {
           cargo = rustToolchain;
           rustc = rustToolchain;

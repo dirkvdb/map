@@ -21,14 +21,18 @@
     "infra-rs": {
       "flake": false,
       "locked": {
-        "lastModified": 1793440851,
-        "narHash": "sha256-3+vCqzweaASXkY///MOdfDE/MNyrilOm0ofB1uvZ/Gk=",
-        "type": "tarball",
-        "url": "https://github.com/VITObelgium/infra-rs/archive/refs/heads/main.tar.gz"
+        "lastModified": 1795974339,
+        "narHash": "sha256-YDUIPYaqTZQCBb+G7WainRiDO9nS4W/Ym2BCGRfWmug=",
+        "owner": "VITObelgium",
+        "repo": "infra-rs",
+        "rev": "09f4a3387003b616b9f3c2b9bda6469e540dc91e",
+        "type": "github"
       },
       "original": {
-        "type": "tarball",
-        "url": "https://github.com/VITObelgium/infra-rs/archive/refs/heads/main.tar.gz"
+        "owner": "VITObelgium",
+        "ref": "main",
+        "repo": "infra-rs",
+        "type": "github"
       }
     },
     "nixpkgs": {
