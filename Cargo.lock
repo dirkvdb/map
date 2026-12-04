@@ -2839,7 +2839,7 @@ dependencies = [
  "chrono",
  "data-url",
  "futures",
- "gpui-fast",
+ "gpui-fast 0.1.15",
  "gpui-pre",
  "gpui-pre-macros",
  "gpui-pre-sum-tree",
@@ -2880,7 +2880,7 @@ dependencies = [
  "enum-iterator",
  "gpui-base",
  "gpui-component-macros",
- "gpui-fast",
+ "gpui-fast 0.1.15",
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-macros",
@@ -2946,7 +2946,7 @@ dependencies = [
  "futures",
  "futures-concurrency",
  "getrandom 0.3.4",
- "gpui-fast-macros",
+ "gpui-fast-macros 0.1.15",
  "gpui-pre-bench-metrics",
  "gpui-pre-collections",
  "gpui-pre-http-client",
@@ -2955,7 +2955,6 @@ dependencies = [
  "gpui-pre-shared-string",
  "gpui-pre-sum-tree",
  "gpui-pre-util",
- "hdrhistogram",
  "heapless 0.9.4",
  "icu_segmenter",
  "image",
@@ -3000,6 +2999,73 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-fast"
+version = "0.1.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4481f1c7729d23de02a516384278293a4f95a3bdd4b735fc474076675fed9634"
+dependencies = [
+ "accesskit",
+ "anyhow",
+ "async-channel",
+ "async-task",
+ "backtrace",
+ "bitflags 2.13.2",
+ "chrono",
+ "derive_more",
+ "embed-resource",
+ "etagere 0.2.15",
+ "futures",
+ "getrandom 0.3.4",
+ "gpui-fast-macros 0.1.19",
+ "gpui-pre-collections",
+ "gpui-pre-http-client",
+ "gpui-pre-refineable",
+ "gpui-pre-scheduler",
+ "gpui-pre-shared-string",
+ "gpui-pre-sum-tree",
+ "gpui-pre-util",
+ "hdrhistogram",
+ "heapless 0.9.4",
+ "icu_segmenter",
+ "image",
+ "inventory",
+ "itertools 0.14.0",
+ "libc",
+ "log",
+ "lyon",
+ "num_cpus",
+ "objc2-core-foundation",
+ "objc2-core-video",
+ "parking",
+ "parking_lot",
+ "pin-project",
+ "pollster 0.4.0",
+ "profiling",
+ "rand 0.9.5",
+ "raw-window-handle",
+ "regex",
+ "resvg 0.46.0",
+ "schemars",
+ "seahash",
+ "serde",
+ "serde_json",
+ "slotmap",
+ "smallvec",
+ "spin 0.10.1",
+ "strum",
+ "taffy",
+ "thiserror 2.0.21",
+ "ttf-parser",
+ "unicode-segmentation",
+ "url",
+ "usvg 0.46.0",
+ "uuid",
+ "waker-fn",
+ "windows 0.62.2",
+ "zed-scap",
+]
+
+[[package]]
 name = "gpui-fast-apple"
 version = "0.1.15"
 source = "git+https://github.com/dirkvdb/gpui-fast?rev=d737dae90cde062becb4f8f09e1c123d620c051d#d737dae90cde062becb4f8f09e1c123d620c051d"
@@ -3015,7 +3081,7 @@ dependencies = [
  "dispatch2",
  "etagere 0.2.15",
  "futures",
- "gpui-fast",
+ "gpui-fast 0.1.15",
  "gpui-pre-collections",
  "gpui-pre-util",
  "image",
@@ -3053,7 +3119,7 @@ dependencies = [
  "calloop-wayland-source",
  "filedescriptor",
  "futures",
- "gpui-fast",
+ "gpui-fast 0.1.15",
  "gpui-fast-wgpu",
  "gpui-pre-collections",
  "gpui-pre-http-client",
@@ -3098,7 +3164,7 @@ dependencies = [
  "dispatch2",
  "foreign-types 0.5.0",
  "futures",
- "gpui-fast",
+ "gpui-fast 0.1.15",
  "gpui-fast-apple",
  "gpui-pre-collections",
  "gpui-pre-scheduler",
@@ -3134,13 +3200,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-fast-macros"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16cfa16e2c6ccbd380a63404fb13c121e6251e5de66b53917c02b295394725e2"
+dependencies = [
+ "heck 0.5.0",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "gpui-fast-platform"
 version = "0.1.15"
 source = "git+https://github.com/dirkvdb/gpui-fast?rev=d737dae90cde062becb4f8f09e1c123d620c051d#d737dae90cde062becb4f8f09e1c123d620c051d"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
- "gpui-fast",
+ "gpui-fast 0.1.15",
  "gpui-fast-linux",
  "gpui-fast-macos",
  "gpui-fast-web",
@@ -3158,7 +3236,7 @@ dependencies = [
  "async-channel",
  "console_error_panic_hook",
  "futures",
- "gpui-fast",
+ "gpui-fast 0.1.15",
  "gpui-fast-wgpu",
  "gpui-pre-http-client",
  "gpui-pre-scheduler",
@@ -3187,7 +3265,7 @@ dependencies = [
  "bytemuck",
  "cosmic-text",
  "etagere 0.2.15",
- "gpui-fast",
+ "gpui-fast 0.1.15",
  "gpui-pre-collections",
  "gpui-pre-util",
  "image",
@@ -3216,7 +3294,7 @@ dependencies = [
  "dunce",
  "etagere 0.2.15",
  "futures",
- "gpui-fast",
+ "gpui-fast 0.1.15",
  "gpui-pre-collections",
  "gpui-pre-scheduler",
  "gpui-pre-util",
@@ -3236,12 +3314,12 @@ dependencies = [
 
 [[package]]
 name = "gpui-fps"
-version = "0.9.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8033fae208984a79b433f57a9844fa8e9fc419619597ec255d4971467f8dfce"
+checksum = "027853922529e0b87c3225fa66fb6245fc743ac60b2747920d52b18ebb6d9872"
 dependencies = [
  "core-graphics 0.24.0",
- "gpui-fast",
+ "gpui-fast 0.1.17",
  "gpui-pre",
  "libc",
  "objc2-core-foundation",
@@ -3261,7 +3339,7 @@ checksum = "aca1dedfea73645b60b5893c9c16de0b1396f2cf4251d19e5f03a295c1b61879"
 dependencies = [
  "gpui-base",
  "gpui-component",
- "gpui-fast",
+ "gpui-fast 0.1.15",
  "gpui-fast-platform",
  "gpui-fast-web",
  "gpui-kit-assets",
@@ -3278,7 +3356,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb5abe0bbd8f9226170c8726e529f6574519e297e9ed1bde86d5fd4d3536079a"
 dependencies = [
  "anyhow",
- "gpui-fast",
+ "gpui-fast 0.1.15",
  "gpui-pre",
  "gpui-pre-reqwest",
  "log",
