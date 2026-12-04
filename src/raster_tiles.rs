@@ -176,7 +176,7 @@ fn selected_zoom(parameters: &RasterFrame, source: &RasterSource) -> i32 {
 
 fn tiles_at_zoom(parameters: &RasterFrame, z: i32, bounds: &[LatLonBounds]) -> Vec<VisibleTile> {
     if active_globe(parameters) {
-        return globe_tiles(parameters, z, bounds, MAX_GLOBE_TILES, true);
+        return globe_tiles(parameters, z, bounds, MAX_GLOBE_TILES, None);
     }
     let n = (1_u32 << z) as f64;
     let world = 512.0 * parameters.zoom.exp2();
@@ -216,11 +216,10 @@ pub(crate) fn active_globe(parameters: &RasterFrame) -> bool {
 
 /// Traverse only canonical tiles, coarsening the whole grid rather than dropping
 /// coverage when a large viewport or an unusable projection exceeds the budget.
-/// Extrusions disable surface clipping: their raised geometry can enter the view
-/// even when the ground is outside the frustum or behind the sphere horizon.
-fn globe_tiles(parameters: &RasterFrame, mut z: i32, bounds: &[LatLonBounds], limit: usize, surface: bool) -> Vec<VisibleTile> {
+/// A maximum height selects volume culling instead of testing just the surface.
+fn globe_tiles(parameters: &RasterFrame, mut z: i32, bounds: &[LatLonBounds], limit: usize, height: Option<f64>) -> Vec<VisibleTile> {
     loop {
-        if let Some(mut tiles) = globe_coverage(parameters, z, bounds, limit, surface) {
+        if let Some(mut tiles) = globe_coverage(parameters, z, bounds, limit, height) {
             sort_globe_tiles(&mut tiles, parameters);
             return tiles;
         }
@@ -228,7 +227,7 @@ fn globe_tiles(parameters: &RasterFrame, mut z: i32, bounds: &[LatLonBounds], li
     }
 }
 
-fn globe_coverage(parameters: &RasterFrame, z: i32, bounds: &[LatLonBounds], limit: usize, surface: bool) -> Option<Vec<VisibleTile>> {
+fn globe_coverage(parameters: &RasterFrame, z: i32, bounds: &[LatLonBounds], limit: usize, height: Option<f64>) -> Option<Vec<VisibleTile>> {
     let mut pending = vec![VisibleTile { z: 0, x: 0, y: 0 }];
     let mut tiles = Vec::new();
     let mut visits = 0;
@@ -237,7 +236,14 @@ fn globe_coverage(parameters: &RasterFrame, z: i32, bounds: &[LatLonBounds], lim
         if visits > MAX_GLOBE_VISITS {
             return None;
         }
-        if !bounds.iter().any(|bounds| intersects_bounds(tile, *bounds)) || (surface && !globe_tile_visible(parameters, tile)) {
+        if !bounds.iter().any(|bounds| intersects_bounds(tile, *bounds)) {
+            continue;
+        }
+        let visible = match height {
+            Some(height) => globe_volume_visible(parameters, tile, height),
+            None => globe_tile_visible(parameters, tile),
+        };
+        if !visible {
             continue;
         }
         if tile.z < z {
@@ -360,6 +366,35 @@ fn globe_tile_visible(parameters: &RasterFrame, tile: VisibleTile) -> bool {
     // During blending globe projection changes horizon depth, not a hard hemisphere
     // discard. Omitting depth rejection there deliberately retains extra tiles.
     blend < 1.0 || globe_depth_visible(parameters, &sphere)
+}
+
+fn globe_volume_visible(parameters: &RasterFrame, tile: VisibleTile, height: f64) -> bool {
+    let transition = parameters.projection_transition;
+    if !(0..=22).contains(&tile.z) || !height.is_finite() || !transition.is_finite() || transition <= 0.999 {
+        // Blended volumes use a different flat matrix and horizon depth than surfaces.
+        return true;
+    }
+    let matrix = &parameters.globe_projection;
+    let horizon = parameters.globe_clipping_plane;
+    if !matrix.iter().chain(&horizon).all(|value| value.is_finite()) {
+        return true;
+    }
+    // Match the sphere radius in raster_projection.wgsl. Pad the unit ranges
+    // for the shader's f32 tile coordinates and trigonometry before raising them.
+    let radius = 1.0 + height.max(0.0) / 6_371_008.8;
+    let volume = sphere_ranges(tile).map(|[low, high]| {
+        let low = low - 2e-6;
+        let high = high + 2e-6;
+        [low.min(low * radius), high.max(high * radius)]
+    });
+    let frustum = [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0), (3, 0.0)];
+    let outside = frustum.into_iter().any(|(row, sign)| {
+        let plane = std::array::from_fn(|axis| matrix[axis * 4 + 3] + sign * matrix[axis * 4 + row]);
+        linear_range(plane, &volume)[1] < -1e-8
+    });
+    // Flat fallback during an extrusion fade can use surface depth offset.
+    let behind_horizon = parameters.depth_offset == 0.0 && linear_range(horizon, &volume)[1] < -1e-8;
+    !outside && !behind_horizon
 }
 
 fn globe_depth_visible(parameters: &RasterFrame, sphere: &[Range; 3]) -> bool {

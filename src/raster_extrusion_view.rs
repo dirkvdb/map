@@ -22,9 +22,8 @@ type Plane = [f64; 4];
 /// zoom and the projection's actual pixels-per-meter scale, independently of the
 /// coverage budget, cached ancestors, and rendered grid. Coarsening changes only
 /// coverage, never bar height. At zoom zero the budget may still be exceeded;
-/// unwrapped copies do not count against the canonical budget. Active globe
-/// coverage uses canonical tiles and skips surface clipping, since raised bars
-/// can be visible beyond the ground frustum and sphere horizon.
+/// unwrapped copies do not count against the canonical budget. Full globe coverage
+/// tests the raised radial volume rather than culling against the surface.
 ///
 /// Unusable or unbounded projections fall back to a finite camera-centered viewport
 /// (at most 1024 world copies). A fixed traversal budget also permits conservative
@@ -34,10 +33,11 @@ pub fn visible_tiles(parameters: &RasterFrame, sources: &[(&RasterSource, f32)],
         return Vec::new();
     };
     let bounds: Vec<LatLonBounds> = sources.iter().map(|(source, _)| source.metadata().bounds.into()).collect();
+    let height = maximum_height(parameters, sources);
     if super::active_globe(parameters) {
-        return super::globe_tiles(parameters, z, &bounds, tile_limit, false);
+        return super::globe_tiles(parameters, z, &bounds, tile_limit, Some(height));
     }
-    let view = View::new(parameters, maximum_height(parameters, sources));
+    let view = View::new(parameters, height);
     loop {
         if let Some(mut tiles) = view.coverage(z, &bounds, tile_limit) {
             sort_tiles(&mut tiles, view.origin);
@@ -58,10 +58,13 @@ pub fn maximum_height(parameters: &RasterFrame, sources: &[(&RasterSource, f32)]
 
 /// Conservatively test a retained tile's full [ground, `maxheight`] AABB.
 /// `maxheight` is physical meters, unlike the style heights passed to [`visible_tiles`].
-/// Active globe, non-finite projection/height, or unsupported zoom inputs fail
+/// Blended globe, non-finite projection/height, or unsupported zoom inputs fail
 /// open; this helper never enumerates tiles.
 pub fn tile_visible(parameters: &RasterFrame, tile: VisibleTile, maxheight: f64) -> bool {
-    if super::active_globe(parameters) || !(0..=22).contains(&tile.z) || !maxheight.is_finite() {
+    if super::active_globe(parameters) {
+        return super::globe_volume_visible(parameters, tile, maxheight);
+    }
+    if !(0..=22).contains(&tile.z) || !maxheight.is_finite() {
         return true;
     }
     let origin = camera_origin(parameters);

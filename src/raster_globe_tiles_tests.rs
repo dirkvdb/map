@@ -128,7 +128,7 @@ fn globe_blend_ancestor_ranges_enclose_descendants_with_different_wraps() {
 #[test]
 fn globe_blend_extrusion_coverage_uses_same_nearest_wrap_without_duplicates() {
     let parameters = dateline_blend_parameters(540.0);
-    let tiles = globe_tiles(&parameters, 6, &[[170.0, -10.0, -170.0, 10.0].into()], 64, false);
+    let tiles = globe_tiles(&parameters, 6, &[[170.0, -10.0, -170.0, 10.0].into()], 64, Some(1000.0));
     assert!(tiles.iter().any(|tile| tile.x == 127));
     assert!(tiles.iter().any(|tile| tile.x == 128));
     assert_eq!(tiles.len(), tiles.iter().map(|tile| tile.canonical()).collect::<HashSet<_>>().len());
@@ -146,11 +146,11 @@ fn globe_snap_to_full_projection_keeps_canonical_output() {
 #[test]
 fn globe_high_zoom_coverage_coarsens_without_leaving_holes() {
     let parameters = parameters();
-    let tiles = globe_tiles(&parameters, 22, &world_bounds(), 64, true);
+    let tiles = globe_tiles(&parameters, 22, &world_bounds(), 64, None);
     assert!(!tiles.is_empty() && tiles.len() <= 64);
     let z = tiles[0].z;
     assert!(tiles.iter().all(|tile| tile.z == z));
-    assert_eq!(tiles, globe_tiles(&parameters, z, &world_bounds(), 64, true));
+    assert_eq!(tiles, globe_tiles(&parameters, z, &world_bounds(), 64, None));
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn globe_small_high_zoom_view_keeps_native_tile_resolution() {
     parameters.zoom = 21.0;
     parameters.globe_projection[0] = 1_000_000.0;
     parameters.globe_projection[5] = 1_000_000.0;
-    let tiles = globe_tiles(&parameters, 22, &world_bounds(), 4096, true);
+    let tiles = globe_tiles(&parameters, 22, &world_bounds(), 4096, None);
     assert!(!tiles.is_empty());
     assert!(tiles.iter().all(|tile| tile.z == 22));
 }
@@ -173,7 +173,7 @@ fn globe_root_keeps_visible_interior_when_all_four_corners_are_behind_horizon() 
 fn globe_invalid_projection_fails_open_with_bounded_coverage() {
     let mut parameters = parameters();
     parameters.globe_projection = [f64::NAN; 16];
-    let tiles = globe_tiles(&parameters, 22, &world_bounds(), 16, true);
+    let tiles = globe_tiles(&parameters, 22, &world_bounds(), 16, None);
     assert_eq!(tiles.len(), 16);
 }
 
@@ -200,20 +200,41 @@ fn globe_surface_ranges_enclose_curved_tile_edges_and_interior() {
 }
 
 #[test]
-fn globe_extrusion_retained_tiles_fail_open_even_on_backside() {
-    let parameters = parameters();
-    assert!(extrusion_view::tile_visible(&parameters, VisibleTile { z: 6, x: 0, y: 32 }, 1000.0));
+fn globe_extrusion_rejects_backside_but_fails_open_during_projection_blend() {
+    let mut parameters = parameters();
+    let backside = VisibleTile { z: 6, x: 0, y: 32 };
+    assert!(!extrusion_view::tile_visible(&parameters, backside, 1000.0));
+    parameters.projection_transition = 0.999;
+    assert!(extrusion_view::tile_visible(&parameters, backside, 1000.0));
 }
 
 #[test]
-fn globe_extrusion_coverage_retains_raised_tiles_outside_surface_frustum() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let source = tests::coverage_source(&dir.path().join("globe-extrusion.tif"), [-10.0, -10.0, 10.0, 10.0])?;
+fn globe_extrusion_retains_tiles_whose_raised_volume_enters_frustum() {
     let mut parameters = parameters();
-    parameters.globe_projection[12] = 4.0;
-    let tiles = extrusion_view::visible_tiles(&parameters, &[(&source, 1000.0)], 16);
-    assert!(!tiles.is_empty() && tiles.len() <= 16);
-    Ok(())
+    parameters.globe_projection[12] = 2.3;
+    let tile = VisibleTile { z: 6, x: 16, y: 32 };
+    assert!(!globe_tile_visible(&parameters, tile));
+    assert!(!globe_volume_visible(&parameters, tile, 1000.0));
+    assert!(globe_volume_visible(&parameters, tile, 3_200_000.0));
+}
+
+#[test]
+fn globe_extrusion_retains_tiles_whose_raised_volume_clears_horizon() {
+    let mut parameters = parameters();
+    parameters.globe_clipping_plane[3] = -0.5;
+    let tile = VisibleTile { z: 6, x: 19, y: 32 };
+    assert!(!globe_volume_visible(&parameters, tile, 1000.0));
+    assert!(globe_volume_visible(&parameters, tile, 3_200_000.0));
+}
+
+#[test]
+fn globe_extrusion_keeps_requested_zoom_with_a_small_visible_region() {
+    let mut parameters = parameters();
+    parameters.globe_projection[0] = 10_000.0;
+    parameters.globe_projection[5] = 10_000.0;
+    let tiles = globe_tiles(&parameters, 12, &world_bounds(), 64, Some(1000.0));
+    assert!(!tiles.is_empty());
+    assert!(tiles.iter().all(|tile| tile.z == 12));
 }
 
 #[test]
