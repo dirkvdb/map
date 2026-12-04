@@ -100,7 +100,7 @@ struct DrawUniform {
     projection: ProjectionUniform,
 }
 
-struct TileTexture {
+pub(crate) struct TileTexture {
     values: wgpu::TextureView,
     valid: wgpu::TextureView,
     bytes: usize,
@@ -184,6 +184,7 @@ pub struct RasterLayer {
 
 impl RasterLayer {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Result<Self> {
+        let workers = TileWorkers::new(device.clone(), queue.clone())?;
         Ok(Self {
             device,
             queue,
@@ -195,7 +196,7 @@ impl RasterLayer {
             compositing: false,
             palette_opacity: PaletteOpacity::default(),
             generation: 0,
-            workers: TileWorkers::new()?,
+            workers,
             pending: HashSet::new(),
             coverage: HashSet::new(),
             cache: HashMap::new(),
@@ -326,10 +327,10 @@ impl RasterLayer {
             }
             self.pending.remove(&result.tile);
             #[cfg(test)]
-            if matches!(&result.data, Ok(Some(_))) {
+            if matches!(&result.texture, Ok(Some(_))) {
                 self.uploads += 1;
             }
-            let texture = self.completed_texture(result.tile, result.data);
+            let texture = self.completed_texture(result.tile, result.texture);
             self.cache_bytes += texture.as_ref().map_or(0, |texture| texture.bytes);
             self.cache.insert(result.tile, CachedTile { texture, used: self.frame });
             changed = true;
@@ -339,10 +340,9 @@ impl RasterLayer {
         changed || self.fade_started.is_some() || self.extrusion_animation.is_active() || (self.waiting && self.pending.is_empty())
     }
 
-    fn completed_texture(&self, tile: Tile, data: Result<Option<NumericTile>>) -> Option<TileTexture> {
-        match data {
-            Ok(Some(data)) => Some(upload_tile(&self.device, &self.queue, data)),
-            Ok(None) => None,
+    fn completed_texture(&self, tile: Tile, texture: Result<Option<TileTexture>>) -> Option<TileTexture> {
+        match texture {
+            Ok(texture) => texture,
             Err(error) => {
                 if let Some(source) = &self.source {
                     source.report_tile_error(&error);
@@ -940,7 +940,7 @@ fn write_texture(queue: &wgpu::Queue, texture: &wgpu::Texture, bytes: &[u8], wid
     );
 }
 
-fn upload_tile(device: &wgpu::Device, queue: &wgpu::Queue, mut data: NumericTile) -> TileTexture {
+pub(crate) fn upload_tile(device: &wgpu::Device, queue: &wgpu::Queue, mut data: NumericTile) -> TileTexture {
     // A separate mask avoids relying on NaN comparisons in WGSL, where NaN
     // behavior is not guaranteed. Nodata never participates in color mapping.
     let valid: Vec<u8> = data

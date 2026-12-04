@@ -100,7 +100,7 @@ pub struct MultibandLayer {
     palette_opacity: PaletteOpacity,
     clock: PlaybackClock,
     band_fade: Option<BandFade>,
-    workers: WindowWorkers,
+    workers: WindowWorkers<Option<WindowTexture>>,
     generation: u64,
     pending: HashSet<WindowKey>,
     wanted: HashSet<WindowKey>,
@@ -128,9 +128,13 @@ pub struct MultibandLayer {
 }
 
 impl MultibandLayer {
-    /// Starts two bounded I/O workers. GPU pipelines are lazy, matching the pass formats.
+    /// Starts two bounded tile workers. GPU pipelines are lazy, matching the pass formats.
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Result<Self> {
         let max_window_size = DEFAULT_WINDOW.min(device.limits().max_texture_array_layers as usize).max(1);
+        let workers = WindowWorkers::new({
+            let (device, queue) = (device.clone(), queue.clone());
+            move |data, source| tiles::upload_window(&device, &queue, data, source.metadata().tile_size.unwrap_or(256))
+        })?;
         Ok(Self {
             device,
             queue,
@@ -141,7 +145,7 @@ impl MultibandLayer {
             palette_opacity: PaletteOpacity::default(),
             clock: PlaybackClock::new(Instant::now()),
             band_fade: None,
-            workers: WindowWorkers::new()?,
+            workers,
             generation: 0,
             pending: HashSet::new(),
             wanted: HashSet::new(),
@@ -272,15 +276,7 @@ impl MultibandLayer {
             if !self.wanted.contains(&result.key) {
                 continue;
             }
-            let expected = self
-                .request
-                .as_ref()
-                .map_or(0, |request| window_range(result.key.start, self.window_size, request.bands().len()).len());
-            let texture = result.data.and_then(|data| {
-                ensure!(data.len() == expected, "Multiband tile returned {} bands, expected {expected}", data.len());
-                tiles::upload_window(&self.device, &self.queue, data, self.tile_size)
-            });
-            let texture = match texture {
+            let texture = match result.data {
                 Ok(texture) => texture,
                 Err(error) => {
                     self.report_error(result.key, &error);

@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Result, ensure};
 use mln_rs::glam::{DMat4, DVec3};
@@ -76,11 +77,16 @@ impl Layer for NumericRaster {
         };
         let size = lent.frame.size();
         let Some(pass) = lent.raw.downcast_mut::<CustomLayerPass>() else { return };
-        if let Ok(mut raster) = state.lock() {
-            // Earlier map draws can leave a tile scissor or a fixed 2D viewport depth.
-            pass.pass.set_viewport(0.0, 0.0, size.width as f32, size.height as f32, 0.0, 1.0);
-            pass.pass.set_scissor_rect(0, 0, size.width, size.height);
-            raster.render(&mut pass.pass, &parameters);
+        let started = log::log_enabled!(target: "map::raster_timing", log::Level::Trace).then(Instant::now);
+        let Ok(mut raster) = state.lock() else { return };
+        let acquired = started.map(|_| Instant::now());
+        // Earlier map draws can leave a tile scissor or a fixed 2D viewport depth.
+        pass.pass.set_viewport(0.0, 0.0, size.width as f32, size.height as f32, 0.0, 1.0);
+        pass.pass.set_scissor_rect(0, 0, size.width, size.height);
+        raster.render(&mut pass.pass, &parameters);
+        drop(raster);
+        if let Some((started, acquired)) = started.zip(acquired) {
+            log::trace!(target: "map::raster_timing", "lock_wait_us={} encode_us={}", (acquired - started).as_micros(), acquired.elapsed().as_micros());
         }
     }
 }

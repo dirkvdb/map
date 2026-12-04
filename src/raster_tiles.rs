@@ -19,8 +19,8 @@ use geo::{
     crs::lat_lon_to_web_mercator,
 };
 
-use crate::raster_layer::RasterFrame;
-use crate::raster_source::{NumericTile, RasterSource};
+use crate::raster_layer::{RasterFrame, TileTexture, upload_tile};
+use crate::raster_source::RasterSource;
 
 pub const MAX_PENDING_TILES: usize = 64;
 const MAX_GLOBE_TILES: usize = 4096;
@@ -37,7 +37,7 @@ struct TileJob {
 pub struct TileResult {
     pub generation: u64,
     pub tile: Tile,
-    pub data: Result<Option<NumericTile>>,
+    pub texture: Result<Option<TileTexture>>,
 }
 
 pub struct TileWorkers {
@@ -47,7 +47,7 @@ pub struct TileWorkers {
 }
 
 impl TileWorkers {
-    pub fn new() -> Result<Self> {
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Result<Self> {
         let (jobs, receiver) = async_channel::bounded::<TileJob>(MAX_PENDING_TILES);
         let (results, completed) = async_channel::bounded(MAX_PENDING_TILES);
         let generation = Arc::new(AtomicU64::new(0));
@@ -55,9 +55,10 @@ impl TileWorkers {
             let receiver = receiver.clone();
             let results = results.clone();
             let generation = generation.clone();
+            let (device, queue) = (device.clone(), queue.clone());
             std::thread::Builder::new()
                 .name(format!("numeric-tiles-{ix}"))
-                .spawn(move || run_tile_worker(receiver, results, generation))
+                .spawn(move || run_tile_worker(receiver, results, generation, &device, &queue))
                 .context("Could not start numeric tile workers")?;
         }
         Ok(Self {
@@ -80,7 +81,13 @@ impl TileWorkers {
     }
 }
 
-fn run_tile_worker(receiver: async_channel::Receiver<TileJob>, results: async_channel::Sender<TileResult>, generation: Arc<AtomicU64>) {
+fn run_tile_worker(
+    receiver: async_channel::Receiver<TileJob>,
+    results: async_channel::Sender<TileResult>,
+    generation: Arc<AtomicU64>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) {
     while let Ok(job) = receiver.recv_blocking() {
         if job.generation != generation.load(Ordering::Relaxed) {
             continue;
@@ -89,11 +96,17 @@ fn run_tile_worker(receiver: async_channel::Receiver<TileJob>, results: async_ch
         if job.generation != generation.load(Ordering::Relaxed) {
             continue;
         }
+        // Finish mask generation and queue the writes before publishing the
+        // texture, without holding the render state's mutex.
+        let texture = data.map(|data| data.map(|tile| upload_tile(device, queue, tile)));
+        if job.generation != generation.load(Ordering::Relaxed) {
+            continue;
+        }
         if results
             .send_blocking(TileResult {
                 generation: job.generation,
                 tile: job.tile,
-                data,
+                texture,
             })
             .is_err()
         {

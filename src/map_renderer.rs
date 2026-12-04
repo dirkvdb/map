@@ -224,8 +224,8 @@ impl MapRenderer {
         let pending_query = query_receiver.clone();
         let (feature_sender, feature_results) = async_channel::bounded(1);
         let pending_result = feature_results.clone();
-        // Keep rendering and tile processing off the GPUI thread. Drop joins
-        // the worker so it releases map resources before process teardown.
+        // Map requests and tile feedback run off the GPUI thread. The shared
+        // texture driver is serviced during paint; drop joins this worker.
         let requires_texture = options.requires_texture;
         let worker = std::thread::Builder::new()
             .name("map-renderer".into())

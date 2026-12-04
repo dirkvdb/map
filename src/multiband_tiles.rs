@@ -29,30 +29,34 @@ struct WindowJob {
     bands: Range<usize>,
 }
 
-pub(super) struct WindowResult {
+type RawWindow = Vec<Option<NumericTile>>;
+
+pub(super) struct WindowResult<T> {
     pub generation: u64,
     pub key: WindowKey,
-    pub data: Result<Vec<Option<NumericTile>>>,
+    pub data: Result<T>,
 }
 
-pub(super) struct WindowWorkers {
+pub(super) struct WindowWorkers<T> {
     jobs: async_channel::Sender<WindowJob>,
-    results: async_channel::Receiver<WindowResult>,
+    results: async_channel::Receiver<WindowResult<T>>,
     generation: Arc<AtomicU64>,
 }
 
-impl WindowWorkers {
-    pub fn new() -> Result<Self> {
+impl<T: Send + 'static> WindowWorkers<T> {
+    pub fn new(finish: impl Fn(RawWindow, &RasterSource) -> Result<T> + Send + Sync + 'static) -> Result<Self> {
         let (jobs, receiver) = async_channel::bounded::<WindowJob>(MAX_JOBS);
         let (results, completed) = async_channel::bounded(MAX_JOBS);
         let generation = Arc::new(AtomicU64::new(0));
+        let finish = Arc::new(finish);
         for index in 0..2 {
+            let finish = finish.clone();
             let receiver = receiver.clone();
             let results = results.clone();
             let generation = generation.clone();
             std::thread::Builder::new()
                 .name(format!("multiband-tiles-{index}"))
-                .spawn(move || run_worker(receiver, results, generation))
+                .spawn(move || run_worker(receiver, results, generation, &*finish))
                 .context("Could not start multiband tile workers")?;
         }
         Ok(Self {
@@ -77,12 +81,12 @@ impl WindowWorkers {
             .is_ok()
     }
 
-    pub fn completed(&self) -> Option<WindowResult> {
+    pub fn completed(&self) -> Option<WindowResult<T>> {
         self.results.try_recv().ok()
     }
 }
 
-impl Drop for WindowWorkers {
+impl<T> Drop for WindowWorkers<T> {
     fn drop(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.jobs.close();
@@ -90,15 +94,27 @@ impl Drop for WindowWorkers {
     }
 }
 
-fn run_worker(receiver: async_channel::Receiver<WindowJob>, results: async_channel::Sender<WindowResult>, generation: Arc<AtomicU64>) {
+fn run_worker<T>(
+    receiver: async_channel::Receiver<WindowJob>,
+    results: async_channel::Sender<WindowResult<T>>,
+    generation: Arc<AtomicU64>,
+    finish: &impl Fn(RawWindow, &RasterSource) -> Result<T>,
+) {
     while let Ok(job) = receiver.recv_blocking() {
-        if job.generation != generation.load(Ordering::Relaxed) {
+        let cancelled = || job.generation != generation.load(Ordering::Relaxed);
+        if cancelled() {
             continue;
         }
-        let data = job
-            .source
-            .numeric_band_tiles_cancellable(job.key.tile, job.bands, || job.generation != generation.load(Ordering::Relaxed));
-        if job.generation != generation.load(Ordering::Relaxed) {
+        let count = job.bands.len();
+        let data = job.source.numeric_band_tiles_cancellable(job.key.tile, job.bands, cancelled);
+        if cancelled() {
+            continue;
+        }
+        let data = data.and_then(|data| {
+            ensure!(data.len() == count, "Multiband tile returned {} bands, expected {count}", data.len());
+            finish(data, &job.source)
+        });
+        if cancelled() {
             continue;
         }
         if results
@@ -228,7 +244,11 @@ pub(super) use crate::raster_source::test_support::cog_fixture;
 mod tests {
     use super::*;
 
-    fn wait_for_result(workers: &WindowWorkers) -> Result<WindowResult> {
+    fn read_workers() -> Result<WindowWorkers<RawWindow>> {
+        WindowWorkers::new(|data, _| Ok(data))
+    }
+
+    fn wait_for_result<T: Send + 'static>(workers: &WindowWorkers<T>) -> Result<WindowResult<T>> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             if let Some(result) = workers.completed() {
@@ -259,7 +279,7 @@ mod tests {
             tile: Tile { z: 3, x: 3, y: 3 },
             start: 20,
         };
-        let workers = WindowWorkers::new()?;
+        let workers = read_workers()?;
         assert!(workers.request(0, key, source.clone(), 21..24));
         let result = wait_for_result(&workers)?;
         assert_eq!((result.generation, result.key), (0, key));
@@ -269,7 +289,7 @@ mod tests {
     #[test]
     fn workers_discard_obsolete_generation_and_complete_replacement() -> Result<()> {
         let (_directory, sources) = cog_fixture(3)?;
-        let workers = WindowWorkers::new()?;
+        let workers = read_workers()?;
         let generation = workers.reset();
         let key = WindowKey {
             tile: Tile { z: 3, x: 3, y: 3 },
@@ -284,9 +304,26 @@ mod tests {
     }
 
     #[test]
+    fn workers_finish_tiles_before_publishing_results() -> Result<()> {
+        let (_directory, sources) = cog_fixture(3)?;
+        let key = WindowKey {
+            tile: Tile { z: 3, x: 3, y: 3 },
+            start: 0,
+        };
+        let workers = WindowWorkers::new(|data, _| {
+            let thread = std::thread::current();
+            ensure!(thread.name().is_some_and(|name| name.starts_with("multiband-tiles-")), "Expected a tile worker");
+            Ok(data.len())
+        })?;
+        assert!(workers.request(0, key, sources[0].clone(), 1..4));
+        assert_eq!(wait_for_result(&workers)?.data?, 3);
+        Ok(())
+    }
+
+    #[test]
     fn workers_return_invalid_band_failures_instead_of_losing_jobs() -> Result<()> {
         let (_directory, sources) = cog_fixture(3)?;
-        let workers = WindowWorkers::new()?;
+        let workers = read_workers()?;
         let key = WindowKey {
             tile: Tile { z: 3, x: 3, y: 3 },
             start: 0,
@@ -302,7 +339,7 @@ mod tests {
         let (directory, _cog) = cog_fixture(3)?;
         let netcdf = directory.path().join("time.nc");
         crate::raster_source::test_support::write_netcdf(&netcdf, true, false)?;
-        let workers = WindowWorkers::new()?;
+        let workers = read_workers()?;
         let key = WindowKey {
             tile: Tile { z: 3, x: 3, y: 3 },
             start: 0,
