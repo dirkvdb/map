@@ -56,11 +56,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1795973435,
-        "narHash": "sha256-ah5LNfqbc86dnfSXgsS2RzkIsRAL9wsLPCpGgcWL4Ss=",
+        "lastModified": 1796304121,
+        "narHash": "sha256-9Ygl0Lpt8IUZYSQcfDmtV1eb5SzuIUFJ8cbRW7LZayY=",
         "owner": "VITO-RMA",
         "repo": "nix-pkgs",
-        "rev": "1073b17ac14c49a5d62d8c7dd755a0ad8ad400dd",
+        "rev": "49d06b8076fe2f78ea10ccf732874c9aa173588e",
         "type": "github"
       },
       "original": {
