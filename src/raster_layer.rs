@@ -128,7 +128,6 @@ struct RasterPipeline {
     palettes: [wgpu::Texture; 2],
     palette_views: [wgpu::TextureView; 2],
     presets: [Option<(ColorMapPreset, ColorMapDirection)>; 2],
-    palette_opaque: [bool; 2],
     empty: TileTexture,
 }
 
@@ -473,7 +472,7 @@ impl RasterLayer {
         }
     }
 
-    fn draw_tiles(&self, parameters: &RasterFrame, source: &RasterSource, visible: &[VisibleTile], blend: f32) -> Vec<VisibleTile> {
+    fn draw_tiles(&self, parameters: &RasterFrame, source: &RasterSource, visible: &[VisibleTile]) -> Vec<VisibleTile> {
         let height = self.extrusion_animation.height(effective_height(source));
         let previous = self
             .previous
@@ -484,25 +483,13 @@ impl RasterLayer {
         if sources.iter().any(|(_, height)| *height > 0.0) {
             let height = extrusion_view::maximum_height(parameters, &sources);
             tiles.retain(|tile| extrusion_view::tile_visible(parameters, *tile, height));
-
-            if self.opaque_draw(blend) {
-                geometry::sort_tiles(parameters, &mut tiles);
-            }
+            geometry::sort_tiles(parameters, &mut tiles);
         }
         tiles
     }
 
     fn draw_opacity(&self) -> f32 {
         if self.compositing { 1.0 } else { self.opacity }
-    }
-
-    fn opaque_draw(&self, blend: f32) -> bool {
-        self.draw_opacity() >= 1.0
-            && (blend <= 0.0 || blend >= 1.0)
-            && self
-                .pipeline
-                .as_ref()
-                .is_some_and(|pipeline| pipeline.palette_opaque[usize::from(blend <= 0.0)])
     }
 
     fn finish_fade(&mut self, now: Instant) {
@@ -577,7 +564,6 @@ impl RasterLayer {
             let key = palette_key(source);
             if pipeline.presets[ix] != Some(key) {
                 let rgba = source.palette_rgba();
-                pipeline.palette_opaque[ix] = rgba.as_chunks::<4>().0.iter().all(|color| color[3] == 255);
                 write_texture(&self.queue, &pipeline.palettes[ix], &rgba, 256, 1, 4);
                 pipeline.presets[ix] = Some(key);
             }
@@ -585,13 +571,13 @@ impl RasterLayer {
         pass.set_pipeline(&pipeline.pipeline);
         let visible_set: HashSet<_> = visible.iter().copied().collect();
         self.draws.retain(|tile, _| visible_set.contains(tile));
-        for visible_tile in self.draw_tiles(parameters, source, visible, blend) {
+        for visible_tile in self.draw_tiles(parameters, source, visible) {
             self.draw_visible_tile(pass, parameters, source, visible_tile, blend);
         }
     }
 
     fn draw_visible_tile(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame, source: &RasterSource, visible_tile: VisibleTile, blend: f32) {
-        let (opaque, opacity) = (self.opaque_draw(blend), self.draw_opacity());
+        let opacity = self.draw_opacity();
         let current_height = self.extrusion_animation.height(effective_height(source));
         let previous_height = self.previous.as_ref().map_or(current_height, |previous| effective_height(&previous.source));
         let tile = visible_tile.canonical();
@@ -639,7 +625,7 @@ impl RasterLayer {
         ];
         let flags = u32::from(averaging[0]) | (u32::from(averaging[1]) << 1);
         let projection = ProjectionUniform::new(parameters, visible_tile);
-        let plan = geometry::projected_plan(parameters, &matrix, volume, opaque);
+        let plan = geometry::projected_plan(parameters, &matrix, volume);
         let geometry = geometry::with_averaging(plan, flags, blend);
 
         self.queue.write_buffer(
@@ -760,14 +746,13 @@ impl RasterPipeline {
         Self {
             formats,
             pipeline,
-            extrusion_pipeline: create_pipeline(device, formats, &layout, "extruded_fragment"),
+            extrusion_pipeline: create_pipeline(device, formats, &layout, extrusion_fragment(formats)),
             extrusion_indices: create_extrusion_indices(device),
             debug_pipeline: None,
             layout,
             palettes,
             palette_views,
             presets: [None; 2],
-            palette_opaque: [false; 2],
             empty: TileTexture {
                 values: create_texture(device, 1, 1, wgpu::TextureFormat::R32Float).create_view(&Default::default()),
                 valid: create_texture(device, 1, 1, wgpu::TextureFormat::R8Unorm).create_view(&Default::default()),
@@ -836,7 +821,7 @@ fn create_pipeline(device: &wgpu::Device, formats: RasterPipelineFormats, layout
         bind_group_layouts: &[Some(layout)],
         immediate_size: 0,
     });
-    let extruded = fragment == "extruded_fragment";
+    let extruded = fragment.starts_with("extruded_");
     let entry_points = if extruded {
         concat!(include_str!("raster_extrusion_sample.wgsl"), "\n", include_str!("raster_extrusion.wgsl"))
     } else {
@@ -904,6 +889,12 @@ fn create_pipeline(device: &wgpu::Device, formats: RasterPipelineFormats, layout
         multiview_mask: None,
         cache: None,
     })
+}
+
+/// Only globe volumes clip at the horizon. A Mercator `discard` would disable
+/// early depth tests, shading every hidden wall of a tall, dense extrusion.
+pub(crate) fn extrusion_fragment(formats: RasterPipelineFormats) -> &'static str {
+    if formats.3 { "extruded_globe_fragment" } else { "extruded_fragment" }
 }
 
 fn create_texture(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> wgpu::Texture {

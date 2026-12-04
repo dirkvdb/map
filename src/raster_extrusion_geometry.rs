@@ -11,11 +11,11 @@ const TARGET_PIXELS: f64 = 0.5;
 
 /// Curved globe cells cannot use the affine Mercator LOD or traversal estimate.
 /// Keep their source detail; optional averaging is applied independently.
-pub fn projected_plan(parameters: &RasterFrame, matrix: &[[f32; 4]; 4], extrusion: [f32; 4], opaque: bool) -> [u32; 4] {
+pub fn projected_plan(parameters: &RasterFrame, matrix: &[[f32; 4]; 4], extrusion: [f32; 4]) -> [u32; 4] {
     if parameters.globe && parameters.projection_transition > 0.0 {
         return [1, 1, 0, 0];
     }
-    plan(matrix, [parameters.width, parameters.height], extrusion, opaque)
+    plan(matrix, [parameters.width, parameters.height], extrusion)
 }
 
 /// Plan `[stride_x, stride_y, order_flags, 0]` for a column-major tile matrix.
@@ -27,10 +27,12 @@ pub fn projected_plan(parameters: &RasterFrame, matrix: &[[f32; 4]; 4], extrusio
 /// Invalid inputs, nonpositive clip W, or a volume touching the back of the near
 /// plane retain full detail. No grid or physical height is modified.
 ///
-/// Opaque draws get approximate front-to-back order from clip-depth derivatives
-/// at the volume center: bit 0 reverses X, bit 1 reverses Y, and bit 2 selects
-/// X-major (column-major, Y-fast) traversal. Transparent draws keep flags zero.
-pub fn plan(matrix: &[[f32; 4]; 4], viewport: [f64; 2], extrusion: [f32; 4], opaque: bool) -> [u32; 4] {
+/// Cells get approximate front-to-back order from clip-depth derivatives at the
+/// volume center: bit 0 reverses X, bit 1 reverses Y, and bit 2 selects X-major
+/// (column-major, Y-fast) traversal. Volumes replace colors behind a depth test,
+/// so order only resolves depth ties and lets early depth tests reject hidden
+/// walls; translucent styles and band transitions are ordered the same way.
+pub fn plan(matrix: &[[f32; 4]; 4], viewport: [f64; 2], extrusion: [f32; 4]) -> [u32; 4] {
     let matrix = matrix.map(|column| column.map(f64::from));
     if !valid_inputs(&matrix, viewport, extrusion) {
         return [1, 1, 0, 0];
@@ -47,8 +49,7 @@ pub fn plan(matrix: &[[f32; 4]; 4], viewport: [f64; 2], extrusion: [f32; 4], opa
         let pixels = projected_cell_bound(matrix[axis], &corners, viewport, min_w) / f64::from(extrusion[axis]);
         choose_stride(pixels, extrusion[axis] as u32)
     });
-    let flags = if opaque { order_flags(&matrix, height) } else { 0 };
-    [strides[0], strides[1], flags, 0]
+    [strides[0], strides[1], order_flags(&matrix, height), 0]
 }
 
 /// Add optional 2×2 averaging without changing the source grid or physical height.

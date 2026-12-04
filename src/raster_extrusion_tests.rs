@@ -129,7 +129,6 @@ fn gpu_extrusion_globe_composite_preserves_palette_alpha() -> Result<()> {
     layer.palette_opacity = PaletteOpacity::translucent_for_test();
     assert!(layer.needs_compositing(), "Palette alpha also requires compositing on Mercator");
     let pipeline = layer.pipeline.as_mut().unwrap();
-    pipeline.palette_opaque = [false; 2];
     for palette in &pipeline.palettes {
         write_texture(&queue, palette, &[100, 100, 100, 128].repeat(256), 256, 1, 4);
     }

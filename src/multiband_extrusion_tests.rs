@@ -91,8 +91,8 @@ fn gpu_extrusion_globe_reuses_composite_without_changing_playback_or_tiles() -> 
     let parameters = globe_composite_parameters(1.0);
     let reference = paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
     let target = layer.composite.as_ref().expect("Opaque globe bars still need offscreen depth").color.clone();
-    // The south wall keeps its 0.32 illumination in the composite.
-    assert_eq!(reference.get_pixel(28, 28).0, [26, 26, 26, 255]);
+    // Uniform bars show their fully lit tops, as in the single-band composite.
+    assert_eq!(reference.get_pixel(28, 28).0, [80, 80, 80, 255]);
     let counts = (layer.requests, layer.uploads, layer.generation, layer.cache.len(), layer.cache_bytes);
     let frame = layer.playback_frame().unwrap();
     assert!(layer.request.as_ref().unwrap().shares_bands(&request));
@@ -120,7 +120,7 @@ fn gpu_extrusion_globe_composite_preserves_opacity_and_playback_interpolation() 
     let (device, queue) = device()?;
     let mut layer = cached_globe_playback(&device, &queue, request.clone())?;
     let parameters = globe_composite_parameters(1.0);
-    for (revision, (opacity, position, expected)) in (2..).zip([(0.5, 0.0, [13, 13, 13, 128]), (1.0, 0.5, [38, 38, 38, 255])]) {
+    for (revision, (opacity, position, expected)) in (2..).zip([(0.5, 0.0, [40, 40, 40, 128]), (1.0, 0.5, [120, 120, 120, 255])]) {
         layer.set_playback(request.clone().with_controls(position, revision, false, 10.0), opacity);
         let image = paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
         assert!(layer.composite.is_some());
@@ -151,7 +151,6 @@ fn gpu_extrusion_globe_composite_preserves_multiband_palette_alpha() -> Result<(
     layer.palette_opacity = PaletteOpacity::translucent_for_test();
     assert!(layer.needs_compositing(&request), "Palette alpha also requires compositing on Mercator");
     let pipeline = layer.pipeline.as_mut().unwrap();
-    pipeline.palette_opaque = false;
     queue.write_texture(
         pipeline.palette.as_image_copy(),
         &[80, 80, 80, 128].repeat(256),
@@ -168,7 +167,7 @@ fn gpu_extrusion_globe_composite_preserves_multiband_palette_alpha() -> Result<(
     );
     let image = paint_depth(&device, &queue, |pass| layer.render(pass, &parameters))?;
     assert!(layer.composite.is_some());
-    assert_eq!(image.get_pixel(28, 28).0, [13, 13, 13, 128]);
+    assert_eq!(image.get_pixel(28, 28).0, [40, 40, 40, 128]);
     Ok(())
 }
 

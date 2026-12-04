@@ -73,7 +73,7 @@ fn angle_reversals_and_transposition_produce_all_eight_flags() {
         let mut projection = matrix([1.0, 1.0]);
         projection[0][2] = dx;
         projection[1][2] = dy;
-        plan(&projection, VIEWPORT, EXTRUSION, true)[2]
+        plan(&projection, VIEWPORT, EXTRUSION)[2]
     });
     assert_eq!(flags, [0, 1, 2, 3, 4, 5, 6, 7]);
 }
@@ -83,20 +83,20 @@ fn perspective_order_uses_depth_quotient_not_clip_z_alone() {
     let mut projection = matrix([1.0, 1.0]);
     projection[0][2] = 0.125;
     projection[0][3] = 1.0;
-    assert_eq!(plan(&projection, VIEWPORT, EXTRUSION, true)[2], 5);
+    assert_eq!(plan(&projection, VIEWPORT, EXTRUSION)[2], 5);
 }
 
 #[test]
-fn transparent_draws_keep_original_order_even_when_coarsened() {
+fn coarsened_draws_keep_front_to_back_order() {
     let mut projection = matrix([0.015625, 0.015625]);
     projection[0][2] = -0.25;
     projection[1][2] = -0.0625;
-    assert_eq!(plan(&projection, VIEWPORT, EXTRUSION, false), [16, 16, 0, 0]);
+    assert_eq!(plan(&projection, VIEWPORT, EXTRUSION), [16, 16, 7, 0]);
 }
 
 #[test]
 fn zero_depth_gradient_keeps_original_order() {
-    assert_eq!(plan(&matrix([1.0, 1.0]), VIEWPORT, EXTRUSION, true)[2], 0);
+    assert_eq!(plan(&matrix([1.0, 1.0]), VIEWPORT, EXTRUSION)[2], 0);
 }
 
 #[test]
@@ -104,40 +104,40 @@ fn equal_depth_gradients_use_row_major_tie_break() {
     let mut projection = matrix([1.0, 1.0]);
     projection[0][2] = -0.125;
     projection[1][2] = -0.125;
-    assert_eq!(plan(&projection, VIEWPORT, EXTRUSION, true)[2], 3);
+    assert_eq!(plan(&projection, VIEWPORT, EXTRUSION)[2], 3);
 }
 
 #[test]
 fn disabled_flat_draws_keep_full_detail() {
-    assert_eq!(plan(&matrix([0.001, 0.001]), VIEWPORT, [1024.0, 1024.0, 1.0, 0.0], true), [1, 1, 0, 0]);
+    assert_eq!(plan(&matrix([0.001, 0.001]), VIEWPORT, [1024.0, 1024.0, 1.0, 0.0]), [1, 1, 0, 0]);
 }
 
 #[test]
 fn resolvable_cells_keep_full_detail() {
-    assert_eq!(plan(&matrix([2.0, 2.0]), VIEWPORT, EXTRUSION, true), [1, 1, 0, 0]);
+    assert_eq!(plan(&matrix([2.0, 2.0]), VIEWPORT, EXTRUSION), [1, 1, 0, 0]);
 }
 
 #[test]
 fn cells_between_half_and_one_pixel_are_not_coarsened() {
-    assert_eq!(plan(&matrix([1.5, 1.5]), VIEWPORT, EXTRUSION, true), [1, 1, 0, 0]);
+    assert_eq!(plan(&matrix([1.5, 1.5]), VIEWPORT, EXTRUSION), [1, 1, 0, 0]);
 }
 
 #[test]
 fn far_nonsquare_grid_reduces_instance_count() {
     let extrusion = [512.0, 256.0, 1.0, 1.0];
-    let geometry = plan(&matrix([0.125, 0.125]), [512.0, 512.0], extrusion, true);
+    let geometry = plan(&matrix([0.125, 0.125]), [512.0, 512.0], extrusion);
     assert_eq!((geometry, instance_count(extrusion, geometry)), ([8, 4, 0, 0], 4096));
 }
 
 #[test]
 fn anisotropic_projection_only_coarsens_the_subpixel_axis() {
     let extrusion = [256.0, 256.0, 1.0, 1.0];
-    assert_eq!(plan(&matrix([2.0, 0.015625]), [512.0, 512.0], extrusion, true), [1, 16, 0, 0]);
+    assert_eq!(plan(&matrix([2.0, 0.015625]), [512.0, 512.0], extrusion), [1, 16, 0, 0]);
 }
 
 #[test]
 fn viewport_aspect_ratio_is_applied_per_screen_axis() {
-    assert_eq!(plan(&matrix([1.0, 1.0]), [1024.0, 64.0], EXTRUSION, true), [1, 16, 0, 0]);
+    assert_eq!(plan(&matrix([1.0, 1.0]), [1024.0, 64.0], EXTRUSION), [1, 16, 0, 0]);
 }
 
 #[test]
@@ -145,29 +145,29 @@ fn projected_axis_length_uses_both_screen_components() {
     let mut projection = matrix([0.0, 1.0 / 1024.0]);
     projection[0][0] = 3.0 / 1024.0;
     projection[0][1] = 4.0 / 1024.0;
-    assert_eq!(plan(&projection, VIEWPORT, [16.0, 16.0, 1.0, 1.0], true), [2, 16, 0, 0]);
+    assert_eq!(plan(&projection, VIEWPORT, [16.0, 16.0, 1.0, 1.0]), [2, 16, 0, 0]);
 }
 
 #[test]
 fn strides_never_exceed_their_grid_axis() {
-    assert_eq!(plan(&matrix([0.0001, 0.0001]), VIEWPORT, [3.0, 7.0, 1.0, 1.0], true), [2, 4, 0, 0]);
+    assert_eq!(plan(&matrix([0.0001, 0.0001]), VIEWPORT, [3.0, 7.0, 1.0, 1.0]), [2, 4, 0, 0]);
 }
 
 #[test]
 fn single_cell_axes_cannot_be_coarsened() {
-    assert_eq!(plan(&matrix([0.0, 0.0]), VIEWPORT, [1.0, 1.0, 1.0, 1.0], true), [1, 1, 0, 0]);
+    assert_eq!(plan(&matrix([0.0, 0.0]), VIEWPORT, [1.0, 1.0, 1.0, 1.0]), [1, 1, 0, 0]);
 }
 
 #[test]
 fn exact_half_pixel_coarsened_footprint_is_allowed() {
-    assert_eq!(plan(&matrix([1.0, 1.0]), VIEWPORT, [2048.0, 2048.0, 1.0, 1.0], true), [2, 2, 0, 0]);
+    assert_eq!(plan(&matrix([1.0, 1.0]), VIEWPORT, [2048.0, 2048.0, 1.0, 1.0]), [2, 2, 0, 0]);
 }
 
 #[test]
 fn near_plane_crossing_retains_full_detail() {
     let mut projection = matrix([0.001, 0.001]);
     projection[0][2] = -1.0;
-    assert_eq!(plan(&projection, VIEWPORT, EXTRUSION, true), [1, 1, 0, 0]);
+    assert_eq!(plan(&projection, VIEWPORT, EXTRUSION), [1, 1, 0, 0]);
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn near_plane_crossing_at_only_the_upper_far_corner_retains_full_detail() {
     projection[1][2] = -1.0;
     projection[2][2] = -1.0;
     projection[3][2] = 2.5;
-    assert_eq!(plan(&projection, VIEWPORT, EXTRUSION, true), [1, 1, 0, 0]);
+    assert_eq!(plan(&projection, VIEWPORT, EXTRUSION), [1, 1, 0, 0]);
 }
 
 #[test]
@@ -187,7 +187,7 @@ fn eye_plane_crossing_at_only_the_upper_far_corner_retains_full_detail() {
     projection[1][3] = -1.0;
     projection[2][3] = -1.0;
     projection[3][3] = 3.0;
-    assert_eq!(plan(&projection, VIEWPORT, EXTRUSION, true), [1, 1, 0, 0]);
+    assert_eq!(plan(&projection, VIEWPORT, EXTRUSION), [1, 1, 0, 0]);
 }
 
 #[test]
@@ -195,7 +195,7 @@ fn nonpositive_and_near_zero_w_retain_full_detail() {
     for w in [-1.0, 0.0, 0.0000005] {
         let mut projection = matrix([0.001, 0.001]);
         projection[3][3] = w;
-        assert_eq!(plan(&projection, VIEWPORT, EXTRUSION, true), [1, 1, 0, 0]);
+        assert_eq!(plan(&projection, VIEWPORT, EXTRUSION), [1, 1, 0, 0]);
     }
 }
 
@@ -206,8 +206,8 @@ fn maximum_physical_height_limits_lod() {
     projection[2][3] = -0.5;
     let ground = [1024.0, 1024.0, 0.0, 1.0];
     let tall = [1024.0, 1024.0, 14.0, 1.0];
-    let ground_plan = plan(&projection, VIEWPORT, ground, true);
-    let tall_plan = plan(&projection, VIEWPORT, tall, true);
+    let ground_plan = plan(&projection, VIEWPORT, ground);
+    let tall_plan = plan(&projection, VIEWPORT, tall);
     assert_eq!(([ground_plan[0], ground_plan[1]], [tall_plan[0], tall_plan[1]]), ([16, 16], [1, 1]));
 }
 
@@ -217,7 +217,7 @@ fn full_tile_derivative_bound_is_not_a_center_or_endpoint_estimate() {
     projection[0][3] = 8.0;
     projection[3][3] = 0.5;
     // Changing X also moves screen Y through W; that contribution peaks off-center.
-    assert_eq!(&plan(&projection, VIEWPORT, EXTRUSION, true)[..2], &[1, 1]);
+    assert_eq!(&plan(&projection, VIEWPORT, EXTRUSION)[..2], &[1, 1]);
 }
 
 #[test]
@@ -225,21 +225,21 @@ fn nonfinite_matrix_components_retain_full_detail() {
     for index in 0..16 {
         let mut projection = matrix([0.001, 0.001]);
         projection[index / 4][index % 4] = f32::NAN;
-        assert_eq!(plan(&projection, VIEWPORT, EXTRUSION, true), [1, 1, 0, 0]);
+        assert_eq!(plan(&projection, VIEWPORT, EXTRUSION), [1, 1, 0, 0]);
     }
 }
 
 #[test]
 fn invalid_viewports_retain_full_detail() {
     for viewport in [[0.0, 1024.0], [1024.0, -1.0], [f64::NAN, 1024.0], [1024.0, f64::INFINITY]] {
-        assert_eq!(plan(&matrix([0.001, 0.001]), viewport, EXTRUSION, true), [1, 1, 0, 0]);
+        assert_eq!(plan(&matrix([0.001, 0.001]), viewport, EXTRUSION), [1, 1, 0, 0]);
     }
 }
 
 #[test]
 fn invalid_extrusion_inputs_retain_full_detail() {
     for extrusion in [[0.0, 1024.0, 1.0, 1.0], [1024.0, f32::NAN, 1.0, 1.0], [1024.0, 1024.0, -1.0, 1.0]] {
-        assert_eq!(plan(&matrix([0.001, 0.001]), VIEWPORT, extrusion, true), [1, 1, 0, 0]);
+        assert_eq!(plan(&matrix([0.001, 0.001]), VIEWPORT, extrusion), [1, 1, 0, 0]);
     }
 }
 

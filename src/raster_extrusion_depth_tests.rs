@@ -169,7 +169,7 @@ fn oracle_pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, near: 
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: Some("extruded_fragment"),
+            entry_point: Some("extruded_globe_fragment"),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,

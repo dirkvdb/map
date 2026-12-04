@@ -8,6 +8,9 @@
 #[path = "multiband_clock.rs"]
 mod clock;
 #[cfg(test)]
+#[path = "multiband_extrusion_bench.rs"]
+mod extrusion_bench;
+#[cfg(test)]
 #[path = "multiband_extrusion_tests.rs"]
 mod extrusion_tests;
 #[cfg(test)]
@@ -83,7 +86,6 @@ struct MultibandPipeline {
     palette: wgpu::Texture,
     palette_view: wgpu::TextureView,
     palette_key: Option<(ColorMapPreset, ColorMapDirection)>,
-    palette_opaque: bool,
     empty: WindowTexture,
     #[cfg(test)]
     palette_uploads: u64,
@@ -629,13 +631,9 @@ impl MultibandLayer {
             &pipeline.pipeline
         });
         let mut tiles: Vec<_> = retained.draws.keys().copied().collect();
-        pipeline.sort_tiles(
-            parameters,
-            &mut tiles,
-            opacity,
-            retained.frame.fraction,
-            request.style().extrusion_for(source).0,
-        );
+        if request.style().extrusion_for(source).0 {
+            geometry::sort_tiles(parameters, &mut tiles);
+        }
         for tile in tiles {
             let draw = &retained.draws[&tile];
             let mut data = draw_uniform(parameters, tile, [source, next], retained.frame, retained.window_size, opacity, request.style());
@@ -668,7 +666,9 @@ impl MultibandLayer {
             &pipeline.pipeline
         });
         let mut tiles = visible.to_vec();
-        pipeline.sort_tiles(parameters, &mut tiles, opacity, frame.fraction, request.style().extrusion_for(source).0);
+        if request.style().extrusion_for(source).0 {
+            geometry::sort_tiles(parameters, &mut tiles);
+        }
         for tile in tiles {
             let keys = [frame.current, frame.next, fade_from.map_or(frame.current, |from| from.next)].map(|band| WindowKey {
                 tile: tile.canonical(),
@@ -735,12 +735,7 @@ fn paint_draw(
         data.outgoing[1] = 0.0;
     }
     data.layers[3] = debug_status;
-    let plan = geometry::projected_plan(
-        parameters,
-        &data.matrix,
-        data.extrusion,
-        pipeline.opaque(data.parameters[1], data.parameters[0]) && data.outgoing[0] <= 0.0,
-    );
+    let plan = geometry::projected_plan(parameters, &data.matrix, data.extrusion);
     data.geometry = geometry::with_averaging(plan, data.geometry[3], data.parameters[0]);
     queue.write_buffer(&draw.uniform, 0, bytemuck::bytes_of(&data));
     pass.set_bind_group(0, &draw.bindings, &[]);
@@ -834,16 +829,6 @@ fn apply_band_fade(data: &mut DrawUniform, from: Option<Endpoints>, request: &Pl
 }
 
 impl MultibandPipeline {
-    fn sort_tiles(&self, parameters: &RasterFrame, tiles: &mut [VisibleTile], opacity: f32, blend: f32, extruded: bool) {
-        if extruded && self.opaque(opacity, blend) {
-            geometry::sort_tiles(parameters, tiles);
-        }
-    }
-
-    fn opaque(&self, opacity: f32, blend: f32) -> bool {
-        self.palette_opaque && opacity >= 1.0 && (blend <= 0.0 || blend >= 1.0)
-    }
-
     fn new(device: &wgpu::Device, formats: RasterPipelineFormats) -> Self {
         let layout = create_layout(device);
         let pipeline = create_pipeline(device, formats, &layout, false);
@@ -880,7 +865,6 @@ impl MultibandPipeline {
             palette,
             palette_view,
             palette_key: None,
-            palette_opaque: false,
             empty,
             #[cfg(test)]
             palette_uploads: 0,
@@ -913,7 +897,6 @@ impl MultibandPipeline {
             },
         );
         self.palette_key = Some(key);
-        self.palette_opaque = rgba.as_chunks::<4>().0.iter().all(|color| color[3] == 255);
         #[cfg(test)]
         {
             self.palette_uploads += 1;
@@ -1044,7 +1027,11 @@ fn create_pipeline(device: &wgpu::Device, formats: RasterPipelineFormats, layout
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: Some(if extruded { "extruded_fragment" } else { "fragment" }),
+            entry_point: Some(if extruded {
+                crate::raster_layer::extrusion_fragment(formats)
+            } else {
+                "fragment"
+            }),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: formats.0,
