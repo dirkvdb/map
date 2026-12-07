@@ -6,8 +6,7 @@ use mln_rs::glam::{DMat4, DVec3};
 use mln_rs::layer::draw::projection::{TileTransform, tile_projection};
 use mln_rs::layer::draw::{LendAt, Lent};
 use mln_rs::layer::{
-    Draws, FrameTile, Layer, LayerStyle, LayerTypeInfo, LayerValues, NoProperties, NoTiles, PrepareCx, PropertyTable, PropertyVisitor, Registry,
-    RegistryBuilder, SourceKind, StyleLayerType,
+    Draws, FrameTile, Layer, LayerStyle, LayerTypeInfo, LayerValues, NoProperties, NoTiles, PrepareCx, Registry, RegistryBuilder, SourceKind, StyleLayerType,
 };
 use mln_rs::mln_engine::tile::UnwrappedTileID;
 use mln_rs::mln_style::constants::EXTENT;
@@ -40,15 +39,10 @@ impl StyleLayerType for NumericStyle {
         source: SourceKind::None,
         from_json: false,
     };
-    const PROPERTIES: &'static PropertyTable = &PropertyTable::new(&[], &[]);
 
     type LayoutProperties = NoProperties;
     type PaintProperties = NoProperties;
     type Extra = Option<NumericState>;
-
-    fn visit_property<V: PropertyVisitor<LayerStyle<Self>>>(_: usize, _: V) -> Option<V::Output> {
-        None
-    }
 }
 
 struct NumericRaster(Option<NumericState>);
