@@ -4,10 +4,10 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import platform
 import shlex
 import subprocess
+from pathlib import Path
 
 from appimage_bundle import build_appimage, tool_environment
 
