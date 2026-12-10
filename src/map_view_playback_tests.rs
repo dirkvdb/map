@@ -482,24 +482,29 @@ fn playback_band_refreshes_keep_the_hover_value_visible_until_sampling_finishes(
     cx.run_until_parked();
     let first = hover_value(&harness, cx);
     for (position, expected) in [(1.25, 78.0), (3.25, 196.0), (0.25, first)] {
-        // Neighbour prefetches evict earlier bands' tiles, so even looping back
-        // keeps the displayed value until the first band is sampled again.
-        let immediate = hover_value(&harness, cx);
+        let previous = hover_value(&harness, cx);
         let frame = harness.frame(Some(feedback(&command, position, false)), cx);
-        cx.update_window(harness.window, |_, window, cx| {
-            harness.view.update(cx, |view, cx| view.apply_frame(frame, window, cx));
-            window.render_frame(cx);
-            let text = window.find("pixel-info").label().unwrap().to_owned();
-            assert_eq!(
-                text.split_whitespace().nth(4).and_then(|value| value.parse::<f64>().ok()),
-                Some(immediate),
-                "Band refreshes must not flash a coordinates-only readout: {text}"
-            );
-        })
-        .unwrap();
+        let immediate = cx
+            .update_window(harness.window, |_, window, cx| {
+                harness.view.update(cx, |view, cx| view.apply_frame(frame, window, cx));
+                window.render_frame(cx);
+                window
+                    .find("pixel-info")
+                    .label()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(4)
+                    .and_then(|value| value.parse::<f64>().ok())
+            })
+            .unwrap();
         cx.run_until_parked();
         let value = hover_value(&harness, cx);
         assert!((value - expected).abs() <= 2.0, "Expected the new band's scaled value {expected}, got {value}");
+        // A cache hit can show the new band immediately; a miss must retain the previous value.
+        assert!(
+            immediate == Some(previous) || immediate == Some(value),
+            "Band {position} must show the previous value ({previous}) or its new value ({value}), got {immediate:?}"
+        );
     }
 }
 
