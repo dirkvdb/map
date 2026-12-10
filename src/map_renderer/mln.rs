@@ -1,5 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
@@ -7,11 +6,12 @@ use image::RgbaImage;
 use mln_rs::mln_engine::RenderMode;
 use mln_rs::mln_engine::camera::ConstrainMode;
 use mln_rs::mln_engine::geo::ScreenCoordinate;
+use mln_rs::mln_engine::map::MapEvent;
 use mln_rs::mln_style::bitmap::PremultipliedImage;
 use mln_rs::mln_style::size::Size;
 use mln_rs::{
-    AttachOptions, BackendType, Completion, DemandMode, Device, DeviceOptions, FrameDemand, FrameDisposition, FrameResult, LogicalExtent, Map, MapOptions,
-    RenderSession, RenderTarget, RenderedQueryGeometry, RenderedQueryOptions, Runtime, RuntimeOptions, ViewportOptions,
+    BackendType, Context as MlnContext, ContextOptions, DemandMode, Device, DeviceOptions, FrameDisposition, FrameResult, LogicalExtent, Map, MapOptions,
+    MapTarget, RenderedQueryGeometry, RenderedQueryOptions, SyncKind, SyncKinds, ViewportOptions,
 };
 use serde_json::{Value, json};
 
@@ -37,7 +37,6 @@ const RASTER_LAYER: &str = "local-raster-layer";
 const VECTOR_SOURCE: &str = "local-vector";
 
 pub(super) struct RustMap {
-    session: RenderSession,
     map: Map,
     viewport: Viewport,
     camera: Option<MapRequest>,
@@ -62,24 +61,19 @@ impl RustMap {
         let viewport = request.map.viewport;
         let size = viewport_size(viewport);
         let registry = numeric::registry()?;
-        let runtime = Runtime::with_registry(&RuntimeOptions::default(), registry.clone())?;
+        let context = MlnContext::with_registry(&ContextOptions::default(), registry.clone())?;
         let raster_resources = RasterResources::default();
-        raster_resources.install(&runtime)?;
-        let mut options = MapOptions::default();
-        options.map.size = size;
-        options.map.pixel_ratio = viewport.scale;
-        options.map.constrain_mode = constrain_mode(request.unconstrained_camera);
-        let (map, created) = runtime.create_map(options)?;
-        created.wait()?;
-        let texture = request.target.shared();
-        let (frames, options) = Frames::new(texture.map(|texture| texture.generation));
-        let (session, numeric) = match texture {
-            Some(texture) => attach_texture(&map, viewport, options, texture)?,
-            None => attach_offscreen(&map, viewport, options)?,
-        };
-        load_style(&map, request.basemap, json)?;
+        raster_resources.install(&context)?;
+        let mut map = context.create_map(MapOptions {
+            size,
+            pixel_ratio: viewport.scale,
+            constrain_mode: constrain_mode(request.unconstrained_camera),
+            ..Default::default()
+        })?;
+        let texture = request.target.shared().cloned();
+        let numeric = attach_target(&mut map, viewport, texture.as_deref())?;
+        load_style(&mut map, request.basemap, json)?;
         Ok(Self {
-            session,
             map,
             viewport,
             camera: None,
@@ -96,13 +90,13 @@ impl RustMap {
             vector_opacity: 1.0,
             vector_color: String::new(),
             playback_playing: false,
-            frames,
+            frames: Frames { texture, ..Default::default() },
         })
     }
 
     fn update_style(&mut self, request: &RenderRequest) -> Result<()> {
         if self.basemap != request.basemap {
-            load_style(&self.map, request.basemap, None)?;
+            load_style(&mut self.map, request.basemap, None)?;
             self.basemap = request.basemap;
             self.raster_resources.set(None)?;
             self.raster = None;
@@ -112,9 +106,7 @@ impl RustMap {
         }
         if self.globe != Some(request.globe) {
             let projection = if request.globe { "globe" } else { "mercator" };
-            self.map
-                .set_style_root_property("projection", json!({"type": projection}).to_string())?
-                .wait()?;
+            self.map.set_style_root_property("projection", &json!({"type": projection}).to_string())?;
             self.globe = Some(request.globe);
         }
         Ok(())
@@ -122,18 +114,16 @@ impl RustMap {
 
     fn update_view(&mut self, request: &RenderRequest) -> Result<()> {
         if self.unconstrained != request.unconstrained_camera {
-            self.map
-                .set_viewport_options(ViewportOptions {
-                    constrain_mode: Some(constrain_mode(request.unconstrained_camera)),
-                    ..Default::default()
-                })?
-                .wait()?;
+            self.map.set_viewport_options(&ViewportOptions {
+                constrain_mode: Some(constrain_mode(request.unconstrained_camera)),
+                ..Default::default()
+            });
             self.unconstrained = request.unconstrained_camera;
             self.camera = None;
         }
         self.resize(request.map.viewport)?;
         if self.camera != Some(request.map) {
-            self.map.update_camera(request.map.camera.mln_update()?)?.wait()?;
+            self.map.update_camera(&request.map.camera.mln_update()?);
             self.camera = Some(request.map);
         }
         Ok(())
@@ -141,8 +131,7 @@ impl RustMap {
 
     fn resize(&mut self, viewport: Viewport) -> Result<()> {
         if self.viewport != viewport {
-            let extent = LogicalExtent::new(viewport_size(viewport), f64::from(viewport.scale));
-            bounded(self.session.resize(extent)?)?;
+            self.map.resize(LogicalExtent::new(viewport_size(viewport), f64::from(viewport.scale)))?;
             if self.viewport.scale != viewport.scale {
                 self.update_raster_scale(viewport.scale)?;
             }
@@ -187,7 +176,7 @@ impl RustMap {
         let attachment = source.map(|source| RasterAttachment::for_source(source));
         if self.raster == attachment {
             if matches!(attachment, Some(RasterAttachment::Image(_))) && self.raster_opacity != opacity {
-                self.map.set_style_layer_property(RASTER_LAYER, "raster-opacity", opacity.to_string())?.wait()?;
+                self.map.set_style_layer_property(RASTER_LAYER, "raster-opacity", &opacity.to_string())?;
             }
             return Ok(());
         }
@@ -199,26 +188,26 @@ impl RustMap {
         Ok(())
     }
 
-    fn remove_raster_attachment(&self) -> Result<()> {
+    fn remove_raster_attachment(&mut self) -> Result<()> {
         if self.raster.is_some() {
-            self.map.remove_style_layer(RASTER_LAYER)?.wait()?;
+            self.map.remove_style_layer(RASTER_LAYER)?;
         }
         if matches!(self.raster, Some(RasterAttachment::Image(_))) {
-            self.map.remove_style_source(RASTER_SOURCE)?.wait()?;
+            self.map.remove_style_source(RASTER_SOURCE)?;
             self.raster_resources.set(None)?;
         }
         Ok(())
     }
 
-    fn install_raster(&self, source: &Arc<RasterSource>, dpi: u8, opacity: f32) -> Result<()> {
+    fn install_raster(&mut self, source: &Arc<RasterSource>, dpi: u8, opacity: f32) -> Result<()> {
         if source.is_numeric() {
             let layer = numeric::style_layer(RASTER_LAYER, &self.numeric, &self.registry);
-            self.map.add_style_layer(layer, None)?.wait()?;
+            self.map.add_style_layer(layer, None)?;
         } else {
             let overlay = Arc::new(RasterOverlay::new(source.clone(), dpi, self.frames.request + 1));
             self.raster_resources.set(Some(overlay.clone()))?;
-            self.map.add_style_source_json(RASTER_SOURCE, overlay.source_json().to_string())?.wait()?;
-            self.map.add_style_layer_json(source.layer_json(opacity).to_string(), None)?.wait()?;
+            self.map.add_style_source_json(RASTER_SOURCE, &overlay.source_json().to_string())?;
+            self.map.add_style_layer_json(&source.layer_json(opacity).to_string(), None)?;
         }
         Ok(())
     }
@@ -232,7 +221,7 @@ impl RustMap {
         if !source_changed && style == previous_style {
             return Ok(());
         }
-        self.remove_vector_layers(previous, source_changed)?;
+        Self::remove_vector_layers(&mut self.map, previous, source_changed)?;
         if let Some(source) = source {
             self.add_vector_layers(source, request, source_changed)?;
         }
@@ -242,28 +231,28 @@ impl RustMap {
         Ok(())
     }
 
-    fn remove_vector_layers(&self, source: Option<&VectorSource>, remove_source: bool) -> Result<()> {
+    fn remove_vector_layers(map: &mut Map, source: Option<&VectorSource>, remove_source: bool) -> Result<()> {
         let Some(source) = source else { return Ok(()) };
         for id in vector_layers(source) {
-            self.map.remove_style_layer(id)?.wait()?;
+            map.remove_style_layer(&id)?;
         }
         if remove_source {
-            self.map.remove_style_source(VECTOR_SOURCE)?.wait()?;
+            map.remove_style_source(VECTOR_SOURCE)?;
         }
         Ok(())
     }
 
-    fn add_vector_layers(&self, source: &VectorSource, request: &RenderRequest, source_changed: bool) -> Result<()> {
+    fn add_vector_layers(&mut self, source: &VectorSource, request: &RenderRequest, source_changed: bool) -> Result<()> {
         if source_changed {
             let json = if let Some(data) = source.geojson() {
                 format!(r#"{{"type":"geojson","data":{data}}}"#)
             } else {
                 json!({"type":"vector", "url": source.tile_url().context("Missing vector tile URL")?}).to_string()
             };
-            self.map.add_style_source_json(VECTOR_SOURCE, json)?.wait()?;
+            self.map.add_style_source_json(VECTOR_SOURCE, &json)?;
         }
         for layer in source.layers_json(request.opacity, &request.vector_color) {
-            self.map.add_style_layer_json(layer.to_string(), None)?.wait()?;
+            self.map.add_style_layer_json(&layer.to_string(), None)?;
         }
         Ok(())
     }
@@ -281,18 +270,18 @@ impl RustMap {
         {
             let mut numeric = self.numeric.lock().map_err(|_| anyhow::anyhow!("Numeric raster lock poisoned"))?;
             if numeric.poll_tiles() {
-                self.frames.redraw.store(true, Ordering::Relaxed);
+                self.frames.redraw = true;
             }
             if self.playback_playing && self.frames.settled && !numeric.is_loading() {
                 self.frames.deadline = Some(Instant::now() + TIMEOUT);
             }
         }
-        self.frames.poll(&self.session, &self.numeric)
+        self.frames.poll(&mut self.map, &self.numeric)
     }
 
     pub(super) fn needs_new_target(&self, request: &RenderRequest) -> bool {
         if let Some(texture) = request.target.shared() {
-            return self.frames.texture != Some(texture.generation);
+            return self.frames.texture.as_ref().map(|target| target.generation) != Some(texture.generation);
         }
         self.viewport.scale != request.map.viewport.scale
     }
@@ -320,112 +309,62 @@ impl RustMap {
             RenderedQueryGeometry::Point(ScreenCoordinate::new(x, y))
         };
         let options = RenderedQueryOptions::new(Some(vector_layers(source).into()), None);
-        bounded(self.session.query_rendered_features(geometry, options)?)?
+        self.map
+            .query_rendered_features(&geometry, &options)?
             .iter()
             .map(|feature| serde_json::to_value(mln_rs::geojson::Feature::from(&feature.to_geojson_feature())).map_err(Into::into))
             .collect()
     }
 }
 
+#[derive(Default)]
 struct Frames {
     request: u64,
-    in_flight: Option<(u64, Instant)>,
-    texture: Option<u64>,
-    redraw: Arc<AtomicBool>,
-    ready: mpsc::Receiver<()>,
+    texture: Option<Arc<TextureTarget>>,
+    redraw: bool,
     deadline: Option<Instant>,
     settled: bool,
     displayed: bool,
 }
 
 impl Frames {
-    fn new(texture: Option<u64>) -> (Self, AttachOptions) {
-        let redraw = Arc::new(AtomicBool::new(false));
-        let (notify, ready) = mpsc::sync_channel(1);
-        let options = AttachOptions {
-            redraw_wake: Some(Arc::new({
-                let redraw = redraw.clone();
-                move || redraw.store(true, Ordering::Relaxed)
-            })),
-            frame_wake: Some(Arc::new(move || {
-                let _ = notify.try_send(());
-            })),
-            ..Default::default()
-        };
-        let frames = Self {
-            request: 0,
-            in_flight: None,
-            texture,
-            redraw,
-            ready,
-            deadline: None,
-            settled: false,
-            displayed: false,
-        };
-        (frames, options)
-    }
-
     fn invalidate(&mut self) {
         self.request += 1;
-        self.redraw.store(true, Ordering::Relaxed);
+        self.redraw = true;
         self.deadline = Some(Instant::now() + TIMEOUT);
         self.settled = false;
         self.displayed = false;
     }
 
-    fn poll(&mut self, session: &RenderSession, numeric: &NumericState) -> Result<Option<FrameOutput>> {
-        if let Some(image) = self.take_frame(session, numeric)? {
-            return Ok(Some(image));
-        }
+    fn poll(&mut self, map: &mut Map, numeric: &NumericState) -> Result<Option<FrameOutput>> {
         ensure!(
             self.settled || self.deadline.is_none_or(|deadline| Instant::now() < deadline),
             "mln-rs rendering timed out"
         );
-        if self.in_flight.is_none() && self.redraw.swap(false, Ordering::Relaxed) {
-            let _ = self.ready.try_recv();
-            let started = Instant::now();
-            session.demand_frame(FrameDemand::new(DemandMode::Force, self.request))?;
-            self.in_flight = Some((self.request, started));
+        if let Some(texture) = &self.texture {
+            texture.frames.release_retired(map)?;
         }
-        if self.in_flight.is_some() {
-            // Avoid adding a whole UI poll interval to every cheaply rendered frame.
-            let _ = self.ready.recv_timeout(FRAME_WAIT);
-            return self.take_frame(session, numeric);
-        }
-        Ok(None)
-    }
-
-    fn take_frame(&mut self, session: &RenderSession, numeric: &NumericState) -> Result<Option<FrameOutput>> {
-        for frame in session.drain_frame_results()? {
-            let Some((request, started)) = self.in_flight else { continue };
-            if frame.token == Some(request) {
-                self.in_flight = None;
-                return self.finish_frame(session, &frame, numeric, started);
+        let started = Instant::now();
+        let frame = map.render(if self.redraw { DemandMode::Force } else { DemandMode::IfChanged })?;
+        drop(map.drain_command_ends());
+        for event in map.drain_events() {
+            if let MapEvent::RenderError(error) = event {
+                return Err(error.into());
             }
         }
-        Ok(None)
-    }
-
-    fn finish_frame(&mut self, session: &RenderSession, frame: &FrameResult, numeric: &NumericState, started: Instant) -> Result<Option<FrameOutput>> {
-        if frame.disposition == FrameDisposition::Failed {
-            return Err(session.snapshot()?.failure.context("mln-rs render session failed")?.into());
-        }
-        if frame.token != Some(self.request) {
-            return Ok(None);
-        }
+        ensure!(frame.disposition != FrameDisposition::Failed, "mln-rs render failed");
         if frame.disposition != FrameDisposition::Rendered {
-            self.redraw.store(true, Ordering::Relaxed);
             return Ok(None);
         }
-        let output = self.frame_output(session, frame, started)?;
+        let output = self.frame_output(map, &frame, started)?;
         let loading = numeric.lock().map_err(|_| anyhow::anyhow!("Numeric raster lock poisoned"))?.is_loading();
-        self.note_rendered(frame, loading);
+        self.note_rendered(&frame, loading);
         Ok(Some(output))
     }
 
-    fn frame_output(&self, session: &RenderSession, frame: &FrameResult, started: Instant) -> Result<FrameOutput> {
+    fn frame_output(&self, map: &mut Map, frame: &FrameResult, started: Instant) -> Result<FrameOutput> {
         let rendered = Instant::now();
-        let output = self.output(session)?;
+        let output = self.output(map)?;
         if let Some(view) = &frame.view {
             let size = view.extent.size;
             let (name, readback) = match output {
@@ -439,13 +378,12 @@ impl Frames {
         Ok(output)
     }
 
-    fn output(&self, session: &RenderSession) -> Result<FrameOutput> {
-        if self.texture.is_some() {
-            // GPUI acquires the slot in the same paint that submits it. The
-            // worker forwards only its normal playback and readiness metadata.
+    fn output(&self, map: &mut Map) -> Result<FrameOutput> {
+        if let Some(texture) = &self.texture {
+            texture.frames.publish(map)?;
             return Ok(FrameOutput::Texture);
         }
-        let pixels = to_bgra(bounded(session.read_texture()?)?)?;
+        let pixels = to_bgra(map.read_pixels()?)?;
         Ok(FrameOutput::from_pixels(pixels))
     }
 
@@ -456,9 +394,7 @@ impl Frames {
             log::debug!("mln-rs frame {} settled for request {}", frame.frame_generation, self.request);
         }
         self.settled = settled;
-        if frame.needs_repaint {
-            self.redraw.store(true, Ordering::Relaxed);
-        }
+        self.redraw = frame.needs_repaint;
     }
 }
 
@@ -487,31 +423,30 @@ impl RasterAttachment {
     }
 }
 
-fn attach_offscreen(map: &Map, viewport: Viewport, options: AttachOptions) -> Result<(RenderSession, NumericState)> {
+fn attach_target(map: &mut Map, viewport: Viewport, texture: Option<&TextureTarget>) -> Result<NumericState> {
     let size = viewport_size(viewport);
-    let device = Device::with_backend(BackendType::WebGPU, DeviceOptions::default())?;
+    let device = match texture {
+        Some(texture) => texture.device(),
+        None => Device::with_backend(BackendType::WebGPU, DeviceOptions::default())?,
+    };
     let numeric = numeric_layer(&device, viewport.scale)?;
-    let (session, attached) = map.attach(RenderTarget::Offscreen { size, device: Some(device) }, options)?;
-    bounded(attached)?;
-    Ok((session, numeric))
-}
-
-fn attach_texture(map: &Map, viewport: Viewport, mut options: AttachOptions, texture: &TextureTarget) -> Result<(RenderSession, NumericState)> {
-    texture.configure(&mut options);
-    let device = texture.device();
-    let numeric = numeric_layer(&device, viewport.scale)?;
-    let (session, attached) = map.attach(
-        RenderTarget::Borrowed {
-            size: viewport_size(viewport),
+    if let Some(texture) = texture {
+        map.set_target(MapTarget::Borrowed {
+            size,
             ring: texture.ring.clone(),
             device,
-        },
-        options,
-    )?;
-    texture.handoff(&session)?;
-    bounded(attached)?;
-    log::info!("Shared map textures active (CPU readback disabled)");
-    Ok((session, numeric))
+            producer_sync_kinds: SyncKinds::of(&[SyncKind::QueueOrder]),
+        })?;
+        ensure!(
+            map.ring_plan()
+                .is_some_and(|plan| plan.producer == SyncKind::QueueOrder && plan.consumer.contains(SyncKind::QueueOrder)),
+            "Expected a queue-ordered texture ring"
+        );
+        log::info!("Shared map textures active (CPU readback disabled)");
+    } else {
+        map.set_target(MapTarget::Offscreen { size, device: Some(device) })?;
+    }
+    Ok(numeric)
 }
 
 fn numeric_layer(device: &Device, scale: f32) -> Result<NumericState> {
@@ -523,22 +458,31 @@ fn numeric_layer(device: &Device, scale: f32) -> Result<NumericState> {
     Ok(Arc::new(Mutex::new(numeric)))
 }
 
-fn load_style(map: &Map, basemap: BasemapStyle, json: Option<&str>) -> Result<()> {
+fn load_style(map: &mut Map, basemap: BasemapStyle, json: Option<&str>) -> Result<()> {
     let generated = basemap.style_json();
-    let completion = match json.or(generated.as_deref()) {
-        Some(json) => map.set_style_json(json)?,
-        None => map.set_style_url(basemap.style_url().context("Missing background style URL")?)?,
-    };
-    bounded(completion).context("Could not load the mln-rs basemap")?;
-    Ok(())
+    if let Some(json) = json.or(generated.as_deref()) {
+        return map.set_style_json(json).context("Could not load the mln-rs basemap");
+    }
+    load_style_url(map, basemap.style_url().context("Missing background style URL")?)
 }
 
-fn bounded<T: Send + 'static>(completion: Completion<T>) -> Result<T> {
-    let (sender, receiver) = mpsc::channel();
-    completion.on_complete(move |result| {
-        let _ = sender.send(result);
-    });
-    Ok(receiver.recv_timeout(TIMEOUT).context("mln-rs command timed out")??)
+fn load_style_url(map: &mut Map, url: &str) -> Result<()> {
+    map.set_style_url(url);
+    let deadline = Instant::now() + TIMEOUT;
+    // URL styles load in the background. The overlay edits require the style document, not its tiles.
+    loop {
+        let events = map.drain_events();
+        if map.style_document_loaded() {
+            return Ok(());
+        }
+        for event in events {
+            if let MapEvent::LoadingFailed(error) = event {
+                return Err(error).context("Could not load the mln-rs basemap");
+            }
+        }
+        ensure!(Instant::now() < deadline, "Timed out loading the mln-rs basemap");
+        std::thread::sleep(FRAME_WAIT);
+    }
 }
 
 fn viewport_size(viewport: Viewport) -> Size {

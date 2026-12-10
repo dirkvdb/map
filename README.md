@@ -26,7 +26,10 @@ Palette and range edits reuse cached raw GPU tiles without regenerating PNGs. Ti
 ## Main map presentation
 
 Map uses shared GPU textures for the main viewport on Linux, macOS, and Windows.
-MapLibre renders into a texture ring that GPUI composites in the same paint.
+MapLibre renders into a texture ring on the map worker. GPUI composites the
+published texture and returns the previous slot after submitting its
+replacement. The worker waits for that submission before drawing again, so
+zoom input can be combined without queuing intermediate GPU frames.
 Linux uses GPUI’s wgpu device and queue on Wayland or X11, macOS uses GPUI’s
 Metal device and queue, and Windows shares textures between Direct3D 12 and
 Direct3D 11 with GPU-side fences. The interactive viewport requires a shared

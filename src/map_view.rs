@@ -416,6 +416,9 @@ impl MapView {
                 && let Err(error) = &frame.output
             {
                 self.fail_presentation(error, cx);
+            } else if matches!(frame.output, Ok(FrameOutput::Texture)) {
+                // Ignore stale metadata, but paint must still finish the texture handoff.
+                cx.notify();
             }
             return;
         }
@@ -451,7 +454,11 @@ impl MapView {
 
     fn apply_output(&mut self, output: FrameOutput, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         match output {
-            FrameOutput::Texture => !std::mem::replace(&mut self.has_presented, true),
+            FrameOutput::Texture => {
+                // The worker published a texture; schedule a paint even after the first frame.
+                self.has_presented = true;
+                true
+            }
             FrameOutput::Image(_image) => {
                 #[cfg(test)]
                 if self.shared.is_none() {

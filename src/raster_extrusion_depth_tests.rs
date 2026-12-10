@@ -5,12 +5,12 @@
 //! distance is enlarged. It is not an independent world-coordinate oracle.
 
 use mln_rs::glam::{DMat4, DVec3};
-use mln_rs::mln_engine::camera::TransformState;
+use mln_rs::mln_engine::camera::{TransformState, ViewProjection};
 use mln_rs::mln_engine::tile::UnwrappedTileID;
 use mln_rs::mln_style::constants::EXTENT;
 use mln_rs::mln_style::geo::LatLng;
 use mln_rs::mln_style::size::Size;
-use mln_rs::mln_style::types::{ProjectionDefinition, ProjectionType};
+use mln_rs::mln_style::types::ProjectionDefinition;
 
 use super::*;
 use crate::raster_layer::extrusion_tests::paint_depth_with_clear;
@@ -27,8 +27,8 @@ fn camera_frame(zoom: f64, offset: f64) -> Result<RasterFrame> {
     let mut camera = TransformState::default();
     // Keep W at the full viewport scale before cropping XY in depth_uniform.
     camera.set_size(Size::new(512, 512));
-    let definition = ProjectionDefinition::new(ProjectionType::Globe).at_zoom(zoom);
-    camera.set_projection(definition.into());
+    let definition = ProjectionDefinition::new("globe");
+    camera.set_projection(ViewProjection::from_definition(&definition, zoom, mln_rs::registry().style())?);
     camera.set_lat_lng_zoom(&LatLng::new(latitude, longitude)?, zoom);
     camera.set_pitch(55_f64.to_radians());
     camera.set_angle(-(37.0 + offset * 0.01).to_radians());
@@ -47,7 +47,7 @@ fn camera_frame(zoom: f64, offset: f64) -> Result<RasterFrame> {
         projection: projection.to_cols_array(),
         mercator_projection: mercator_projection.to_cols_array(),
         globe: view.is_globe(),
-        projection_transition: definition.transition_state(),
+        projection_transition: definition.at_zoom(zoom).transition_state(),
         globe_projection: data.main_matrix.to_cols_array(),
         globe_clipping_plane: data.clipping_plane.to_array(),
         depth_offset: 0.0,

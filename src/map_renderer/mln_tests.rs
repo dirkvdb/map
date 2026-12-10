@@ -7,8 +7,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::RenderImage;
 use inf::colormap::ColorMapPreset;
+use mln_rs::mln_gfx::Size;
+use mln_rs::mln_webgpu::BorrowedTextures;
+use mln_rs::{AcquiredFrame, BackendType, BorrowedRing, Device, DeviceOptions, SyncKind};
 
-use super::super::{BasemapStyle, MapFrame, MapRenderer, MapRequest, MapSource, Viewport};
+use super::super::shared::{TextureFrames, TextureTarget};
+use super::super::{BasemapStyle, MapFrame, MapRenderer, MapRequest, MapSource, RendererOptions, Viewport};
+use super::load_style_url;
 use crate::map_camera::MapCamera;
 use crate::raster_playback::{PlaybackRequest, PlaybackStyle};
 use crate::raster_source::RasterSource;
@@ -19,6 +24,18 @@ const BACKGROUND: [u8; 4] = [172, 104, 36, 255];
 const COLUMN_VALUES: [f32; 2] = [32.0, 96.0];
 const GRAY_RANGE: (f32, f32) = (0.0, 255.0);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[test]
+fn style_url_load_waits_until_the_style_can_be_edited() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let style = directory.path().join("style.json");
+    std::fs::write(&style, STYLE)?;
+    let url = url::Url::from_file_path(&style).expect("absolute fixture path");
+    let mut map = mln_rs::context(&Default::default())?.create_map(Default::default())?;
+    load_style_url(&mut map, url.as_str())?;
+    map.set_style_layer_property("background", "background-color", r##""#102030""##)?;
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires a native graphics device"]
@@ -38,6 +55,141 @@ fn rust_worker_renders_and_recreates_for_viewport_scale() -> Result<()> {
     assert_eq!(image.size(0).width.0, 146);
     assert_eq!(image.size(0).height.0, 192);
     Ok(())
+}
+
+#[test]
+#[ignore = "requires a native graphics device"]
+fn rust_worker_recycles_shared_slots_without_overwriting_the_displayed_frame() -> Result<()> {
+    let request = request();
+    let (renderer, frames) = shared_worker(request.viewport)?;
+    render_shared(&renderer, request)?;
+    let mut displayed = take_shared(&frames)?;
+    assert_eq!(displayed.producer_sync().kind, SyncKind::QueueOrder);
+
+    for _ in 0..6 {
+        finish_shared(&renderer, &frames)?;
+        render_shared(&renderer, request)?;
+        let next = take_shared(&frames)?;
+        assert_ne!(next.slot(), displayed.slot());
+        frames.retire(std::mem::replace(&mut displayed, next))?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a native graphics device"]
+fn extruded_zoom_waits_for_the_previous_texture_to_be_submitted() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let source = open_gray_fixture(&directory.path().join("zoom.tif"), GRAY_RANGE)?.with_extrusion(true, 5.0)?;
+    let mut request = raster_request(&source);
+    request.camera.tilt(-90.0);
+    let (renderer, exchange) = shared_worker(request.viewport)?;
+    render_shared(&renderer, request)?;
+    let displayed = take_shared(&exchange)?;
+    let output = renderer.frames();
+    queue_extruded_zoom(&renderer, &mut request, &source)?;
+    assert!(
+        matches!(output.try_recv(), Err(async_channel::TryRecvError::Empty)),
+        "The worker rendered an unseen zoom frame"
+    );
+
+    finish_shared(&renderer, &exchange)?;
+    ensure!(matches!(receive(&output)?.output?, FrameOutput::Texture), "Expected a texture without readback");
+    let next = take_shared(&exchange)?;
+    assert_eq!(next.result().frame_generation, displayed.result().frame_generation + 1);
+    assert_shared_zoom(&next, request.camera)
+}
+
+fn assert_shared_zoom(frame: &AcquiredFrame, camera: MapCamera) -> Result<()> {
+    let zoom = frame.result().view.as_ref().context("No map view")?.camera.zoom;
+    let requested = camera.mln_update()?.camera.zoom.context("No requested zoom")?;
+    assert!(
+        (zoom - requested).abs() < 1e-6,
+        "Rendered zoom {zoom}, expected latest requested zoom {requested}"
+    );
+    Ok(())
+}
+
+fn queue_extruded_zoom(renderer: &MapRenderer, request: &mut MapRequest, source: &Arc<RasterSource>) -> Result<()> {
+    for _ in 0..8 {
+        request.camera.zoom_at(0.5, (0.0, 0.0));
+        renderer.render_raster(*request, Some(source.clone()), 1.0, true, BasemapStyle::Dark, false)?;
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    Ok(())
+}
+
+fn finish_shared(renderer: &MapRenderer, frames: &TextureFrames) -> Result<()> {
+    frames.submitted()?;
+    renderer.frame_submitted();
+    Ok(())
+}
+
+fn take_shared(frames: &TextureFrames) -> Result<AcquiredFrame> {
+    frames.take_latest()?.context("No shared frame")
+}
+
+fn shared_worker(viewport: Viewport) -> Result<(MapRenderer, Arc<TextureFrames>)> {
+    let mut renderer = MapRenderer::start_worker(RendererOptions {
+        style_json: Some(STYLE.into()),
+        requires_texture: true,
+    })?;
+    let target = shared_target(viewport)?;
+    let frames = target.frames.clone();
+    renderer.set_texture(target);
+    Ok((renderer, frames))
+}
+
+fn shared_target(viewport: Viewport) -> Result<TextureTarget> {
+    let Device::WebGpu(gpu) = Device::with_backend(BackendType::WebGPU, DeviceOptions::default())? else {
+        anyhow::bail!("Expected a WebGPU test device");
+    };
+    let size = Size::new(viewport.width.get(), viewport.height.get());
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let textures = (0..3)
+        .map(|_| {
+            gpu.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("Shared map test texture"),
+                size: wgpu::Extent3d {
+                    width: size.width,
+                    height: size.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        })
+        .collect();
+    Ok(TextureTarget {
+        generation: 1,
+        ring: BorrowedRing::webgpu(BorrowedTextures {
+            textures,
+            size,
+            depth_textures: Vec::new(),
+        }),
+        instance: gpu.instance().context("No WebGPU instance")?.clone(),
+        device: gpu.device().clone(),
+        queue: gpu.queue().clone(),
+        format,
+        frames: Arc::new(TextureFrames::default()),
+    })
+}
+
+fn render_shared(renderer: &MapRenderer, request: MapRequest) -> Result<()> {
+    renderer.render(request)?;
+    let frames = renderer.frames();
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    loop {
+        let frame = receive_until(&frames, deadline)?;
+        ensure!(matches!(frame.output?, FrameOutput::Texture), "Expected a texture without readback");
+        if frame.settled {
+            return Ok(());
+        }
+    }
 }
 
 #[test]

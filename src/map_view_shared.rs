@@ -3,48 +3,33 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, ensure};
-use gpui_kit::{App, Bounds, Context, DevicePixels, Pixels, Task, WeakEntity, Window, size};
-use mln_rs::mln_gfx::Size;
+use gpui_kit::{App, Bounds, Context, DevicePixels, Pixels, WeakEntity, Window, size};
+use mln_rs::mln_gfx::Size as GpuSize;
+use mln_rs::mln_style::size::Size;
 use mln_rs::mln_webgpu::BorrowedTextures;
-use mln_rs::{AcquiredFrame, BorrowedRing, ConsumerSync, DriverWork, GpuSync, RenderSession, SyncKind};
+use mln_rs::{AcquiredFrame, BorrowedRing, LogicalExtent, SyncKind};
 
 use super::{MapRenderer, MapView, Viewport};
-use crate::map_renderer::shared::TextureTarget;
+use crate::map_renderer::shared::{TextureFrames, TextureTarget};
 
 #[path = "map_view_shared/backend/mod.rs"]
 mod backend;
 
 use backend::{Backend, Slot};
 
-enum DriverEvent {
-    Attach(u64, RenderSession),
-    WorkReady,
-}
-
 pub(super) struct SharedPresentation {
-    _watch: Task<Option<()>>,
-    events: async_channel::Sender<DriverEvent>,
     viewport: Option<Viewport>,
     pub(super) paint: Rc<RefCell<SharedPaint>>,
 }
 
 impl SharedPresentation {
-    fn new(window: &Window, cx: &mut Context<MapView>) -> Result<Self> {
+    fn new(window: &Window) -> Result<Self> {
         let backend = Backend::open(window)?;
-        let (events, receive) = async_channel::unbounded();
-        let watch = cx.spawn_in(window, async move |view, cx| {
-            loop {
-                let event = receive.recv().await.ok()?;
-                view.update_in(cx, |view, _, cx| view.shared_event(event, cx)).ok()?;
-            }
-        });
         Ok(Self {
-            _watch: watch,
-            events,
             viewport: None,
             paint: Rc::new(RefCell::new(SharedPaint {
                 backend,
-                active: None,
+                frames: None,
                 generation: 0,
                 textures: Vec::new(),
                 displayed: None,
@@ -56,54 +41,36 @@ impl SharedPresentation {
         if self.viewport == Some(viewport) {
             return Ok(None);
         }
-        let target = self.paint.borrow_mut().replace_ring(viewport, &self.events)?;
+        let target = self.paint.borrow_mut().replace_ring(viewport)?;
         self.viewport = Some(viewport);
         Ok(Some(target))
     }
 }
 
 pub(super) struct SharedPaint {
-    active: Option<ActiveSession>,
+    frames: Option<Arc<TextureFrames>>,
     backend: Backend,
     generation: u64,
     textures: Vec<Rc<Slot>>,
     displayed: Option<DisplayFrame>,
 }
 
-struct ActiveSession {
-    driver: DriverWork,
-    session: RenderSession,
-    generation: u64,
-}
-
-impl ActiveSession {
-    fn new(generation: u64, session: RenderSession) -> Result<Self> {
-        let driver = session.take_driver_work()?;
-        Ok(Self { driver, session, generation })
-    }
-}
-
 struct DisplayFrame {
-    lease: Option<AcquiredFrame>,
+    lease: AcquiredFrame,
     texture: Rc<Slot>,
+    frames: Arc<TextureFrames>,
 }
 
-impl Drop for DisplayFrame {
-    fn drop(&mut self) {
-        if let Some(frame) = self.lease.take()
-            && let Err((_, _, error)) = frame.release(ConsumerSync::of(GpuSync::of(SyncKind::QueueOrder)))
-        {
-            log::warn!("Could not release shared map texture: {error}");
-        }
-    }
+struct PaintedFrame {
+    frames: Arc<TextureFrames>,
+    retired: Option<DisplayFrame>,
 }
 
 impl SharedPaint {
-    fn replace_ring(&mut self, viewport: Viewport, events: &async_channel::Sender<DriverEvent>) -> Result<TextureTarget> {
-        let physical = Size::new(
-            (viewport.width.get() as f32 * viewport.scale) as u32,
-            (viewport.height.get() as f32 * viewport.scale) as u32,
-        );
+    fn replace_ring(&mut self, viewport: Viewport) -> Result<TextureTarget> {
+        let physical = LogicalExtent::new(Size::new(viewport.width.get(), viewport.height.get()), f64::from(viewport.scale))
+            .physical_size()
+            .context("Invalid physical size for the shared map textures")?;
         let pixels = size(DevicePixels(physical.width.try_into()?), DevicePixels(physical.height.try_into()?));
         let mut textures = Vec::new();
         let mut targets = Vec::new();
@@ -114,54 +81,31 @@ impl SharedPaint {
         }
         self.generation += 1;
         self.textures = textures;
-        // Keep the last displayed texture and its lease while the new session attaches.
-        let wake = events.clone();
-        let attach = events.clone();
-        let generation = self.generation;
+        // Keep the last displayed texture and its lease until the new ring has a frame.
+        let frames = Arc::new(TextureFrames::default());
+        self.frames = Some(frames.clone());
         let gpu = self.backend.gpu();
         Ok(TextureTarget {
-            generation,
+            generation: self.generation,
             ring: BorrowedRing::webgpu(BorrowedTextures {
                 textures: targets,
-                size: physical,
+                size: GpuSize::new(physical.width, physical.height),
                 depth_textures: Vec::new(),
             }),
             instance: gpu.instance.clone(),
             device: gpu.device.clone(),
             queue: gpu.queue.clone(),
             format: gpu.format,
-            wake: Arc::new(move || {
-                let _ = wake.try_send(DriverEvent::WorkReady);
-            }),
-            attach: Arc::new(move |session| attach.try_send(DriverEvent::Attach(generation, session)).context("Map paint task stopped")),
+            frames,
         })
     }
 
-    fn acquire_after_service(&mut self) -> Result<Option<AcquiredFrame>> {
-        let Some(active) = &self.active else { return Ok(None) };
-        let result = active.driver.service();
-        if active.driver.is_finished() {
-            let current = active.generation == self.generation;
-            self.active = None;
-            if current {
-                result?;
-            }
-            return Ok(None);
-        }
-        result?;
-        if active.generation != self.generation {
-            // Service old work to let the worker finish retiring its session,
-            // but never index the new ring with a slot from the old one.
-            return Ok(None);
-        }
-        Ok(active.session.acquire_frame()?)
-    }
-
-    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> Result<Option<DisplayFrame>> {
+    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> Result<Option<PaintedFrame>> {
         self.backend.check()?;
-        let next = self.acquire_after_service()?;
-        if let Some(frame) = next {
-            return self.paint_new(frame, bounds, window);
+        if let Some(frames) = &self.frames
+            && let Some(frame) = frames.take_latest()?
+        {
+            return self.paint_new(frame, frames.clone(), bounds, window);
         }
         if let Some(frame) = &self.displayed {
             frame.texture.paint(window, bounds)?;
@@ -169,7 +113,7 @@ impl SharedPaint {
         Ok(None)
     }
 
-    fn paint_new(&mut self, frame: AcquiredFrame, bounds: Bounds<Pixels>, window: &mut Window) -> Result<Option<DisplayFrame>> {
+    fn paint_new(&mut self, frame: AcquiredFrame, frames: Arc<TextureFrames>, bounds: Bounds<Pixels>, window: &mut Window) -> Result<Option<PaintedFrame>> {
         ensure!(
             frame.producer_sync().kind == SyncKind::QueueOrder,
             "Expected a shared texture submitted on GPUI's queue"
@@ -177,8 +121,22 @@ impl SharedPaint {
         let texture = self.textures.get(frame.slot()).context("Shared map ring published an invalid slot")?.clone();
         self.backend.prepare_sample(&texture)?;
         texture.paint(window, bounds)?;
-        log::trace!(target: "map::frame_timing", "GPUI painted shared map texture frame={} ring={} in the submission paint", frame.result().frame_generation, self.generation);
-        Ok(self.displayed.replace(DisplayFrame { lease: Some(frame), texture }))
+        log::trace!(target: "map::frame_timing", "GPUI painted shared map texture frame={} ring={}", frame.result().frame_generation, self.generation);
+        let retired = self.displayed.replace(DisplayFrame {
+            lease: frame,
+            texture,
+            frames: frames.clone(),
+        });
+        Ok(Some(PaintedFrame { frames, retired }))
+    }
+
+    fn submit_painted(&self, painted: Option<PaintedFrame>) -> Result<()> {
+        let Some(painted) = painted else { return Ok(()) };
+        if let Some(retired) = painted.retired {
+            self.backend.finish_draw()?;
+            retired.frames.retire(retired.lease)?;
+        }
+        painted.frames.submitted()
     }
 }
 
@@ -190,19 +148,8 @@ impl MapView {
     }
 
     fn open_shared(&mut self, window: &Window, cx: &mut Context<Self>) -> Result<()> {
-        self.shared = Some(SharedPresentation::new(window, cx)?);
+        self.shared = Some(SharedPresentation::new(window)?);
         self.install_renderer(MapRenderer::for_viewport()?, cx)
-    }
-
-    fn shared_event(&mut self, event: DriverEvent, cx: &mut Context<Self>) {
-        let Some(shared) = &self.shared else { return };
-        if let DriverEvent::Attach(generation, session) = event {
-            match ActiveSession::new(generation, session) {
-                Ok(active) => shared.paint.borrow_mut().active = Some(active),
-                Err(error) => return self.fail_presentation(&error, cx),
-            }
-        }
-        cx.notify();
     }
 
     pub(super) fn resize_shared(&mut self, viewport: Viewport) -> Result<()> {
@@ -214,32 +161,31 @@ impl MapView {
         Ok(())
     }
 
-    pub(super) fn paint_shared(paint: &RefCell<SharedPaint>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App, view: WeakEntity<Self>) {
+    pub(super) fn paint_shared(paint: &Rc<RefCell<SharedPaint>>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App, view: WeakEntity<Self>) {
         let result = paint.borrow_mut().paint(bounds, window);
         if matches!(result, Ok(None)) {
             return;
         }
         // GPUI can replay the current scene. Insert the consumer-to-producer
         // sync and return the slot only after GPUI submits its replacement.
+        let paint = paint.clone();
         window.defer(cx, move |_, cx| {
-            let _ = view.update(cx, |view, cx| view.finish_shared_paint(result, cx));
+            let _ = view.update(cx, |view, cx| view.finish_shared_paint(&paint, result, cx));
         });
     }
 
-    fn finish_shared_paint(&mut self, result: Result<Option<DisplayFrame>>, cx: &mut Context<Self>) {
+    fn finish_shared_paint(&mut self, paint: &Rc<RefCell<SharedPaint>>, result: Result<Option<PaintedFrame>>, cx: &mut Context<Self>) {
         let Some(shared) = &self.shared else { return };
-        let mut paint = shared.paint.borrow_mut();
-        let (retired, result) = match result {
-            Ok(Some(frame)) => (Some(frame), paint.backend.finish_draw()),
-            Ok(None) => return,
-            Err(error) => (None, Err(error)),
-        };
-        if let Err(error) = result {
-            // Never give the producer a sampled slot if synchronization failed.
-            paint.active.take();
-            drop(paint);
-            self.fail_presentation(&error, cx);
+        if !Rc::ptr_eq(&shared.paint, paint) {
+            return;
         }
-        drop(retired);
+        match result.and_then(|frame| paint.borrow().submit_painted(frame)) {
+            Ok(()) => {
+                if let Some(renderer) = &self.renderer {
+                    renderer.frame_submitted();
+                }
+            }
+            Err(error) => self.fail_presentation(&error, cx),
+        }
     }
 }

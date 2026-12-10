@@ -5,7 +5,7 @@ use geo::Tile;
 use mln_rs::mln_engine::storage::resource::Kind;
 use mln_rs::mln_engine::storage::response::Reason;
 use mln_rs::mln_engine::storage::{ResourceError, Response};
-use mln_rs::{ResourceProvider, ResourceRequest, Runtime};
+use mln_rs::{Context, ResourceProvider, ResourceRequest};
 use serde_json::Value;
 
 use crate::raster_source::RasterSource;
@@ -17,7 +17,7 @@ type ActiveSource = Arc<Mutex<Option<Arc<RasterOverlay>>>>;
 pub(super) struct RasterResources(ActiveSource);
 
 impl RasterResources {
-    pub(super) fn install(&self, runtime: &Runtime) -> Result<()> {
+    pub(super) fn install(&self, context: &Context) -> Result<()> {
         let (jobs, receiver) = async_channel::bounded(256);
         let active = self.0.clone();
         std::thread::Builder::new().name("mln-raster-tiles".into()).spawn(move || {
@@ -25,7 +25,7 @@ impl RasterResources {
                 serve_tile(&active, request);
             }
         })?;
-        runtime.set_resource_provider(TileProvider { jobs })?.wait()?;
+        context.set_resource_provider(TileProvider { jobs });
         Ok(())
     }
 

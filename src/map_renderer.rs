@@ -106,10 +106,20 @@ enum MapRenderTarget {
 }
 
 impl MapRenderTarget {
-    fn shared(&self) -> Option<&TextureTarget> {
+    fn shared(&self) -> Option<&Arc<TextureTarget>> {
         match self {
             Self::Shared(texture) => Some(texture),
             Self::ExtentPreview => None,
+        }
+    }
+
+    fn ready_to_render(&self, request_changed: bool, not_before: Option<Instant>) -> Result<bool> {
+        let due = not_before.is_none_or(|time| Instant::now() >= time);
+        match self {
+            // Viewport input need not wait for the resource poll, but GPU work
+            // must not get ahead of scene submissions.
+            Self::Shared(target) => Ok((request_changed || due) && !target.frames.awaiting_submission()?),
+            Self::ExtentPreview => Ok(due),
         }
     }
 }
@@ -161,8 +171,11 @@ struct RendererOptions {
     requires_texture: bool,
 }
 
+// A camera/style request, or None to wake the worker after a scene submission.
+type RenderSignal = Option<RenderRequest>;
+
 pub struct MapRenderer {
-    sender: Option<mpsc::Sender<RenderRequest>>,
+    sender: Option<mpsc::Sender<RenderSignal>>,
     worker: Option<std::thread::JoinHandle<()>>,
     frames: async_channel::Receiver<MapFrame>,
     queries: async_channel::Sender<Option<FeatureQuery>>,
@@ -194,6 +207,13 @@ impl MapRenderer {
         self.texture = Some(Arc::new(target));
     }
 
+    pub(crate) fn frame_submitted(&self) {
+        if let Some(sender) = &self.sender {
+            // The window can still finish painting after the renderer has stopped.
+            let _ = sender.send(None);
+        }
+    }
+
     pub fn set_globe(&mut self, globe: bool) {
         self.globe = globe;
     }
@@ -217,15 +237,14 @@ impl MapRenderer {
     }
 
     fn start_worker(options: RendererOptions) -> Result<Self> {
-        let (sender, receiver) = mpsc::channel::<RenderRequest>();
+        let (sender, receiver) = mpsc::channel::<RenderSignal>();
         let (frame_sender, frames) = async_channel::bounded(1);
         let pending_frame = frames.clone();
         let (queries, query_receiver) = async_channel::bounded(1);
         let pending_query = query_receiver.clone();
         let (feature_sender, feature_results) = async_channel::bounded(1);
         let pending_result = feature_results.clone();
-        // Map requests and tile feedback run off the GPUI thread. The shared
-        // texture driver is serviced during paint; drop joins this worker.
+        // The worker owns mln-rs; GPUI only composites the published textures.
         let requires_texture = options.requires_texture;
         let worker = std::thread::Builder::new()
             .name("map-renderer".into())
@@ -268,7 +287,7 @@ impl MapRenderer {
         self.sender
             .as_ref()
             .context("Map rendering thread stopped")?
-            .send(RenderRequest {
+            .send(Some(RenderRequest {
                 map,
                 unconstrained_camera: self.unconstrained_camera,
                 raster,
@@ -282,8 +301,8 @@ impl MapRenderer {
                 globe: self.globe,
                 enqueued_at: log::log_enabled!(target: "map::vector_load", log::Level::Info).then(Instant::now),
                 target,
-            })
-            .context("Map rendering thread stopped")?;
+            }))
+            .map_err(|_| anyhow::anyhow!("Map rendering thread stopped"))?;
         Ok(())
     }
 
@@ -338,8 +357,7 @@ impl Drop for MapRenderer {
     fn drop(&mut self) {
         drop(self.sender.take());
         if self.texture.is_some() {
-            // The caller-thread session can be waiting for GPUI to service it.
-            // Never join that waiter on the GPUI thread.
+            // Don't block the window on outstanding GPU or style work.
             return;
         }
         if let Some(worker) = self.worker.take()
@@ -351,7 +369,7 @@ impl Drop for MapRenderer {
 }
 
 fn run_renderer(
-    requests: mpsc::Receiver<RenderRequest>,
+    requests: mpsc::Receiver<RenderSignal>,
     frames: async_channel::Sender<MapFrame>,
     pending_frame: async_channel::Receiver<MapFrame>,
     queries: async_channel::Receiver<Option<FeatureQuery>>,
@@ -361,6 +379,7 @@ fn run_renderer(
 ) {
     let mut map = None;
     let mut current_request: Option<RenderRequest> = None;
+    let mut request_changed = false;
     let mut next_frame = Instant::now();
     let mut query_progress = FeatureQueryProgress {
         queries,
@@ -373,20 +392,21 @@ fn run_renderer(
 
     loop {
         let timeout = map.as_ref().map(|_| next_frame.saturating_duration_since(Instant::now()));
-        let Ok(request) = receive_latest_request(&requests, timeout) else {
+        let Ok((request, presented)) = receive_render_work(&requests, timeout) else {
             break;
         };
-        let request_changed = request.is_some();
         if let Some(request) = request {
             log_vector_request(&request, current_request.as_ref());
             // Even unchanged source IDs can accompany a new camera or style.
             progress.reset();
             current_request = Some(request);
+            request_changed = true;
         }
         let Some(current_request) = &mut current_request else { continue };
 
         let frame_started = Instant::now();
-        let output = poll_map_frame(&mut map, current_request, request_changed, next_frame, options.style_json.as_deref());
+        let render_at = if presented { frame_started } else { next_frame };
+        let output = poll_map_frame(&mut map, current_request, &mut request_changed, render_at, options.style_json.as_deref());
         let stop = current_request.target.shared().is_some() && output.is_err();
         query_progress.update(map.as_mut(), matches!(&output, Ok(Some(_))));
         let Some((output, settled)) = progress.update_result(&mut map, output) else {
@@ -511,43 +531,45 @@ impl FrameProgress {
     }
 }
 
-fn receive_latest_request(requests: &mpsc::Receiver<RenderRequest>, timeout: Option<Duration>) -> Result<Option<RenderRequest>, mpsc::RecvTimeoutError> {
+fn receive_render_work(signals: &mpsc::Receiver<RenderSignal>, timeout: Option<Duration>) -> Result<(Option<RenderRequest>, bool), mpsc::RecvTimeoutError> {
     let incoming = match timeout {
-        Some(timeout) => requests.recv_timeout(timeout),
-        None => requests.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        Some(timeout) => signals.recv_timeout(timeout),
+        None => signals.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
     };
-    let mut request = match incoming {
-        Ok(request) => Some(request),
+    let first = match incoming {
+        Ok(signal) => Some(signal),
         Err(mpsc::RecvTimeoutError::Timeout) => None,
         Err(error) => return Err(error),
     };
-    for latest in requests.try_iter() {
-        request = Some(latest);
+    let (mut request, mut presented) = (None, false);
+    for signal in first.into_iter().chain(signals.try_iter()) {
+        match signal {
+            Some(latest) => request = Some(latest),
+            None => presented = true,
+        }
     }
-    Ok(request)
+    Ok((request, presented))
 }
 
 fn poll_map_frame(
     map: &mut Option<RustMap>,
     request: &mut RenderRequest,
-    mut request_changed: bool,
+    request_changed: &mut bool,
     next_frame: Instant,
     style_json: Option<&str>,
 ) -> Result<Option<FrameOutput>> {
+    if !request.target.ready_to_render(*request_changed, map.as_ref().map(|_| next_frame))? {
+        return Ok(None);
+    }
     request.resume_playback(map.as_ref().and_then(RustMap::playback_frame));
     if map.as_ref().is_none_or(|map| map.needs_new_target(request)) {
         drop(map.take());
         *map = Some(initialize_map(request, style_json)?);
-        request_changed = true;
+        *request_changed = true;
     }
     let map = map.as_mut().context("Map renderer unavailable")?;
-    if request_changed {
+    if std::mem::take(request_changed) {
         map.apply_render_request(request)?;
-    }
-    // GPUI already paces shared-texture submissions. Do not make a new
-    // input request wait for a second, independent worker clock.
-    if Instant::now() < next_frame && (!request_changed || request.target.shared().is_none()) {
-        return Ok(None);
     }
     map.poll_frame()
 }

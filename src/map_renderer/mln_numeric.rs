@@ -101,7 +101,7 @@ fn raster_parameters(lent: &Lent<'_>) -> Result<RasterFrame> {
     let mercator = projection.fallback_matrix * DMat4::from_scale(DVec3::new(extent, extent, 1.0));
     let world = 512.0 * zoom.exp2();
     // For raised geometry, use the same depth mapping as the host's 3D draws.
-    let volume = lent.projection.matrix * DMat4::from_scale(DVec3::new(1.0 / world, 1.0 / world, 1.0));
+    let volume = lent.transform.matrix * DMat4::from_scale(DVec3::new(1.0 / world, 1.0 / world, 1.0));
     let globe = view.is_globe();
     Ok(RasterFrame {
         width: f64::from(size.width),
