@@ -27,7 +27,6 @@ CONFIG = {
 
 
     "gdal": "/mingw/gdal",
-    "gpuiPreWindows": "/patched/gpui-pre-windows",
 }
 ROOT = Path("/tmp/Map Project")
 
@@ -117,9 +116,9 @@ class PackageEnvironmentTests(unittest.TestCase):
 
 
 class BuildTests(unittest.TestCase):
-    def test_cargo_uses_locked_windows_release_and_scoped_gpui_override(self):
+    def test_cargo_uses_locked_windows_release_without_gpui_overrides(self):
         resource = ROOT / "dist/build/windows/map-icon.o"
-        command = packaging.windows_build_command(CONFIG, resource)
+        command = packaging.windows_build_command(resource)
         self.assertIn("--locked", command)
         self.assertIn("--release", command)
         self.assertIn("rustc", command)
@@ -133,9 +132,7 @@ class BuildTests(unittest.TestCase):
         self.assertLess(command.index("link-arg=-lkernel32"), command.index("link-arg=-lntdll"))
         self.assertIn("link-arg=-lz", command)
         self.assertNotIn(str(resource), packaging.package_environment(CONFIG, {}, ROOT)["CARGO_ENCODED_RUSTFLAGS"])
-        self.assertIn("paths=" + json.dumps([CONFIG["gpuiPreWindows"]]), command)
-        self.assertIn("profile.release.package.gpui-pre-windows.debug-assertions=true", command)
-        self.assertIn("profile.release.package.gpui-fast-windows.debug-assertions=true", command)
+        self.assertNotIn("--config", command)
 
     def test_preflight_requires_static_gdal_and_tool_files(self):
         with tempfile.TemporaryDirectory(prefix="Map Project ") as directory:
@@ -245,15 +242,6 @@ class NativeIconTests(unittest.TestCase):
         self.assertTrue(any((Path(path) / "libpthread.a").is_file()
                             for path in config["libraryPath"].split(":")))
 
-    def test_distribution_gpui_embeds_shaders_without_optional_directx_debugging(self):
-        config = packaging.load_config(packaging.PROJECT_ROOT, packaging.tool_environment(os.environ))
-        source_dir = Path(config["gpuiPreWindows"]) / "src"
-        source = (source_dir / "directx_devices.rs").read_text()
-        self.assertNotIn("DXGIGetDebugInterface1", source)
-        renderer = (source_dir / "directx_renderer.rs").read_text()
-        self.assertIn("include_str!", renderer)
-        self.assertIn("D3DCOMPILE_OPTIMIZATION_LEVEL3", renderer)
-        self.assertNotIn("D3DCompileFromFile", renderer)
 
     def test_source_icon_is_embedded_in_a_real_windows_executable(self):
         config = packaging.load_config(packaging.PROJECT_ROOT, packaging.tool_environment(os.environ))

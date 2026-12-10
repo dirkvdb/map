@@ -28,25 +28,7 @@ let
   rust = rustPkgs.rust-bin.stable."1.99.0".minimal.override {
     targets = [ "x86_64-pc-windows-gnu" ];
   };
-  # Cargo's paths override changes source only, preserving the locked dependency
-  # graph. GPUI Fast itself is pinned to the shared-texture fork in Cargo.toml.
-  patchWindowsCrate =
-    name: patch:
-    let
-      package = lib.findFirst (
-        package: package.name == name
-      ) (throw "${name} is missing from Cargo.lock") (fromTOML (builtins.readFile ../Cargo.lock)).package;
-    in
-    pkgs.applyPatches {
-      name = "map-${name}-${package.version}";
-      src = pkgs.fetchurl {
-        name = "${name}-${package.version}.tar.gz";
-        url = "https://static.crates.io/crates/${name}/${name}-${package.version}.crate";
-        sha256 = package.checksum;
-      };
-      patches = [ patch ];
-    };
-  gpuiPreWindows = patchWindowsCrate "gpui-pre-windows" ./gpui-pre-windows-shaders.patch;
+
 in
 assert lib.assertMsg pkgs.stdenv.hostPlatform.isLinux "Windows cross-compilation requires Linux";
 pkgs.writeText "map-windows-package.json" (
@@ -67,6 +49,5 @@ pkgs.writeText "map-windows-package.json" (
     libraryPath = lib.makeLibraryPath (map libraryOutput libraries);
 
     gdal = "${targetPkgs.pkg-mod-gdal}";
-    gpuiPreWindows = "${gpuiPreWindows}";
   }
 )

@@ -19,8 +19,8 @@ env_logger = "0.11"
 futures-lite = "2"
 gdal = "0.19"
 geo = { path = "infra-rs/crates/geo", default-features = false, features = ["gdal-static", "deflate"] }
-gpui-fps = { version = "0.9", features = ["gpui-fast"] }
-gpui-kit = { version = "0.9", features = ["gpui-fast"] }
+gpui-fps = { version = "0.13", default-features = false, features = ["gpui-fast"] }
+gpui-kit = { version = "0.13", default-features = false, features = ["assets", "component", "gpui-fast", "x11"] }
 image = { version = "0.25", default-features = false }
 inf = { path = "infra-rs/crates/inf" }
 log = "0.4"
@@ -35,7 +35,7 @@ url = "2"
 wgpu = "=30.0.1"
 
 [dev-dependencies]
-gpui-kit = { version = "*", features = ["test-support"] }
+gpui-kit = { version = "0.13", default-features = false, features = ["test-support"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 sqlite = { path = "infra-rs/crates/sqlite" }
 
@@ -47,20 +47,21 @@ objc2 = "0.6"
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLCommandQueue", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui-fast-wgpu = "=0.1.15"
+gpui-fast-wgpu = "=0.1.22"
 
-# The main viewport needs desktop shared-texture hooks until GPUI exposes
-# them upstream. Keep the release workspace at the locked GPUI Fast version.
+# Keep all GPUI Fast crates on the same release workspace for Map's shared textures.
 [patch.crates-io]
-gpui-fast = { git = "https://github.com/dirkvdb/gpui-fast", rev = "d737dae90cde062becb4f8f09e1c123d620c051d" }
-gpui-fast-apple = { git = "https://github.com/dirkvdb/gpui-fast", rev = "d737dae90cde062becb4f8f09e1c123d620c051d" }
-gpui-fast-linux = { git = "https://github.com/dirkvdb/gpui-fast", rev = "d737dae90cde062becb4f8f09e1c123d620c051d" }
-gpui-fast-macos = { git = "https://github.com/dirkvdb/gpui-fast", rev = "d737dae90cde062becb4f8f09e1c123d620c051d" }
-gpui-fast-macros = { git = "https://github.com/dirkvdb/gpui-fast", rev = "d737dae90cde062becb4f8f09e1c123d620c051d" }
-gpui-fast-platform = { git = "https://github.com/dirkvdb/gpui-fast", rev = "d737dae90cde062becb4f8f09e1c123d620c051d" }
-gpui-fast-web = { git = "https://github.com/dirkvdb/gpui-fast", rev = "d737dae90cde062becb4f8f09e1c123d620c051d" }
-gpui-fast-wgpu = { git = "https://github.com/dirkvdb/gpui-fast", rev = "d737dae90cde062becb4f8f09e1c123d620c051d" }
-gpui-fast-windows = { git = "https://github.com/dirkvdb/gpui-fast", rev = "d737dae90cde062becb4f8f09e1c123d620c051d" }
+gpui-fast = { git = "https://github.com/dirkvdb/gpui-fast", rev = "3bd31445f38e3025cec8d446aa6de00d5583266b" }
+gpui-fast-apple = { git = "https://github.com/dirkvdb/gpui-fast", rev = "3bd31445f38e3025cec8d446aa6de00d5583266b" }
+gpui-fast-d3d11 = { git = "https://github.com/dirkvdb/gpui-fast", rev = "3bd31445f38e3025cec8d446aa6de00d5583266b" }
+gpui-fast-linux = { git = "https://github.com/dirkvdb/gpui-fast", rev = "3bd31445f38e3025cec8d446aa6de00d5583266b" }
+gpui-fast-macos = { git = "https://github.com/dirkvdb/gpui-fast", rev = "3bd31445f38e3025cec8d446aa6de00d5583266b" }
+gpui-fast-macros = { git = "https://github.com/dirkvdb/gpui-fast", rev = "3bd31445f38e3025cec8d446aa6de00d5583266b" }
+gpui-fast-platform = { git = "https://github.com/dirkvdb/gpui-fast", rev = "3bd31445f38e3025cec8d446aa6de00d5583266b" }
+gpui-fast-scheduler = { git = "https://github.com/dirkvdb/gpui-fast", rev = "3bd31445f38e3025cec8d446aa6de00d5583266b" }
+gpui-fast-web = { git = "https://github.com/dirkvdb/gpui-fast", rev = "3bd31445f38e3025cec8d446aa6de00d5583266b" }
+gpui-fast-wgpu = { git = "https://github.com/dirkvdb/gpui-fast", rev = "3bd31445f38e3025cec8d446aa6de00d5583266b" }
+gpui-fast-windows = { git = "https://github.com/dirkvdb/gpui-fast", rev = "3bd31445f38e3025cec8d446aa6de00d5583266b" }
 
 # Policy checks must not be bypassed with source-level allow/expect attributes.
 [lints.clippy]

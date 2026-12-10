@@ -31,7 +31,7 @@ def package_environment(config, environ, root):
     if platform.system() != "Linux":
         raise ValueError("Windows cross-compilation requires Linux")
     required = ("target", "cc", "cxx", "ar", "rc", "objdump", "magick", "toolPath",
-                "pkgConfigPath", "libraryPath", "gdal", "gpuiPreWindows")
+                "pkgConfigPath", "libraryPath", "gdal")
     missing = [key for key in required if not isinstance(config.get(key), str) or not config[key]]
     if missing:
         raise ValueError("Missing Windows package configuration: " + ", ".join(missing))
@@ -116,13 +116,9 @@ def prepare_resources(config, env, root):
     return resource
 
 
-def windows_build_command(config, resource):
+def windows_build_command(resource):
     return [
         "cargo", "rustc", "--locked", "--release", "--bin", "map", "--target", TARGET,
-        "--config", "paths=" + json.dumps([config["gpuiPreWindows"]]),
-        # Select the optimized runtime HLSL compiler in both GPUI variants.
-        "--config", "profile.release.package.gpui-fast-windows.debug-assertions=true",
-        "--config", "profile.release.package.gpui-pre-windows.debug-assertions=true",
         # Keep later unqualified -lstdc++ requests from extracting DLL import
         # thunks for symbols first referenced by GDAL and its native dependencies.
         "--", "-l", "static:+whole-archive=stdc++", "-C", f"link-arg={resource}",
@@ -172,7 +168,7 @@ def main():
         env = package_environment(config, os.environ, PROJECT_ROOT)
         check_build_inputs(config)
         resource = prepare_resources(config, env, PROJECT_ROOT)
-        command = windows_build_command(config, resource)
+        command = windows_build_command(resource)
         print(shlex.join(command), flush=True)
         if args.check:
             for name in (f"CC_{TARGET_KEY}", f"CXX_{TARGET_KEY}", "GDAL_HOME", "CARGO_TARGET_DIR"):

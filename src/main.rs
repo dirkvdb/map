@@ -58,14 +58,7 @@ fn main() {
         }
         appearance::init(cx);
 
-        if let Err(error) = create_main_window(paths, cx) {
-            log::error!("Failed to open window: {error:#}");
-            cx.quit();
-            return;
-        }
-
-        cx.set_quit_mode(QuitMode::LastWindowClosed);
-        cx.activate(true);
+        create_main_window(paths, cx);
     });
 }
 
@@ -128,7 +121,7 @@ fn is_source_dataset(path: &Path) -> bool {
         || dataset.layers().any(|layer| layer.defn().geom_fields().next().is_some())
 }
 
-fn create_main_window(paths: Vec<PathBuf>, cx: &mut App) -> anyhow::Result<()> {
+fn create_main_window(paths: Vec<PathBuf>, cx: &mut App) {
     let window_bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(window_bounds)),
@@ -137,7 +130,7 @@ fn create_main_window(paths: Vec<PathBuf>, cx: &mut App) -> anyhow::Result<()> {
         ..TitleBar::window_options()
     };
 
-    gpui_kit::open_window(window_options, cx, |window, cx| {
+    let opening = gpui_kit::open_window(window_options, cx, move |window, cx| {
         follow_system_appearance(window, cx);
         window.set_window_title("Map");
         cx.new(|cx| {
@@ -145,9 +138,21 @@ fn create_main_window(paths: Vec<PathBuf>, cx: &mut App) -> anyhow::Result<()> {
             view.open_paths(paths, cx);
             view
         })
-    })?;
-
-    Ok(())
+    });
+    cx.spawn(async move |cx| {
+        let result = opening.await;
+        cx.update(|cx| match result {
+            Ok(_) => {
+                cx.set_quit_mode(QuitMode::LastWindowClosed);
+                cx.activate(true);
+            }
+            Err(error) => {
+                log::error!("Failed to open window: {error:#}");
+                cx.quit();
+            }
+        });
+    })
+    .detach();
 }
 
 fn follow_system_appearance(window: &mut Window, cx: &mut App) {

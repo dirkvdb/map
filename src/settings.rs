@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui_kit::base::{Radio, RadioGroup};
+use gpui_kit::base::Radio;
 use gpui_kit::component::{
     ActiveTheme, Icon, IconName, Theme, ThemeColor, ThemeConfig, ThemeMode, ThemeRegistry, WindowExt,
     button::Button,
@@ -8,8 +8,8 @@ use gpui_kit::component::{
     notification::Notification,
 };
 use gpui_kit::{
-    App, Axis, Div, ElementId, FontWeight, InteractiveElement, ParentElement, Pixels, StatefulInteractiveElement, Styled, TestSupportExt, Window, div,
-    prelude::FluentBuilder, relative, rems,
+    App, Div, ElementId, FontWeight, InteractiveElement, ParentElement, Pixels, Role, Stateful, StatefulInteractiveElement, Styled, TestSupportExt, Window,
+    accesskit::Orientation, div, prelude::FluentBuilder, relative, rems,
 };
 
 use crate::appearance::{self, Appearance, AppearanceMode};
@@ -77,12 +77,16 @@ fn section_heading(title: &'static str, description: &'static str, cx: &App) -> 
         .child(div().text_sm().text_color(cx.theme().muted_foreground).child(description))
 }
 
-fn mode_choices(stacked: bool, cx: &App) -> RadioGroup {
+fn radio_card_group(id: &'static str, label: &'static str, orientation: Orientation) -> Stateful<Div> {
+    // Keep every card in the Tab order; GPUI Kit's RadioGroup uses a single Tab stop.
+    div().id(id).role(Role::RadioGroup).aria_label(label).aria_orientation(orientation)
+}
+
+fn mode_choices(stacked: bool, cx: &App) -> Stateful<Div> {
     let light = resolved_colors(&cx.theme().light_theme);
     let dark = resolved_colors(&cx.theme().dark_theme);
-    RadioGroup::new("appearance-mode")
-        .aria_label("Appearance mode")
-        .axis(if stacked { Axis::Vertical } else { Axis::Horizontal })
+    let orientation = if stacked { Orientation::Vertical } else { Orientation::Horizontal };
+    radio_card_group("appearance-mode", "Appearance mode", orientation)
         .flex()
         .flex_wrap()
         .when(stacked, |group| group.flex_col().items_start())
@@ -227,7 +231,7 @@ fn theme_section(mode: ThemeMode, columns: u16, cx: &App) -> Div {
         .gap_3()
         .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
         .child(
-            RadioGroup::new(id).aria_label(title).grid().grid_cols(columns).gap_3().children(
+            radio_card_group(id, title, Orientation::Vertical).grid().grid_cols(columns).gap_3().children(
                 ThemeRegistry::global(cx)
                     .sorted_themes()
                     .into_iter()

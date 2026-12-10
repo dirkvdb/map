@@ -242,22 +242,11 @@ GPUI uses Windows' system `icuuc.dll` API for jump-list strings (Windows 10
 version 1703 or later).
 These distribution settings do not affect native development builds.
 
-GPUI's pinned Windows crates normally require a Windows-hosted FXC compiler for
-release shaders. The distribution applies `dist/gpui-windows-shaders.patch` and
-`dist/gpui-pre-windows-shaders.patch` to the exact crate archives selected by
-`Cargo.lock`, verified by their checksums.
-A Cargo `paths` override selects this source only for the packaging command;
-normal development builds and the dependency lockfile remain unchanged. Only
-`gpui-fast-windows` and `gpui-pre-windows` have release debug assertions enabled
-to select their runtime shader compilers. The patches compile **embedded** HLSL
-with optimization, rather
-than opening build-machine source paths. Windows must supply
-`d3dcompiler_47.dll`; a Windows SDK/FXC installation is not required to build.
-The same distribution patches disable GPUI's DXGI debug-interface probe and
-Direct3D debug layers, independently of the shader compiler's debug-assertion
-switch. End users do not need Windows Graphics Tools or the SDK debug components;
-missing optional debugging support no longer logs `0x887A002D` at startup.
-Ordinary development builds retain upstream debug-layer detection.
+For MinGW cross-builds, Map's pinned `gpui-fast-d3d11` embeds HLSL and compiles
+it with optimization on Windows. The packager needs no Windows SDK or FXC, and
+the executable doesn't read shader files from the build machine. Windows must
+supply `d3dcompiler_47.dll`. Native Windows builds still use FXC, and release
+packaging does not enable GPUI's debug assertions or Direct3D debug layers.
 
 The executable is unsigned. Cross-build input checks and offline regression
 tests are separate from a full Windows graphical launch/rendering test, which
