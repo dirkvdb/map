@@ -1,4 +1,5 @@
 {
+  config,
   pkgs,
   lib,
   inputs,
@@ -98,7 +99,10 @@ in
       inherit inputs pkgs lib;
       hostLinker = linuxHostLinker;
     };
-    windows-package = import ./dist/windows-package.nix { inherit inputs pkgs lib; };
+    windows-package = import ./dist/windows-package.nix {
+      inherit inputs pkgs lib;
+      rustVersion = config.languages.rust.version;
+    };
   };
 
   tasks."ci:checks" = {

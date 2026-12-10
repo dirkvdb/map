@@ -3,6 +3,7 @@
   inputs,
   pkgs,
   lib,
+  rustVersion,
 }:
 let
   targetPkgs =
@@ -25,7 +26,7 @@ let
     printf '\nRequires.private: libcurl\n' >> "$out/lib/pkgconfig/gdal.pc"
   '';
   rustPkgs = pkgs.extend inputs.rust-overlay.overlays.default;
-  rust = rustPkgs.rust-bin.stable."1.99.0".minimal.override {
+  rust = rustPkgs.rust-bin.stable.${rustVersion}.minimal.override {
     targets = [ "x86_64-pc-windows-gnu" ];
   };
 
