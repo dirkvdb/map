@@ -95,7 +95,7 @@ struct DrawUniform {
     tile_id: [u32; 4],
     clamp_colors: [u32; 4],
     extrusion: [f32; 4],
-    // X/Y strides, traversal flags, previous/current averaging bits.
+    // X/Y strides, traversal and hidden-wall flags, previous/current averaging bits.
     geometry: [u32; 4],
     projection: ProjectionUniform,
 }
@@ -955,9 +955,20 @@ pub(crate) fn extrusion_uniform(parameters: &RasterFrame, source: &RasterSource,
 }
 
 pub(crate) fn create_extrusion_indices(device: &wgpu::Device) -> wgpu::Buffer {
+    // One fixed-size slot per hidden-wall mask. Preserve face order for depth ties.
+    let mut slots = [[0u16; EXTRUSION_INDICES.len()]; 16];
+    for (mask, slot) in slots.iter_mut().enumerate() {
+        let mut offset = 0;
+        for (face, indices) in EXTRUSION_INDICES.as_chunks::<6>().0.iter().enumerate() {
+            if face == 0 || mask & (1 << (face - 1)) == 0 {
+                slot[offset..offset + 6].copy_from_slice(indices);
+                offset += 6;
+            }
+        }
+    }
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Raster extrusion corners"),
-        contents: bytemuck::cast_slice(&EXTRUSION_INDICES),
+        contents: bytemuck::cast_slice(&slots),
         usage: wgpu::BufferUsages::INDEX,
     })
 }
@@ -965,7 +976,10 @@ pub(crate) fn create_extrusion_indices(device: &wgpu::Device) -> wgpu::Buffer {
 pub(crate) fn draw_pixels(pass: &mut wgpu::RenderPass<'_>, extrusion: [f32; 4], geometry: [u32; 4], indices: &wgpu::Buffer, projection: ProjectionUniform) {
     if extrusion[3] > 0.0 {
         pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..EXTRUSION_INDICES.len() as u32, 0, 0..geometry::instance_count(extrusion, geometry));
+        let hidden = (geometry[2] >> 3) & 15;
+        let start = hidden * EXTRUSION_INDICES.len() as u32;
+        let count = EXTRUSION_INDICES.len() as u32 - 6 * hidden.count_ones();
+        pass.draw_indexed(start..start + count, 0, 0..geometry::instance_count(extrusion, geometry));
     } else {
         pass.draw(0..projection.vertex_count(), 0..1);
     }

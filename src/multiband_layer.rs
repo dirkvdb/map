@@ -53,7 +53,7 @@ struct DrawUniform {
     // current array layer, next array layer, clamp colors, debug status
     layers: [u32; 4],
     extrusion: [f32; 4],
-    // X/Y strides, traversal flags, current/next averaging bits.
+    // X/Y strides, traversal and hidden-wall flags, current/next averaging bits.
     geometry: [u32; 4],
     outgoing_scale: [f32; 2],
     outgoing_range: [f32; 2],

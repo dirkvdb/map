@@ -744,6 +744,25 @@ fn gpu_extrusion_zero_height_matches_flat_with_masked_endpoints_and_blends() -> 
 
 #[test]
 #[ignore = "requires a native graphics device"]
+fn gpu_extrusion_wall_culling_matches_full_mesh_at_oblique_angles() -> Result<()> {
+    let (device, queue) = device()?;
+    let pipeline = height_pipeline(&device, &queue);
+    for azimuth in 0..4 {
+        let mut matrix = rotated_height_matrix(azimuth);
+        matrix[2][0] = 0.5;
+        matrix[2][3] = -0.1;
+        let mut data = DrawUniform { matrix, ..height_uniform() };
+        let full = render_heights(&device, &queue, &pipeline, data, [255.0; 2])?;
+        data.geometry = geometry::projected_plan(&parameters(0.0), &matrix, data.extrusion);
+        assert_eq!((data.geometry[2] >> 3).count_ones(), 2);
+        let culled = render_heights(&device, &queue, &pipeline, data, [255.0; 2])?;
+        assert_eq!(culled, full, "azimuth {azimuth}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a native graphics device"]
 fn gpu_extrusion_lighting_preserves_top_colors_and_shades_walls_at_four_azimuths() -> Result<()> {
     let (device, queue) = device()?;
     let pipeline = height_pipeline(&device, &queue);

@@ -35,13 +35,19 @@ fn extruded_vertex(@builtin(vertex_index) ix: u32, @builtin(instance_index) inst
     }
     if (draw.geometry.z & 1u) != 0u { cell.x = cells.x - 1u - cell.x; }
     if (draw.geometry.z & 2u) != 0u { cell.y = cells.y - 1u - cell.y; }
+    let sample = cell_sample(cell, stride, grid);
+    var out: Vertex;
+    // A transparent column cannot contribute color or depth. Collapse it before
+    // sampling its neighbors or projecting any of its corners.
+    if sample.color.a <= 0.0 {
+        out.position = vec4(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
     let start = vec2<f32>(cell * stride);
     let end = vec2<f32>(min((cell + vec2(1u)) * stride, grid));
     let size = vec2<f32>(grid);
     // Bits 0/1 choose x/y; bit 2 chooses ground (0) or sampled height (1).
     let local = vec3(f32(ix & 1u), f32((ix >> 1u) & 1u), f32((ix >> 2u) & 1u));
-    let sample = cell_sample(cell, stride, grid);
-    var out: Vertex;
     let uv = mix(start, end, local.xy) / size;
     var height = sample.height;
     if ix < 4u {
@@ -61,9 +67,6 @@ fn extruded_vertex(@builtin(vertex_index) ix: u32, @builtin(instance_index) inst
     out.horizon = globe_horizon(uv, height);
     out.color = sample.color;
     out.local_position = local;
-    if sample.color.a <= 0.0 {
-        out.position = vec4(2.0, 2.0, 2.0, 1.0);
-    }
     return out;
 }
 

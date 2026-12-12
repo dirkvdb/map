@@ -32,6 +32,19 @@ fn tile(x: i64, y: i32) -> VisibleTile {
 }
 
 #[test]
+fn perspective_keeps_both_walls_when_facing_changes_inside_tile() {
+    let mut projection = matrix([1.0, -1.0]);
+    projection[2] = [0.0, 0.5, 0.0, -0.1];
+    projection[3][0] = -0.5;
+    // The camera is centered on X, so columns on opposite sides show opposite walls.
+    assert_eq!(hidden_walls(&projection), 1);
+    let mut globe = parameters();
+    globe.globe = true;
+    globe.projection_transition = 0.5;
+    assert_eq!(projected_plan(&globe, &projection, EXTRUSION)[2], 0);
+}
+
+#[test]
 fn extrusion_averaging_combines_four_cells_without_changing_traversal_or_lod() {
     let near = [1, 1, 7, 0];
     let far = [8, 4, 5, 0];

@@ -2,6 +2,8 @@
 
 use std::cmp::Ordering;
 
+use mln_rs::glam::DVec3;
+
 use crate::raster_layer::RasterFrame;
 use crate::raster_tiles::VisibleTile;
 
@@ -9,13 +11,39 @@ const CLIP_EPSILON: f64 = 1e-6;
 const MAX_STRIDE: u32 = 16;
 const TARGET_PIXELS: f64 = 0.5;
 
-/// Curved globe cells cannot use the affine Mercator LOD or traversal estimate.
-/// Keep their source detail; optional averaging is applied independently.
+/// Mercator uses bits 0–2 for traversal and bits 3–6 for back-facing walls.
+/// Curved globe cells need full detail and all walls, including during transitions.
 pub fn projected_plan(parameters: &RasterFrame, matrix: &[[f32; 4]; 4], extrusion: [f32; 4]) -> [u32; 4] {
     if parameters.globe && parameters.projection_transition > 0.0 {
         return [1, 1, 0, 0];
     }
-    plan(matrix, [parameters.width, parameters.height], extrusion)
+    let mut geometry = plan(matrix, [parameters.width, parameters.height], extrusion);
+    if extrusion[3] > 0.0 {
+        geometry[2] |= hidden_walls(matrix) << 3;
+    }
+    geometry
+}
+
+/// In homogeneous XYW, the signed area of a vertical wall is proportional
+/// to det(horizontal edge, up, position). It varies linearly across the tile.
+/// Only omit a wall if it is back-facing at both ends; keep edge-on cases.
+fn hidden_walls(matrix: &[[f32; 4]; 4]) -> u32 {
+    let [x, y, up, origin] = matrix.map(|[x, y, _, w]| DVec3::new(x.into(), y.into(), w.into()));
+    let facing = |edge: DVec3, across: DVec3, positive, negative| {
+        let normal = edge.cross(up);
+        let a = normal.dot(origin);
+        let b = normal.dot(origin + across);
+        let tolerance = 1e-6 * normal.length() * (origin.length() + across.length());
+        if a > tolerance && b > tolerance {
+            positive
+        } else if a < -tolerance && b < -tolerance {
+            negative
+        } else {
+            0
+        }
+    };
+    // Clockwise faces survive. Bits follow the index buffer: north, east, south, west.
+    facing(x, y, 1, 4) | facing(y, x, 2, 8)
 }
 
 /// Plan `[stride_x, stride_y, order_flags, 0]` for a column-major tile matrix.
