@@ -378,6 +378,8 @@ fn uniform() -> DrawUniform {
         previous_range: [0.0, 255.0],
         scale_offset: [1.0, 0.0],
         previous_scale_offset: [1.0, 0.0],
+        diff: [0.0; 4],
+        previous_diff: [0.0; 4],
         opacity: 1.0,
         blend: 1.0,
         tile_size: 64.0,
@@ -571,7 +573,17 @@ fn render_heights(device: &wgpu::Device, queue: &wgpu::Queue, pipeline: &RasterP
 
 fn render_tiles(device: &wgpu::Device, queue: &wgpu::Queue, pipeline: &RasterPipeline, data: DrawUniform, tiles: [NumericTile; 2]) -> Result<image::RgbaImage> {
     let textures = tiles.map(|tile| upload_tile(device, queue, tile));
-    let draw = pipeline.draw_tile(device, (None, None), Some(&textures[0]), Some(&textures[1]));
+    render_textures(device, queue, pipeline, data, textures.each_ref())
+}
+
+fn render_textures(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipeline: &RasterPipeline,
+    data: DrawUniform,
+    textures: [&TileTexture; 2],
+) -> Result<image::RgbaImage> {
+    let draw = pipeline.draw_tile(device, (None, None), Some(textures[0]), Some(textures[1]));
     queue.write_buffer(&draw.uniform, 0, bytemuck::bytes_of(&data));
     paint_depth(device, queue, |pass| {
         pass.set_pipeline(if data.extrusion[3] > 0.0 {
@@ -1178,5 +1190,38 @@ fn gpu_extrusion_averaging_flags_leave_flat_nearest_samples_unchanged() -> Resul
         data.geometry[3] = flags;
         assert_eq!(render_tiles(&device, &queue, &pipeline, data, tiles())?, reference, "flags={flags}");
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a native graphics device"]
+fn gpu_diff_scales_before_subtracting_and_excludes_unpaired_pixels() -> Result<()> {
+    let (device, queue) = device()?;
+    let pipeline = height_pipeline(&device, &queue);
+    let pair = upload_diff(
+        &device,
+        &queue,
+        sample_tile([2; 2], &[10.0, f32::NAN, 90.0, 40.0]),
+        sample_tile([2; 2], &[10.0, 90.0, f32::NAN, 10.0]),
+    );
+    assert_eq!(pair.bytes, 32);
+    // (2a + 5) - (3b + 15) gives -20 and 40, averaging to 10.
+    let mut data = DrawUniform {
+        range: [-100.0, 155.0],
+        scale_offset: [2.0, 5.0],
+        diff: [3.0, 15.0, 1.0, 0.0],
+        ..uniform()
+    };
+    for height in [0.0, 1.0] {
+        data.extrusion[3] = height;
+        let image = render_textures(&device, &queue, &pipeline, data, [&pair, &pipeline.empty])?;
+        assert_eq!(image.get_pixel(16, 16).0, [80, 80, 80, 255]);
+        assert_eq!(image.get_pixel(48, 48).0, [140, 140, 140, 255]);
+        assert_eq!(image.get_pixel(16, 48).0, [0; 4]);
+        assert_eq!(image.get_pixel(48, 16).0, [0; 4]);
+    }
+    data.geometry = [2, 2, 0, 2];
+    let averaged = render_textures(&device, &queue, &pipeline, data, [&pair, &pipeline.empty])?;
+    assert_eq!(averaged.get_pixel(16, 16).0, [110, 110, 110, 255]);
     Ok(())
 }

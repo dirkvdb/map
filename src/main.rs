@@ -42,12 +42,12 @@ gpui_kit::actions!(app, [Quit]);
 // names start with an allowed crate name (notably geo_types, geojson and geos).
 const DEFAULT_LOG_FILTER: &str = "off,map=info,geo=info,inf=warn,tiler=warn,mln_=warn,geo_types=off,geojson=off,geos=off";
 
-fn main() {
+fn main() -> anyhow::Result<()> {
     logging_builder()
         .parse_env(env_logger::Env::default().default_filter_or(DEFAULT_LOG_FILTER))
         .init();
 
-    let paths = command_line_paths(std::env::args_os().skip(1).map(PathBuf::from));
+    let startup = startup_input(std::env::args_os().skip(1).map(PathBuf::from))?;
 
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
@@ -58,8 +58,9 @@ fn main() {
         }
         appearance::init(cx);
 
-        create_main_window(paths, cx);
+        create_main_window(startup, cx);
     });
+    Ok(())
 }
 
 fn logging_builder() -> env_logger::Builder {
@@ -75,6 +76,25 @@ fn init_actions(cx: &mut App) -> anyhow::Result<()> {
     cx.bind_keys([shortcuts::key_binding("secondary-q", Quit, None, cx)?]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     Ok(())
+}
+
+enum StartupInput {
+    Paths(Vec<PathBuf>),
+    Diff(Vec<std::sync::Arc<raster_source::RasterSource>>),
+}
+
+fn startup_input(args: impl IntoIterator<Item = PathBuf>) -> anyhow::Result<StartupInput> {
+    let mut args = args.into_iter().peekable();
+    if !args.peek().is_some_and(|arg| arg.as_os_str() == "diff") {
+        return Ok(StartupInput::Paths(command_line_paths(args)));
+    }
+    args.next();
+    let (Some(first), Some(second), None) = (args.next(), args.next(), args.next()) else {
+        anyhow::bail!("Usage: map diff FIRST SECOND");
+    };
+    let source =
+        raster_source::RasterSource::open_diff(&first, &second).with_context(|| format!("Could not compute {} minus {}", first.display(), second.display()))?;
+    Ok(StartupInput::Diff(source))
 }
 
 fn command_line_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
@@ -121,7 +141,7 @@ fn is_source_dataset(path: &Path) -> bool {
         || dataset.layers().any(|layer| layer.defn().geom_fields().next().is_some())
 }
 
-fn create_main_window(paths: Vec<PathBuf>, cx: &mut App) {
+fn create_main_window(startup: StartupInput, cx: &mut App) {
     let window_bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(window_bounds)),
@@ -135,7 +155,7 @@ fn create_main_window(paths: Vec<PathBuf>, cx: &mut App) {
         window.set_window_title("Map");
         cx.new(|cx| {
             let view = map_view::MapView::new(window, cx);
-            view.open_paths(paths, cx);
+            view.open_startup(startup, window, cx);
             view
         })
     });
@@ -169,7 +189,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diff_requires_exactly_two_operands_before_opening_files() {
+        for args in ["diff", "diff a", "diff a b c", "diff a b c d"] {
+            let error = startup_input(args.split_whitespace().map(PathBuf::from)).err().unwrap();
+            assert_eq!(error.to_string(), "Usage: map diff FIRST SECOND");
+        }
+    }
 
+    #[test]
+    fn only_a_leading_literal_diff_is_a_command() {
+        let paths = ["./diff", "diff", "second.tif"].map(PathBuf::from);
+        assert!(matches!(startup_input(paths.clone()), Ok(StartupInput::Paths(files)) if files == paths));
+    }
+
+    #[test]
+    fn diff_steps_through_multiband_inputs_with_a_fixed_reference() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let single = directory.path().join("single.tif");
+        let multi = directory.path().join("multi.tif");
+        crate::raster_source::test_support::write_raster(&single, 4326, 1)?;
+        crate::raster_source::test_support::write_raster(&multi, 4326, 2)?;
+        for (first, second) in [(&single, &multi), (&multi, &single)] {
+            let StartupInput::Diff(bands) = startup_input([PathBuf::from("diff"), first.clone(), second.clone()])? else {
+                panic!("expected a diff dataset");
+            };
+            assert_eq!(bands.len(), 2);
+            assert_ne!(bands[0].metadata().id, bands[1].metadata().id);
+            assert_eq!(bands[1].metadata().band_nr, Some(if first == &multi { 2 } else { 1 }));
+            assert_eq!(bands[1].diff.as_ref().unwrap().metadata().band_nr, Some(if second == &multi { 2 } else { 1 }));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn command_line_directories_add_supported_files_in_sorted_order_without_recursing() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let raster = directory.path().join("a-raster.TIF");

@@ -88,6 +88,9 @@ struct DrawUniform {
     previous_range: [f32; 2],
     scale_offset: [f32; 2],
     previous_scale_offset: [f32; 2],
+    // Second input scale, offset, enabled, padding for each fade endpoint.
+    diff: [f32; 4],
+    previous_diff: [f32; 4],
     opacity: f32,
     blend: f32,
     tile_size: f32,
@@ -102,6 +105,7 @@ struct DrawUniform {
 
 pub(crate) struct TileTexture {
     values: wgpu::TextureView,
+    diff: Option<wgpu::TextureView>,
     bytes: usize,
     size: [u32; 2],
 }
@@ -226,7 +230,8 @@ impl RasterLayer {
         let dpi = source
             .as_ref()
             .map_or(1, |source| if source.metadata().supports_dpi_ratio { dpi.clamp(1, 4) } else { 1 });
-        let changed = self.source.as_ref().map(|s| s.metadata().id) != source.as_ref().map(|s| s.metadata().id) || dpi != self.dpi;
+        let key = |s: &RasterSource| (s.metadata().id, s.diff.as_ref().map(|other| other.metadata().id));
+        let changed = self.source.as_deref().map(key) != source.as_deref().map(key) || dpi != self.dpi;
         self.opacity = opacity;
         if changed && source.is_some() && self.fade_started.is_some() && !self.reduce_motion {
             // Two slots are enough: finish the visible fade before recycling
@@ -639,6 +644,8 @@ impl RasterLayer {
                 previous_range: [previous_range.0, previous_range.1],
                 scale_offset,
                 previous_scale_offset,
+                diff: diff_uniform(source),
+                previous_diff: diff_uniform(previous_source),
                 opacity,
                 blend,
                 tile_size: (512.0 * parameters.zoom.exp2() / f64::from(1_u32 << tile.z)) as f32,
@@ -735,6 +742,8 @@ impl RasterPipeline {
                 texture_binding(2, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_binding(3, wgpu::TextureSampleType::Uint),
                 texture_binding(4, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_binding(5, wgpu::TextureSampleType::Uint),
+                texture_binding(6, wgpu::TextureSampleType::Uint),
             ],
         });
         let pipeline = create_pipeline(device, formats, &layout, "fragment");
@@ -796,10 +805,25 @@ impl RasterPipeline {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&self.palette_views[1]),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(tile.diff.as_ref().unwrap_or(&self.empty.values)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(previous.diff.as_ref().unwrap_or(&self.empty.values)),
+                },
             ],
         });
         DrawTile { sampled, uniform, bindings }
     }
+}
+
+fn diff_uniform(source: &RasterSource) -> [f32; 4] {
+    source.diff.as_ref().map_or([0.0; 4], |other| {
+        let scale = other.scale();
+        [scale.scale as f32, scale.offset as f32, 1.0, 0.0]
+    })
 }
 
 fn palette_key(source: &RasterSource) -> (ColorMapPreset, ColorMapDirection) {
@@ -828,7 +852,7 @@ fn create_pipeline(device: &wgpu::Device, formats: RasterPipelineFormats, layout
             format!(
                 "{}\n{}\n{}",
                 include_str!("raster_projection.wgsl"),
-                include_str!("raster_sample.wgsl"),
+                concat!(include_str!("raster_sample.wgsl"), "\n", include_str!("raster_diff.wgsl")),
                 entry_points
             )
             .into(),
@@ -927,10 +951,19 @@ pub(crate) fn upload_tile(device: &wgpu::Device, queue: &wgpu::Queue, data: Nume
     let values = create_texture(device, data.width, data.height, wgpu::TextureFormat::R32Uint);
     write_texture(queue, &values, bytemuck::cast_slice(&data.values), data.width, data.height, 4);
     TileTexture {
+        diff: None,
         values: values.create_view(&Default::default()),
         bytes: std::mem::size_of_val(data.values.as_slice()),
         size: [data.width, data.height],
     }
+}
+
+pub(crate) fn upload_diff(device: &wgpu::Device, queue: &wgpu::Queue, first: NumericTile, second: NumericTile) -> TileTexture {
+    let mut tile = upload_tile(device, queue, first);
+    let other = upload_tile(device, queue, second);
+    tile.bytes += other.bytes;
+    tile.diff = Some(other.values);
+    tile
 }
 
 fn effective_height(source: &RasterSource) -> f32 {

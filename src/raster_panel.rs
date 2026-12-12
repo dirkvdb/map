@@ -30,7 +30,10 @@ use crate::raster_playback::{PlaybackFrame, PlaybackRequest, PlaybackStyle};
 use crate::raster_source::{DEFAULT_EXTRUSION_HEIGHT, RasterSource};
 use crate::vector_source::{VectorLoadProgress, VectorSource};
 
-gpui_kit::actions!(raster, [OpenDataset, FitRaster, ClearRasters, ToggleRasterControls]);
+gpui_kit::actions!(raster, [OpenDataset, RasterDiff, FitRaster, ClearRasters, ToggleRasterControls]);
+
+#[path = "raster_diff_dialog.rs"]
+mod diff_dialog;
 
 #[path = "raster_projection_prompt.rs"]
 mod projection_prompt;
@@ -204,6 +207,7 @@ impl LoadProgress {
 
 struct RasterDataset {
     path: PathBuf,
+    subtract: Option<PathBuf>,
     bands: Vec<tiler::LayerId>,
     selected: tiler::LayerId,
     parameters: Vec<BandChoice>,
@@ -216,7 +220,11 @@ impl RasterDataset {
     }
 
     fn title(&self) -> SharedString {
-        self.path.file_name().unwrap_or(self.path.as_os_str()).to_string_lossy().into_owned().into()
+        let first = self.path.file_name().unwrap_or(self.path.as_os_str()).to_string_lossy();
+        match &self.subtract {
+            Some(path) => format!("{first} − {}", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()).into(),
+            None => first.into_owned().into(),
+        }
     }
 }
 
@@ -229,6 +237,27 @@ struct LoadedDatasets {
     vectors: Vec<Arc<VectorSource>>,
     errors: Vec<String>,
     selected: Option<SelectionId>,
+}
+
+impl LoadedDatasets {
+    fn diff(sources: Vec<Arc<RasterSource>>) -> Self {
+        let source = &sources[0];
+        let id = source.metadata().id;
+        let dataset = RasterDataset {
+            path: source.metadata().path.clone(),
+            subtract: source.diff.as_ref().map(|other| other.metadata().path.clone()),
+            bands: sources.iter().map(|band| band.metadata().id).collect(),
+            selected: id,
+            parameters: Vec::new(),
+            playback: None,
+        };
+        Self {
+            selected: Some(dataset.id()),
+            raster_datasets: vec![dataset],
+            sources,
+            ..Default::default()
+        }
+    }
 }
 
 struct DatasetRequest {
@@ -640,7 +669,11 @@ impl RasterPanel {
 
     fn install_rasters(&mut self, sources: Vec<Arc<RasterSource>>, datasets: Vec<RasterDataset>) {
         for dataset in datasets {
-            let Some(ix) = self.raster_datasets.iter().position(|current| current.path == dataset.path) else {
+            let Some(ix) = self
+                .raster_datasets
+                .iter()
+                .position(|current| current.path == dataset.path && current.subtract == dataset.subtract)
+            else {
                 self.raster_datasets.push(dataset);
                 continue;
             };
@@ -713,6 +746,12 @@ impl RasterPanel {
     pub(crate) fn open_recent_files(&self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.loading {
             crate::recent_files_picker::open(self.recent_files.paths(), cx.weak_entity(), window, cx);
+        }
+    }
+
+    pub fn prompt_diff(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.loading && !window.has_active_dialog(cx) {
+            diff_dialog::open(cx.weak_entity(), window, cx);
         }
     }
 
@@ -809,6 +848,17 @@ impl RasterPanel {
         self.load_task = None;
         self.loading = false;
         self.load_progress = None;
+        self.install_datasets(loaded, started, window, cx);
+    }
+
+    pub(crate) fn install_diff(&mut self, sources: Vec<Arc<RasterSource>>, window: &mut Window, cx: &mut Context<Self>) {
+        self.projection_prompts = ProjectionPrompts::default();
+        let loaded = LoadedDatasets::diff(sources);
+        self.install_datasets(loaded, Instant::now(), window, cx);
+    }
+
+    fn install_datasets(&mut self, loaded: LoadedDatasets, started: Instant, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.load_generation;
         let installed = Instant::now();
         for request in &loaded.opened_paths {
             if let Err(error) = self.recent_files.record(&request.path, request.epsg) {
@@ -2059,6 +2109,7 @@ fn load_raster_path(path: &std::path::Path, epsg: Option<u32>, loaded: &mut Load
                 let parameters = netcdf_parameter_choices(path, &opened);
                 let playback = if parameters.is_empty() { PlaybackRequest::for_dataset(&opened) } else { None };
                 loaded.raster_datasets.push(RasterDataset {
+                    subtract: None,
                     path: path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
                     bands: opened.iter().map(|source| source.metadata().id).collect(),
                     selected: first.metadata().id,

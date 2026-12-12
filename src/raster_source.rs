@@ -35,6 +35,7 @@ impl std::error::Error for MissingProjection {}
 /// not this snapshot's ID, so styling never invalidates the data.
 pub struct RasterSource {
     id: u64,
+    pub(crate) diff: Option<Arc<RasterSource>>,
     metadata: Arc<LayerMetadata>,
     source_files: Option<Arc<tempfile::TempDir>>,
     unscaling_enabled: bool,
@@ -64,6 +65,45 @@ impl RasterSource {
         Self::open_with_epsg(path, None)
     }
 
+    pub(crate) fn open_diff(first: &Path, second: &Path) -> Result<Vec<Arc<Self>>> {
+        let first = Self::open(first)?;
+        let second = Self::open(second)?;
+        ensure!(first.iter().chain(&second).all(|band| band.is_numeric()), "Raster diff requires numeric bands.");
+        ensure!(
+            first.len() == second.len() || first.len() == 1 || second.len() == 1,
+            "The rasters have {} and {} bands. Choose matching band counts or a single-band reference.",
+            first.len(),
+            second.len()
+        );
+        first
+            .iter()
+            .cycle()
+            .zip(second.iter().cycle())
+            .take(first.len().max(second.len()))
+            .map(|(left, right)| Self::diff_band(left, right, first.len() == 1 && second.len() > 1))
+            .collect()
+    }
+
+    fn diff_band(first: &Self, second: &Arc<Self>, fixed_first: bool) -> Result<Arc<Self>> {
+        let mut metadata = first.metadata.clone();
+        if fixed_first {
+            // Selection and cursor caches need a unique key per pair, but tile reads still use band 1.
+            let metadata = Arc::make_mut(&mut metadata);
+            metadata.id = second.metadata.id;
+            metadata.description.clone_from(&second.metadata.description);
+        }
+        let range = difference_range(first.range(), second.range());
+        Self::styled(
+            (metadata, Some(second.clone())),
+            first.source_files.clone(),
+            ColorMapPreset::RdBu,
+            ColorMapDirection::Regular,
+            range,
+            first.unscaling_enabled,
+            (true, false, DEFAULT_EXTRUSION_HEIGHT, false),
+        )
+    }
+
     /// Supplies a source CRS only where the raster has none, without modifying the file.
     pub(crate) fn open_with_epsg(path: &Path, epsg: Option<u32>) -> Result<Vec<Arc<Self>>> {
         let started = std::time::Instant::now();
@@ -91,7 +131,7 @@ impl RasterSource {
         let unscaling_enabled = metadata.scale.is_some();
         let range = scaled_range(&metadata, metadata.scale.unwrap_or_default());
         Self::styled(
-            Arc::new(metadata),
+            (Arc::new(metadata), None),
             source_files,
             ColorMapPreset::Turbo,
             ColorMapDirection::Regular,
@@ -102,7 +142,7 @@ impl RasterSource {
     }
 
     fn styled(
-        metadata: Arc<LayerMetadata>,
+        (metadata, diff): (Arc<LayerMetadata>, Option<Arc<Self>>),
         source_files: Option<Arc<tempfile::TempDir>>,
         palette: ColorMapPreset,
         color_map_direction: ColorMapDirection,
@@ -116,6 +156,7 @@ impl RasterSource {
         Ok(Arc::new(Self {
             id: NEXT_STYLE_ID.fetch_add(1, Ordering::Relaxed),
             metadata,
+            diff,
             source_files,
             unscaling_enabled,
             clamp_colors: display.0,
@@ -133,7 +174,7 @@ impl RasterSource {
 
     pub fn restyled(&self, palette: ColorMapPreset, range: (f32, f32)) -> Result<Arc<Self>> {
         Self::styled(
-            self.metadata.clone(),
+            (self.metadata.clone(), self.diff.clone()),
             self.source_files.clone(),
             palette,
             self.color_map_direction,
@@ -146,7 +187,7 @@ impl RasterSource {
     /// Reverses palette sampling without reloading data or changing its cache identity.
     pub fn with_color_map_direction(&self, direction: ColorMapDirection) -> Result<Arc<Self>> {
         Self::styled(
-            self.metadata.clone(),
+            (self.metadata.clone(), self.diff.clone()),
             self.source_files.clone(),
             self.palette,
             direction,
@@ -164,7 +205,7 @@ impl RasterSource {
     /// Changes out-of-range rendering without reloading numeric data.
     pub fn with_clamp_colors(&self, enabled: bool) -> Result<Arc<Self>> {
         Self::styled(
-            self.metadata.clone(),
+            (self.metadata.clone(), self.diff.clone()),
             self.source_files.clone(),
             self.palette,
             self.color_map_direction,
@@ -188,7 +229,7 @@ impl RasterSource {
     /// Creates an immutable style snapshot without invalidating numeric tiles.
     pub fn with_extrusion(&self, enabled: bool, height: f32) -> Result<Arc<Self>> {
         Self::styled(
-            self.metadata.clone(),
+            (self.metadata.clone(), self.diff.clone()),
             self.source_files.clone(),
             self.palette,
             self.color_map_direction,
@@ -208,7 +249,7 @@ impl RasterSource {
     #[cfg(test)]
     pub fn with_extrusion_averaging(&self, enabled: bool) -> Result<Arc<Self>> {
         Self::styled(
-            self.metadata.clone(),
+            (self.metadata.clone(), self.diff.clone()),
             self.source_files.clone(),
             self.palette,
             self.color_map_direction,
@@ -220,7 +261,7 @@ impl RasterSource {
 
     /// Whether GDAL declares scale or offset, including explicit identity values.
     pub fn has_scale_metadata(&self) -> bool {
-        self.metadata.scale.is_some()
+        self.diff.is_none() && self.metadata.scale.is_some()
     }
 
     pub fn unscaling_enabled(&self) -> bool {
@@ -251,7 +292,7 @@ impl RasterSource {
             self.converted_range(target)
         };
         Self::styled(
-            self.metadata.clone(),
+            (self.metadata.clone(), self.diff.clone()),
             self.source_files.clone(),
             self.palette,
             self.color_map_direction,
@@ -304,7 +345,8 @@ impl RasterSource {
 
     /// Derives display bounds from retained statistics without rebuilding a style.
     pub fn data_range_with_scale(&self, scale: RasterScale) -> (f32, f32) {
-        scaled_range(&self.metadata, scale)
+        let first = scaled_range(&self.metadata, scale);
+        self.diff.as_ref().map_or(first, |other| difference_range(first, other.range()))
     }
     pub fn palette(&self) -> ColorMapPreset {
         self.palette
@@ -1111,6 +1153,12 @@ fn scaled_range(metadata: &LayerMetadata, RasterScale { scale, offset }: RasterS
     let first = (f64::from(metadata.min_value) * scale + offset) as f32;
     let last = (f64::from(metadata.max_value) * scale + offset) as f32;
     display_range(first.min(last), first.max(last))
+}
+
+// Use conservative extrema without scanning the rasters, keeping zero at the palette midpoint.
+fn difference_range(first: (f32, f32), second: (f32, f32)) -> (f32, f32) {
+    let bound = (first.0 - second.1).abs().max((first.1 - second.0).abs());
+    (-bound, bound)
 }
 
 fn valid_range((min, max): (f32, f32)) -> bool {

@@ -4,6 +4,8 @@ A GPUI desktop geospatial viewer with a vector basemap rendered by `mln-rs` (Map
 
 - Open raster or vector files as command-line arguments, with the file picker, or by dropping them onto the map; press `?` for keyboard shortcuts.
 - Command-line arguments can also be directories, mixed with files. Each directory adds its supported raster and vector files in filename order as selectable source datasets. Subdirectories, unsupported files, and sidecars are skipped; directory scanning is non-recursive.
+- **File → Raster diff…** lets you type, browse for, or drop two rasters. Drop a file on either field or both files together. Choose **Compare** to display the first raster minus the second.
+- `map diff FIRST SECOND` opens one layer showing `FIRST - SECOND` at each pixel. Use the band slider or previous/next buttons to compare matching bands without playback. A single-band input stays fixed while you step through the other raster. Two multiband inputs must have equal band counts. Directory arguments are not expanded in this mode. To open a file or directory named `diff` normally, use `./diff`.
 
 # Development
 - Test: `devenv shell -- cargo test --locked` (debug) and `devenv shell -- just test` (release-mode Nextest, also used by CI).
@@ -17,6 +19,7 @@ Run these commands from the repository root inside the development shell.
 ```sh
 cargo build --locked --release
 cargo run --locked --release --bin map -- path/to/data.tif
+cargo run --locked --release --bin map -- diff after.tif before.tif
 ```
 
 The development shell includes the host `sqlite3` executable needed if `proj-sys` builds its bundled PROJ 9.9. Use the checked-in lockfile and upgrade `gpui-kit`, `gpui-fps`, and the GPUI Fast fork together: the releases share exact GPUI Pre support-crate versions.

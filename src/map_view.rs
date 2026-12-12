@@ -23,7 +23,7 @@ use crate::feature_info::FeatureInfo;
 use crate::map_camera::MapCamera;
 use crate::map_renderer::{BasemapStyle, FrameOutput, MapFrame, MapRenderer, MapRequest, MapSource, Viewport};
 use crate::pixel_info::PixelInfo;
-use crate::raster_panel::{ClearRasters, FitRaster, OpenDataset, RasterPanel, ToggleRasterControls};
+use crate::raster_panel::{ClearRasters, FitRaster, OpenDataset, RasterDiff, RasterPanel, ToggleRasterControls};
 use crate::raster_playback::{PlaybackFrame, PlaybackRequest, PlaybackStyle};
 use crate::raster_source::RasterSource;
 use crate::shortcuts::key_binding;
@@ -332,6 +332,13 @@ impl MapView {
                 .camera
                 .intersects_bounds(bounds, f64::from(viewport.width.get()), f64::from(viewport.height.get()))
         })
+    }
+
+    pub(crate) fn open_startup(&self, startup: crate::StartupInput, window: &mut Window, cx: &mut Context<Self>) {
+        match startup {
+            crate::StartupInput::Paths(paths) => self.open_paths(paths, cx),
+            crate::StartupInput::Diff(sources) => self.raster_panel.update(cx, |panel, cx| panel.install_diff(sources, window, cx)),
+        }
     }
 
     pub fn open_paths(&self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -869,7 +876,11 @@ impl MapView {
         });
     }
 
-    fn drop_files(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
+    fn drop_files(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt;
+        if window.has_active_dialog(cx) {
+            return;
+        }
         log::info!(target: "map::vector_load", "stage=file-drop paths={:?}", paths.0);
         self.open_paths(paths.0.to_vec(), cx);
     }
@@ -999,6 +1010,7 @@ impl MapView {
                 menu.submenu("File", window, cx, move |menu, _, _| {
                     menu.menu("Open Dataset…", Box::new(OpenDataset))
                         .menu("Open Recent File…", Box::new(crate::recent_files_picker::OpenRecentFiles))
+                        .menu("Raster diff…", Box::new(RasterDiff))
                         .menu_with_disabled("Clear Datasets", Box::new(ClearRasters), !has_dataset)
                         .menu("Dataset Properties…", Box::new(crate::dataset_properties::OpenDatasetProperties))
                 })
@@ -1221,6 +1233,7 @@ impl Render for MapView {
                 let properties = view.raster_panel.read(cx).properties();
                 properties.open(view.preview_renderer(), window, cx);
             }))
+            .on_action(cx.listener(|view, _: &RasterDiff, window, cx| view.raster_panel.update(cx, |panel, cx| panel.prompt_diff(window, cx))))
             .on_action(cx.listener(|view, _: &OpenDataset, _, cx| view.raster_panel.update(cx, |panel, cx| panel.prompt(cx))))
             .on_action(cx.listener(|view, _: &crate::recent_files_picker::OpenRecentFiles, window, cx| {
                 view.coast = None;
@@ -1444,8 +1457,8 @@ mod tests {
             .await;
         cx.update_window(handle.into(), |_, window, cx| {
             let mut submenu = window.within("submenu");
-            assert_eq!(submenu.find(3usize).label(), Some("Dataset Properties…"));
-            submenu.click(3usize, cx);
+            assert_eq!(submenu.find(4usize).label(), Some("Dataset Properties…"));
+            submenu.click(4usize, cx);
         })
         .unwrap();
         cx.wait_for(handle.into(), Duration::from_secs(1), |window, _| {
@@ -1735,6 +1748,168 @@ mod tests {
                 view.update(cx, |map, cx| check_basemap_frame_identity(map, expected, camera, window, cx));
             })
             .unwrap();
+        }
+    }
+
+    fn drop_rasters(window: &mut Window, cx: &mut App, field: &'static str, paths: Vec<PathBuf>) {
+        use gpui_kit::{FileDropEvent, PlatformInput};
+        window.render_frame(cx);
+        let position = window.find(field).bounds().center();
+        let paths = ExternalPaths(paths.into());
+        for event in [FileDropEvent::Entered { position, paths }, FileDropEvent::Submit { position }] {
+            window.dispatch_event(PlatformInput::FileDrop(event), cx);
+            window.render_frame(cx);
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn file_menu_raster_diff_browses_drops_and_preserves_selection_on_cancel(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            init(cx).unwrap();
+            cx.set_reduce_motion(true);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("after.tif");
+        let second = dir.path().join("before.tif");
+        for path in [&first, &second] {
+            crate::raster_source::test_support::write_raster(path, 4326, 1).unwrap();
+        }
+        let (view, handle) = open_test_map(size(px(900.), px(760.)), cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("application-menu", cx);
+            window.within("popup-menu").hover(0usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(1), |window, _| window.try_find("submenu").is_some())
+            .await;
+        cx.update_window(handle.into(), |_, window, cx| {
+            let mut menu = window.within("submenu");
+            assert_eq!(menu.find(2usize).label(), Some("Raster diff…"));
+            menu.click(2usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("diff-first").focused(), Some(true));
+            window.click("browse-first", cx);
+        })
+        .unwrap();
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && !options.multiple && !options.directories);
+            Some(vec![first.clone()])
+        });
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            drop_rasters(window, cx, "diff-second", vec![second.clone()]);
+            window.click("diff-compare", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let selected = cx.update(|cx| view.read(cx).raster.clone().unwrap());
+        assert_eq!(selected.metadata().path, first);
+        assert_eq!(selected.diff.as_ref().unwrap().metadata().path, second);
+        cx.update_window(handle.into(), |_, window, cx| window.dispatch_action(Box::new(RasterDiff), cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            drop_rasters(window, cx, "diff-first", vec![second.clone(), first.clone()]);
+            assert_eq!(window.find("diff-first").value(), second.to_str());
+            assert_eq!(window.find("diff-second").value(), first.to_str());
+            window.click("diff-cancel", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!view.read(cx).raster_panel.read(cx).is_loading());
+            assert_eq!(view.read(cx).raster.as_ref().unwrap().id(), selected.id());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn raster_diff_keeps_paths_for_correction_after_invalid_input(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            init(cx).unwrap();
+            cx.set_reduce_motion(true);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("two.tif");
+        let second = dir.path().join("multi.tif");
+        crate::raster_source::test_support::write_raster(&first, 4326, 2).unwrap();
+        crate::raster_source::test_support::write_raster(&second, 4326, 3).unwrap();
+        let (view, handle) = open_test_map(size(px(900.), px(760.)), cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(RasterDiff), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("diff-compare", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("diff-error").is_some());
+            drop_rasters(window, cx, "diff-first", vec![first.clone(), second.clone()]);
+            window.click("diff-compare", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("diff-error").label().unwrap().contains("matching band counts"));
+            assert_eq!(window.find("diff-first").value(), first.to_str());
+            assert_eq!(window.find("diff-second").value(), second.to_str());
+            drop_rasters(window, cx, "diff-second", vec![first]);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert!(view.read(cx).raster.as_ref().unwrap().diff.is_some()));
+    }
+
+    #[gpui_kit::test]
+    fn diff_steps_both_bands_manually_without_playback(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("after.tif");
+        let second = directory.path().join("before.tif");
+        for path in [&first, &second] {
+            crate::raster_source::test_support::write_raster(path, 4326, 3).unwrap();
+        }
+        let startup = crate::startup_input([PathBuf::from("diff"), first, second]).unwrap();
+        let crate::StartupInput::Diff(source) = &startup else {
+            panic!("expected a diff source")
+        };
+        let expected = source[0].metadata().id;
+        let (view, handle) = open_test_map(size(px(900.), px(1100.)), cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |map, cx| map.open_startup(startup, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(view.read(cx).raster.as_ref().unwrap().metadata().id, expected));
+        for (button, band) in [("next-raster-band", 2), ("next-raster-band", 3), ("previous-raster-band", 2)] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("raster-playback-controls").is_none());
+                window.click(button, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let map = view.read(cx);
+                assert!(map.playback.is_none());
+                let active = map.raster.as_ref().unwrap();
+                assert_eq!(active.metadata().band_nr, Some(band));
+                assert_eq!(active.diff.as_ref().unwrap().metadata().band_nr, Some(band));
+            });
         }
     }
 
@@ -2882,6 +3057,50 @@ mod tests {
                 assert_eq!(window.find("pixel-info").label(), Some(text.as_str()));
             })
             .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn diff_hover_shows_both_values_above_coordinates_and_tracks_the_band(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.tif");
+        let second = dir.path().join("second.tif");
+        crate::raster_source::test_support::write_raster(&first, 4326, 1).unwrap();
+        crate::raster_source::test_support::write_raster(&second, 4326, 2).unwrap();
+        let startup = crate::startup_input([PathBuf::from("diff"), first, second]).unwrap();
+        let (view, handle) = open_test_map(size(px(1200.), px(1100.)), cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |map, cx| map.open_startup(startup, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        for difference in [0.0, -10.0] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.hover("map-surface", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert_pixel_info_bottom_left(window);
+                let coords = window.find("pixel-info");
+                assert_eq!(coords.label().unwrap().split_whitespace().count(), 4);
+                assert!(window.find("diff-info").bounds().bottom() < coords.bounds().top());
+                let value = |id: &'static str| window.find(id).label().unwrap().split_whitespace().last().unwrap().parse::<f64>().unwrap();
+                assert!((value("diff-raster-1") - 74.0).abs() <= 1.0);
+                assert_eq!(value("diff-raster-1") - value("diff-raster-2"), difference);
+                assert_eq!(value("diff-value"), difference);
+                window.hover("raster-layers-card", cx);
+                assert!(window.try_find("diff-info").is_none());
+                if difference == 0.0 {
+                    window.click("next-raster-band", cx);
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
         }
     }
 

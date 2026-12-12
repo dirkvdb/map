@@ -133,7 +133,7 @@ fn oracle_pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, near: 
         source: wgpu::ShaderSource::Wgsl(
             format!(
                 "{projection}\n{wrapper}\n{}\n{}\n{}",
-                include_str!("raster_sample.wgsl"),
+                concat!(include_str!("raster_sample.wgsl"), "\n", include_str!("raster_diff.wgsl")),
                 include_str!("raster_extrusion_sample.wgsl"),
                 include_str!("raster_extrusion.wgsl"),
             )

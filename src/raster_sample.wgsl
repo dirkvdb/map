@@ -6,6 +6,8 @@ struct Draw {
     previous_range: vec2<f32>,
     scale_offset: vec2<f32>,
     previous_scale_offset: vec2<f32>,
+    diff: vec4<f32>,
+    previous_diff: vec4<f32>,
     opacity: f32,
     blend: f32,
     tile_size: f32,
@@ -23,6 +25,9 @@ struct Draw {
 @group(0) @binding(3) var previous_values: texture_2d<u32>;
 @group(0) @binding(4) var previous_palette: texture_2d<f32>;
 
+@group(0) @binding(5) var diff_values: texture_2d<u32>;
+@group(0) @binding(6) var previous_diff_values: texture_2d<u32>;
+
 struct RasterSample {
     color: vec4<f32>,
     height: f32,
@@ -34,15 +39,10 @@ fn is_nodata(bits: u32) -> bool {
     return (bits & 0x7f800000u) == 0x7f800000u;
 }
 
-fn sample_at(values: texture_2d<u32>, palette: texture_2d<f32>, uv: vec2<f32>, range: vec2<f32>, scale_offset: vec2<f32>, clamp_colors: u32) -> RasterSample {
-    let size = vec2<i32>(textureDimensions(values));
-    let pixel = clamp(vec2<i32>(uv * vec2<f32>(size)), vec2(0), size - vec2(1));
-    let bits = textureLoad(values, pixel, 0).r;
-    if is_nodata(bits) {
-        return RasterSample(vec4(0.0), 0.0);
-    }
-    let value = bitcast<f32>(bits) * scale_offset.x + scale_offset.y;
-    return sample_color(value, palette, range, clamp_colors);
+fn sample_at(values: texture_2d<u32>, other: texture_2d<u32>, diff: vec4<f32>, palette: texture_2d<f32>, uv: vec2<f32>, range: vec2<f32>, scale_offset: vec2<f32>, clamp_colors: u32) -> RasterSample {
+    let bits = sample_bits(values, other, uv, scale_offset, diff);
+    if is_nodata(bits) { return RasterSample(vec4(0.0), 0.0); }
+    return sample_color(display_value(bitcast<f32>(bits), scale_offset, diff), palette, range, clamp_colors);
 }
 
 fn sample_color(value: f32, palette: texture_2d<f32>, range: vec2<f32>, clamp_colors: u32) -> RasterSample {
@@ -58,16 +58,16 @@ fn sample_color(value: f32, palette: texture_2d<f32>, range: vec2<f32>, clamp_co
 
 fn raster_sample(uv: vec2<f32>) -> RasterSample {
     if draw.blend <= 0.0 {
-        let previous = sample_at(previous_values, previous_palette,
+        let previous = sample_at(previous_values, previous_diff_values, draw.previous_diff, previous_palette,
             draw.previous_uv.xy + uv * draw.previous_uv.zw, draw.previous_range, draw.previous_scale_offset, draw.clamp_colors.y);
         return RasterSample(previous.color * draw.opacity, previous.height * draw.previous_extrusion_height);
     }
-    let current = sample_at(values, palette, draw.uv.xy + uv * draw.uv.zw,
+    let current = sample_at(values, diff_values, draw.diff, palette, draw.uv.xy + uv * draw.uv.zw,
         draw.range, draw.scale_offset, draw.clamp_colors.x);
     if draw.blend >= 1.0 {
         return RasterSample(current.color * draw.opacity, current.height * draw.extrusion.z);
     }
-    let previous = sample_at(previous_values, previous_palette,
+    let previous = sample_at(previous_values, previous_diff_values, draw.previous_diff, previous_palette,
         draw.previous_uv.xy + uv * draw.previous_uv.zw, draw.previous_range, draw.previous_scale_offset, draw.clamp_colors.y);
     return blend_samples(previous, current);
 }

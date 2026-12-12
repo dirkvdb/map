@@ -19,7 +19,7 @@ use geo::{
     crs::lat_lon_to_web_mercator,
 };
 
-use crate::raster_layer::{RasterFrame, TileTexture, upload_tile};
+use crate::raster_layer::{RasterFrame, TileTexture, upload_diff, upload_tile};
 use crate::raster_source::RasterSource;
 
 pub const MAX_PENDING_TILES: usize = 64;
@@ -81,6 +81,28 @@ impl TileWorkers {
     }
 }
 
+// Publish a pair atomically: missing coverage on either side is an empty tile.
+fn load_texture(job: &TileJob, generation: &AtomicU64, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Option<TileTexture>> {
+    let stale = || job.generation != generation.load(Ordering::Relaxed);
+    let Some(first) = job.source.numeric_tile(job.tile, job.dpi)? else {
+        return Ok(None);
+    };
+    if stale() {
+        return Ok(None);
+    }
+    let Some(other) = &job.source.diff else {
+        return Ok(Some(upload_tile(device, queue, first)));
+    };
+    let dpi = if other.metadata().supports_dpi_ratio { job.dpi } else { 1 };
+    let Some(second) = other.numeric_tile(job.tile, dpi)? else {
+        return Ok(None);
+    };
+    if stale() {
+        return Ok(None);
+    }
+    Ok(Some(upload_diff(device, queue, first, second)))
+}
+
 fn run_tile_worker(
     receiver: async_channel::Receiver<TileJob>,
     results: async_channel::Sender<TileResult>,
@@ -92,12 +114,7 @@ fn run_tile_worker(
         if job.generation != generation.load(Ordering::Relaxed) {
             continue;
         }
-        let data = job.source.numeric_tile(job.tile, job.dpi);
-        if job.generation != generation.load(Ordering::Relaxed) {
-            continue;
-        }
-        // Queue the upload before publishing the texture, outside the render state's mutex.
-        let texture = data.map(|data| data.map(|tile| upload_tile(device, queue, tile)));
+        let texture = load_texture(&job, &generation, device, queue);
         if job.generation != generation.load(Ordering::Relaxed) {
             continue;
         }

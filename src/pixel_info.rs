@@ -5,8 +5,10 @@ use std::time::Instant;
 use anyhow::Result;
 use geo::{AnyDenseArray, Coordinate, GeoReference, RasterScale, Tile, crs};
 use gpui_kit::component::ActiveTheme;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Task, TestSupportExt, Window, div,
+    AppContext, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Task, TestSupportExt, Window,
+    div,
 };
 use raster_tile::RasterTileIO;
 use tiler::{DynamicTileProvider, LayerId, LayerSourceType, TileFormat, TileRequest, WarpingTileProvider};
@@ -32,6 +34,7 @@ struct TileKey {
 }
 
 struct CachedTile {
+    other: Option<Box<CachedTile>>,
     key: TileKey,
     reference: GeoReference,
     data: Result<Option<AnyDenseArray>, String>,
@@ -59,7 +62,18 @@ impl CachedTile {
             .and_then(Option::as_ref)
             .map(|data| Self::tile_reference(key.tile, data))
             .unwrap_or_default();
-        Self { key, reference, data }
+        let other = source.diff.as_ref().map(|other| {
+            let dpi = if other.metadata().supports_dpi_ratio { key.dpi } else { 1 };
+            Box::new(Self::load(
+                other,
+                TileKey {
+                    layer: other.metadata().id,
+                    dpi,
+                    ..key
+                },
+            ))
+        });
+        Self { key, reference, data, other }
     }
 
     fn tile_reference(tile: Tile, data: &AnyDenseArray) -> GeoReference {
@@ -115,10 +129,30 @@ impl CachedTile {
         }
     }
 
+    fn display_sample(&self, request: &SampleRequest) -> PixelSample {
+        let first = self.value(request.coordinate).scaled(request.scale);
+        let Some(other) = &request.source.diff else {
+            return PixelSample::single(first);
+        };
+        // Sample at the first pixel's center like the shader. An empty tile has no grid.
+        let center = if matches!(self.data, Ok(Some(_))) {
+            let cell = self.reference.point_to_cell(crs::lat_lon_to_web_mercator(request.coordinate));
+            crs::web_mercator_to_lat_lon(self.reference.cell_center(cell))
+        } else {
+            request.coordinate
+        };
+        let second = self
+            .other
+            .as_ref()
+            .map_or(PixelValue::Unavailable, |tile| tile.value(center).scaled(other.scale()));
+        PixelSample::pair(first, second)
+    }
+
     fn bytes(&self) -> usize {
-        self.data.as_ref().ok().and_then(|data| data.as_ref()).map_or(0, |data| {
-            data.rows().0 as usize * data.columns().0 as usize * usize::from(data.data_type().bytes())
-        })
+        self.other.as_ref().map_or(0, |tile| tile.bytes())
+            + self.data.as_ref().ok().and_then(|data| data.as_ref()).map_or(0, |data| {
+                data.rows().0 as usize * data.columns().0 as usize * usize::from(data.data_type().bytes())
+            })
     }
 }
 
@@ -127,25 +161,15 @@ impl PixelValueCache {
         self.tiles.iter().any(|tile| tile.key == key)
     }
 
-    fn lookup(&mut self, request: &SampleRequest) -> Option<PixelValue> {
+    fn lookup(&mut self, request: &SampleRequest) -> Option<PixelSample> {
         if !request.is_on_raster() {
-            return Some(PixelValue::NoData);
+            return Some(request.placeholder(PixelValue::NoData));
         }
         let key = request.key();
         let ix = self.tiles.iter().position(|tile| tile.key == key)?;
         let tile = self.tiles.remove(ix)?;
         // Keep cached samples raw; nodata must be rejected before applying even a zero scale.
-        let value = match tile.value(request.coordinate) {
-            PixelValue::Data(raw) => {
-                let physical = raw * request.scale.scale + request.scale.offset;
-                if physical.is_finite() {
-                    PixelValue::Data(physical)
-                } else {
-                    PixelValue::NoData
-                }
-            }
-            value => value,
-        };
+        let value = tile.display_sample(request);
         self.tiles.push_back(tile);
         Some(value)
     }
@@ -170,6 +194,53 @@ enum PixelValue {
     Unavailable,
 }
 
+impl PixelValue {
+    fn finite(value: f64) -> Self {
+        if value.is_finite() { Self::Data(value) } else { Self::NoData }
+    }
+
+    fn scaled(self, scale: RasterScale) -> Self {
+        match self {
+            Self::Data(raw) => Self::finite(raw * scale.scale + scale.offset),
+            other => other,
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Data(value) => format!("{value:.2}"),
+            Self::NoData => "No data".into(),
+            Self::Unavailable => "Unavailable".into(),
+            Self::Loading | Self::CoordinatesOnly => "—".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PixelSample {
+    value: PixelValue,
+    inputs: Option<[PixelValue; 2]>,
+}
+
+impl PixelSample {
+    fn single(value: PixelValue) -> Self {
+        Self { value, inputs: None }
+    }
+
+    fn pair(first: PixelValue, second: PixelValue) -> Self {
+        let value = match (first, second) {
+            (PixelValue::Data(a), PixelValue::Data(b)) => PixelValue::finite(a - b),
+            (PixelValue::Unavailable, _) | (_, PixelValue::Unavailable) => PixelValue::Unavailable,
+            (PixelValue::Loading, _) => PixelValue::Loading,
+            _ => PixelValue::NoData,
+        };
+        Self {
+            value,
+            inputs: Some([first, second]),
+        }
+    }
+}
+
 struct SampleRequest {
     source: Arc<RasterSource>,
     coordinate: Coordinate,
@@ -187,12 +258,25 @@ impl SampleRequest {
         }
     }
 
+    fn placeholder(&self, value: PixelValue) -> PixelSample {
+        if self.source.diff.is_some() {
+            PixelSample::pair(value, value)
+        } else {
+            PixelSample::single(value)
+        }
+    }
+
     fn is_on_raster(&self) -> bool {
         self.source.metadata().bounds().contains_coordinate(&self.coordinate)
+            || self
+                .source
+                .diff
+                .as_ref()
+                .is_some_and(|other| other.metadata().bounds().contains_coordinate(&self.coordinate))
     }
 
     fn can_retain_value(&self, source: &RasterSource, dpi: u8, scale: RasterScale) -> bool {
-        if self.dpi != dpi || self.source.metadata().path != source.metadata().path {
+        if self.source.diff.is_some() || source.diff.is_some() || self.dpi != dpi || self.source.metadata().path != source.metadata().path {
             return false;
         }
         if self.source.metadata().id == source.metadata().id {
@@ -208,7 +292,7 @@ impl SampleRequest {
 /// take priority over neighboring-tile prefetches; mouse moves never queue reads.
 pub struct PixelInfo {
     position: Option<(Coordinate, Option<LayerId>, u8)>,
-    value: PixelValue,
+    sample: PixelSample,
     cache: PixelValueCache,
     current: Option<SampleRequest>,
     neighborhood: Option<TileKey>,
@@ -220,7 +304,7 @@ impl PixelInfo {
     pub fn new() -> Self {
         Self {
             position: None,
-            value: PixelValue::CoordinatesOnly,
+            sample: PixelSample::single(PixelValue::CoordinatesOnly),
             cache: PixelValueCache::default(),
             current: None,
             neighborhood: None,
@@ -258,9 +342,9 @@ impl PixelInfo {
             .is_some_and(|(previous, source)| previous.can_retain_value(source, dpi, scale));
         self.position = Some(position);
         self.current = None;
-        self.value = match source {
-            None => PixelValue::CoordinatesOnly,
-            Some(source) if source.metadata().band_nr.is_none() => PixelValue::Unavailable,
+        self.sample = match source {
+            None => PixelSample::single(PixelValue::CoordinatesOnly),
+            Some(source) if source.metadata().band_nr.is_none() => PixelSample::single(PixelValue::Unavailable),
             Some(source) => {
                 let request = SampleRequest {
                     source,
@@ -271,7 +355,8 @@ impl PixelInfo {
                 let value = self
                     .cache
                     .lookup(&request)
-                    .unwrap_or(if keep_previous { self.value } else { PixelValue::Loading });
+                    .or(keep_previous.then_some(self.sample))
+                    .unwrap_or_else(|| request.placeholder(PixelValue::Loading));
                 self.current = Some(request);
                 value
             }
@@ -338,9 +423,9 @@ impl PixelInfo {
         // coordinate that originally caused its load.
         if let Some(request) = &self.current
             && let Some(value) = self.cache.lookup(request)
-            && self.value != value
+            && self.sample != value
         {
-            self.value = value;
+            self.sample = value;
             cx.notify();
         }
         self.start_load(cx);
@@ -349,13 +434,51 @@ impl PixelInfo {
     fn text(&self) -> Option<String> {
         let (coordinate, _, _) = self.position?;
         let coordinates = format!("Lat: {:.6}  Lon: {:.6}", coordinate.latitude, coordinate.longitude);
-        let value = match self.value {
-            PixelValue::CoordinatesOnly | PixelValue::Loading => return Some(coordinates),
-            PixelValue::Data(value) => format!("{value:.2}"),
-            PixelValue::NoData => "No data".to_owned(),
-            PixelValue::Unavailable => "Unavailable".to_owned(),
-        };
-        Some(format!("{coordinates}  {value}"))
+        if self.sample.inputs.is_some() || matches!(self.sample.value, PixelValue::CoordinatesOnly | PixelValue::Loading) {
+            return Some(coordinates);
+        }
+        Some(format!("{coordinates}  {}", self.sample.value.label()))
+    }
+
+    fn diff_panel(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.position?;
+        let [first, second] = self.sample.inputs?;
+        let rows = [
+            ("diff-raster-1", "Raster 1", first),
+            ("diff-raster-2", "Raster 2", second),
+            ("diff-value", "Diff", self.sample.value),
+        ];
+        Some(
+            div()
+                .id("diff-info")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .text_xs()
+                .bg(cx.theme().popover)
+                .text_color(cx.theme().popover_foreground)
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded(cx.theme().radius_tokens().sm)
+                .children(rows.map(|(id, label, value)| {
+                    let text = value.label();
+                    div()
+                        .id(id)
+                        .test_support()
+                        .aria_label(format!("{label}: {text}"))
+                        .flex()
+                        .justify_between()
+                        .gap_6()
+                        .when(id == "diff-value", |row| {
+                            row.border_t_1().border_color(cx.theme().border).pt_1().font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .child(format!("{label}:"))
+                        .child(text)
+                })),
+        )
     }
 }
 
@@ -375,7 +498,7 @@ impl Render for PixelInfo {
                 .rounded(cx.theme().radius_tokens().sm)
                 .child(text);
         }
-        info
+        div().flex().flex_col().items_start().gap_2().children(self.diff_panel(cx)).child(info)
     }
 }
 
@@ -389,7 +512,7 @@ mod tests {
     fn initial_loading_shows_coordinates_without_placeholder_dots() {
         let mut info = PixelInfo::new();
         info.position = Some((Coordinate::latlon(51.0, 4.0), None, 1));
-        info.value = PixelValue::Loading;
+        info.sample.value = PixelValue::Loading;
         assert_eq!(info.text().as_deref(), Some("Lat: 51.000000  Lon: 4.000000"));
     }
 
@@ -397,7 +520,7 @@ mod tests {
     fn pixel_values_have_no_prefix() {
         let mut info = PixelInfo::new();
         info.position = Some((Coordinate::latlon(51.0, 4.0), None, 1));
-        info.value = PixelValue::Data(12.34);
+        info.sample.value = PixelValue::Data(12.34);
         assert_eq!(info.text().as_deref(), Some("Lat: 51.000000  Lon: 4.000000  12.34"));
     }
 
@@ -412,12 +535,61 @@ mod tests {
             if self.lookup(&request).is_none() {
                 self.insert(CachedTile::load(source, request.key()));
             }
-            match self.lookup(&request) {
+            match self.lookup(&request).map(|sample| sample.value) {
                 Some(PixelValue::Data(value)) => Ok(Some(value)),
                 Some(PixelValue::NoData) => Ok(None),
                 other => anyhow::bail!("Unexpected sample: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn diff_keeps_the_available_value_when_the_other_pixel_is_missing() {
+        let sample = PixelSample::pair(PixelValue::NoData, PixelValue::Data(12.5));
+        assert_eq!(sample.inputs, Some([PixelValue::NoData, PixelValue::Data(12.5)]));
+        assert_eq!(sample.value, PixelValue::NoData);
+    }
+
+    #[test]
+    fn diff_cursor_switches_bands_with_a_fixed_first_raster() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = dir.path().join("reference.tif");
+        let second = dir.path().join("series.tif");
+        crate::raster_source::test_support::write_raster(&first, 4326, 1)?;
+        crate::raster_source::test_support::write_raster(&second, 4326, 2)?;
+        let bands = RasterSource::open_diff(&first, &second)?;
+        let mut cache = PixelValueCache::default();
+        let coordinate = Coordinate::latlon(-0.15625, 0.15625);
+        for (index, expected) in [(0, 0.0), (1, -10.0), (0, 0.0)] {
+            assert_eq!(cache.sample(&bands[index], coordinate, 1)?, Some(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diff_cursor_preserves_signed_scaled_values_after_restyling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = dir.path().join("first.tif");
+        let second = dir.path().join("second.tif");
+        for (path, offset) in [(&first, 3.0), (&second, 10.0)] {
+            crate::raster_source::test_support::write_raster(path, 4326, 1)?;
+            let dataset = gdal::Dataset::open_ex(
+                path,
+                gdal::DatasetOptions {
+                    open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE | gdal::GdalOpenFlags::GDAL_OF_RASTER,
+                    ..Default::default()
+                },
+            )?;
+            dataset.rasterband(1)?.set_offset(offset)?;
+        }
+        let bands = RasterSource::open_diff(&first, &second)?;
+        let diff = &bands[0];
+        assert_eq!(diff.range(), diff.data_range());
+        assert_eq!(diff.range().0, -diff.range().1);
+        let styled = diff.restyled(ColorMapPreset::Blues, (-10.0, 10.0))?;
+        let mut cache = PixelValueCache::default();
+        assert_eq!(cache.sample(&styled, Coordinate::latlon(-0.15625, 0.15625), 1)?, Some(-7.0));
+        Ok(())
     }
 
     #[test]
@@ -457,6 +629,7 @@ mod tests {
             geo::ArrayDataType::Float32,
         );
         let tile = CachedTile {
+            other: None,
             key: TileKey {
                 layer: LayerId::new(1),
                 tile: Tile { x: 2, y: 1, z: 2 },
@@ -564,7 +737,7 @@ mod tests {
         assert_eq!(tile.value(coordinate), PixelValue::Data(f64::MAX));
         let mut cache = PixelValueCache::default();
         cache.insert(tile);
-        assert_eq!(cache.lookup(&request), Some(PixelValue::NoData));
+        assert_eq!(cache.lookup(&request), Some(PixelSample::single(PixelValue::NoData)));
         assert_eq!(cache.tiles.front().unwrap().value(coordinate), PixelValue::Data(f64::MAX));
     }
 
@@ -640,7 +813,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| {
             info.update(cx, |info, cx| {
-                assert_eq!(info.value, PixelValue::Data(74.0));
+                assert_eq!(info.sample.value, PixelValue::Data(74.0));
                 // Simulate eviction so the next position requires a background read.
                 info.cache = PixelValueCache::default();
                 info.show(Coordinate::latlon(-0.15625, 0.46875), Some(sources[0].clone()), 1, cx);
@@ -651,17 +824,17 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| {
             info.update(cx, |info, cx| {
-                assert_eq!(info.value, PixelValue::Data(75.0));
+                assert_eq!(info.sample.value, PixelValue::Data(75.0));
                 info.show(Coordinate::latlon(-0.15625, 0.46875), Some(sources[1].clone()), 1, cx);
                 assert_eq!(
-                    info.value,
+                    info.sample.value,
                     PixelValue::Data(75.0),
                     "Keep the previous value while another band in the same dataset loads"
                 );
             })
         });
         cx.run_until_parked();
-        assert_eq!(cx.update(|cx| info.read(cx).value), PixelValue::Data(85.0));
+        assert_eq!(cx.update(|cx| info.read(cx).sample.value), PixelValue::Data(85.0));
     }
 
     #[gpui_kit::test]
@@ -679,17 +852,17 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| {
             info.update(cx, |info, cx| {
-                assert_eq!(info.value, PixelValue::Data(74.0));
+                assert_eq!(info.sample.value, PixelValue::Data(74.0));
                 info.show(coordinate, Some(second), 1, cx);
                 assert_eq!(
-                    info.value,
+                    info.sample.value,
                     PixelValue::Loading,
                     "A different dataset must not inherit the previous dataset's value"
                 );
             });
         });
         cx.run_until_parked();
-        assert_eq!(cx.update(|cx| info.read(cx).value), PixelValue::Data(74.0));
+        assert_eq!(cx.update(|cx| info.read(cx).sample.value), PixelValue::Data(74.0));
     }
 
     #[gpui_kit::test]
@@ -728,11 +901,11 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        assert_eq!(cx.update(|cx| info.read(cx).value), PixelValue::Data(74.0));
+        assert_eq!(cx.update(|cx| info.read(cx).sample.value), PixelValue::Data(74.0));
         std::fs::remove_file(&path).unwrap();
         cx.update(|cx| info.update(cx, |info, cx| assert_cached_unscaling_toggles(info, &source, &raw, coordinate, physical, cx)));
         cx.run_until_parked();
-        assert_eq!(cx.update(|cx| info.read(cx).value), PixelValue::Data(physical));
+        assert_eq!(cx.update(|cx| info.read(cx).sample.value), PixelValue::Data(physical));
     }
 
     fn assert_cached_unscaling_toggles(
@@ -747,7 +920,7 @@ mod tests {
         let retained_bytes = info.cache.bytes;
         for (snapshot, expected) in [(source, physical), (raw, 74.0), (source, physical)] {
             info.show(coordinate, Some(snapshot.clone()), 1, cx);
-            assert_eq!(info.value, PixelValue::Data(expected));
+            assert_eq!(info.sample.value, PixelValue::Data(expected));
             assert_eq!(info.current.as_ref().unwrap().scale, snapshot.scale());
             assert!(info.task.is_none(), "Cached toggles must not start a new read");
             assert_eq!((info.cache.tiles.len(), info.cache.bytes), (retained_tiles, retained_bytes));
@@ -774,7 +947,7 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        assert_eq!(cx.update(|cx| info.read(cx).value), PixelValue::Data(-30.0));
+        assert_eq!(cx.update(|cx| info.read(cx).sample.value), PixelValue::Data(-30.0));
         std::fs::remove_file(&path).unwrap();
         cx.update(|cx| {
             info.update(cx, |info, cx| {
@@ -786,7 +959,7 @@ mod tests {
                         offset: -11.0,
                     };
                     info.show_with_scale(coordinate, Some(source.clone()), 1, scale, cx);
-                    assert_eq!(info.value, PixelValue::Data(74.0 * scale.scale + scale.offset));
+                    assert_eq!(info.sample.value, PixelValue::Data(74.0 * scale.scale + scale.offset));
                     assert_eq!(info.current.as_ref().unwrap().key(), key);
                     assert!(Arc::ptr_eq(&info.current.as_ref().unwrap().source, &source));
                     assert!(info.task.is_none());
@@ -797,7 +970,7 @@ mod tests {
                     );
                 }
                 info.show(coordinate, Some(source.clone()), 1, cx);
-                assert_eq!(info.value, PixelValue::Data(74.0), "Standalone show must restore the source's own scale");
+                assert_eq!(info.sample.value, PixelValue::Data(74.0), "Standalone show must restore the source's own scale");
             });
         });
     }
@@ -816,11 +989,11 @@ mod tests {
                 for longitude in [0.46875, 0.78125, 0.15625] {
                     info.show(Coordinate::latlon(-0.15625, longitude), Some(source.clone()), 1, cx);
                     assert!(
-                        matches!(info.value, PixelValue::Data(_)),
+                        matches!(info.sample.value, PixelValue::Data(_)),
                         "Cached moves must publish the value synchronously, not flash Loading"
                     );
                 }
-                assert_eq!(info.value, PixelValue::Data(74.0));
+                assert_eq!(info.sample.value, PixelValue::Data(74.0));
                 // The first sample prefetched the tile across each boundary at 0°.
                 for (coordinate, expected) in [
                     (Coordinate::latlon(-0.15625, -0.15625), 73.0),
@@ -828,7 +1001,11 @@ mod tests {
                     (Coordinate::latlon(0.15625, 0.15625), 73.0),
                 ] {
                     info.show(coordinate, Some(source.clone()), 1, cx);
-                    assert_eq!(info.value, PixelValue::Data(expected), "Prefetched tile boundaries must not wait for I/O");
+                    assert_eq!(
+                        info.sample.value,
+                        PixelValue::Data(expected),
+                        "Prefetched tile boundaries must not wait for I/O"
+                    );
                 }
             })
         });
@@ -853,7 +1030,7 @@ mod tests {
                 assert!(info.task.is_some());
                 info.show(Coordinate::latlon(-0.15625, 0.46875), Some(sources[0].clone()), 1, cx);
                 assert_eq!(
-                    info.value,
+                    info.sample.value,
                     PixelValue::Data(75.0),
                     "An in-flight read must not take cached tiles away from the cursor"
                 );
@@ -874,6 +1051,7 @@ mod tests {
         for x in 0..=MAX_CACHED_TILES {
             let tile = Tile { x: x as i32, y: 0, z: 5 };
             cache.insert(CachedTile {
+                other: None,
                 key: TileKey {
                     layer: LayerId::new(1),
                     tile,
@@ -904,7 +1082,7 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|cx| {
-            assert_eq!(info.read(cx).value, PixelValue::Data(84.0));
+            assert_eq!(info.read(cx).sample.value, PixelValue::Data(84.0));
             assert_eq!(info.read(cx).position.unwrap().0, Coordinate::latlon(-0.15625, 0.15625));
             assert!(info.read(cx).task.is_none());
         });
