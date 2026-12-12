@@ -155,6 +155,49 @@ pub fn instance_count(extrusion: [f32; 4], geometry: [u32; 4]) -> u32 {
     nx.saturating_mul(ny)
 }
 
+/// Keep a contiguous range in the shader's traversal order. The original
+/// instance IDs preserve sampling and neighbor heights at the trimmed edges.
+pub fn visible_instances(matrix: &[[f32; 4]; 4], volume: [f32; 4], geometry: [u32; 4]) -> std::ops::Range<u32> {
+    let count = instance_count(volume, geometry);
+    let axis = usize::from(geometry[2] & 4 == 0); // rows unless Y is the fast axis
+    let stride = geometry[axis].max(1);
+    let rows = (volume[axis] as u32).div_ceil(stride);
+    if rows < 2 || count == u32::MAX || !volume[2].is_finite() || !matrix.iter().flatten().all(|v| v.is_finite()) {
+        return 0..count;
+    }
+
+    // At fixed row u, each clip inequality W ± X/Y >= 0 is affine in
+    // the other coordinate and height. Maximize both over the entire strip.
+    let height = f64::from(volume[2]);
+    // Pad before dividing by the slope: a nearly parallel plane can amplify
+    // f32 rounding enough that a single guard row alone would not suffice.
+    let scale = matrix.map(|col| f64::from(col[0].abs().max(col[1].abs()).max(col[3].abs())));
+    let margin = 1e-5 * (scale[0] + scale[1] + scale[2] * height + scale[3]);
+    let mut lower = 0.0_f64;
+    let mut upper = 1.0_f64;
+    for (component, sign) in [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)] {
+        let plane = matrix.map(|col| f64::from(col[3]) + sign * f64::from(col[component]));
+        let slope = plane[axis];
+        let base = plane[3] + plane[1 - axis].max(0.0) + plane[2].max(0.0) * height + margin;
+        if slope > 0.0 {
+            lower = lower.max(-base / slope);
+        } else if slope < 0.0 {
+            upper = upper.min(-base / slope);
+        }
+    }
+    // Round outwards and keep a guard row for GPU rounding. The last row
+    // may cover fewer source pixels than the stride.
+    let scale = f64::from(volume[axis]) / f64::from(stride);
+    let first = ((lower * scale).floor() as u32).saturating_sub(1).min(rows);
+    let end = ((upper * scale).ceil() as u32).saturating_add(1).min(rows).max(first);
+    let width = count / rows;
+    if geometry[2] & (1 << axis) != 0 {
+        (rows - end) * width..(rows - first) * width
+    } else {
+        first * width..end * width
+    }
+}
+
 /// Sort unwrapped ground centers near-to-far by clip Z/W, using f64 throughout.
 /// Equal depths use `(z, y, x)` ties. Invalid depths follow valid depths and retain
 /// their input order; a wholly invalid projection leaves the slice unchanged.

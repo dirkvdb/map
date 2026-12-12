@@ -195,7 +195,14 @@ fn render_depth(
     paint_depth_with_clear(device, queue, clear, |pass| {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &draw.bindings, &[]);
-        draw_pixels(pass, uniform.extrusion, uniform.geometry, &resources.extrusion_indices, uniform.projection);
+        draw_pixels(
+            pass,
+            uniform.extrusion,
+            uniform.geometry,
+            &resources.extrusion_indices,
+            uniform.projection,
+            &uniform.matrix,
+        );
     })
 }
 

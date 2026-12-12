@@ -272,6 +272,30 @@ fn each_zero_stride_defaults_independently() {
 }
 
 #[test]
+fn clipping_keeps_raised_rows_and_preserves_reversed_traversal() {
+    let mut m = matrix([1.0, -4.0]);
+    m[2][1] = 1.0;
+    let volume = [8.0, 64.0, 1.0, 1.0];
+    // The bottom clip edge is at row 16 on the ground, row 32 at maximum height.
+    let rows = visible_instances(&m, volume, [1, 1, 0, 0]);
+    assert!(rows.contains(&(31 * 8)));
+    assert!(!rows.contains(&(40 * 8)));
+    assert_eq!(visible_instances(&m, volume, [1, 1, 2, 0]), 512 - rows.end..512 - rows.start);
+}
+
+#[test]
+fn clipping_columns_preserves_partial_stride_at_the_far_edge() {
+    let mut m = matrix([10.0, 1.0]);
+    m[3][0] = -10.0;
+    let volume = [33.0, 7.0, 1.0, 1.0];
+    // The last column covers only one source pixel, with four instances along Y.
+    let columns = visible_instances(&m, volume, [4, 2, 4, 0]);
+    assert!(columns.start > 0);
+    assert_eq!(columns.end, 36);
+    assert_eq!(visible_instances(&m, volume, [4, 2, 5, 0]), 0..36 - columns.start);
+}
+
+#[test]
 fn unrepresentable_instance_counts_saturate_instead_of_wrapping() {
     assert_eq!(instance_count([65536.0, 65536.0, 1.0, 1.0], [0; 4]), u32::MAX);
 }

@@ -650,7 +650,7 @@ impl RasterLayer {
             }),
         );
         pass.set_bind_group(0, &draw.bindings, &[]);
-        draw_pixels(pass, extrusion, geometry, &pipeline.extrusion_indices, projection);
+        draw_pixels(pass, volume, geometry, &pipeline.extrusion_indices, projection, &matrix);
     }
 
     fn draw_debug_tiles(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame) {
@@ -973,13 +973,25 @@ pub(crate) fn create_extrusion_indices(device: &wgpu::Device) -> wgpu::Buffer {
     })
 }
 
-pub(crate) fn draw_pixels(pass: &mut wgpu::RenderPass<'_>, extrusion: [f32; 4], geometry: [u32; 4], indices: &wgpu::Buffer, projection: ProjectionUniform) {
+pub(crate) fn draw_pixels(
+    pass: &mut wgpu::RenderPass<'_>,
+    extrusion: [f32; 4],
+    geometry: [u32; 4],
+    indices: &wgpu::Buffer,
+    projection: ProjectionUniform,
+    matrix: &[[f32; 4]; 4],
+) {
     if extrusion[3] > 0.0 {
         pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
         let hidden = (geometry[2] >> 3) & 15;
         let start = hidden * EXTRUSION_INDICES.len() as u32;
         let count = EXTRUSION_INDICES.len() as u32 - 6 * hidden.count_ones();
-        pass.draw_indexed(start..start + count, 0, 0..geometry::instance_count(extrusion, geometry));
+        let instances = if projection.active() {
+            0..geometry::instance_count(extrusion, geometry)
+        } else {
+            geometry::visible_instances(matrix, extrusion, geometry)
+        };
+        pass.draw_indexed(start..start + count, 0, instances);
     } else {
         pass.draw(0..projection.vertex_count(), 0..1);
     }
