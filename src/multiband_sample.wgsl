@@ -75,7 +75,11 @@ fn sample_transition(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, t: f32) -> Raster
             outgoing = sample_endpoint(a, draw.scale, draw.range);
         }
         let incoming = sample_endpoint(b, draw.next_scale, draw.next_range);
-        return RasterSample(mix(outgoing.color, incoming.color, t), mix(outgoing.height, incoming.height, t));
+        let height = mix(outgoing.height, incoming.height, t);
+        if draw.extrusion.z > 0.0 && (outgoing.color.a == 0.0 || incoming.color.a == 0.0) {
+            return RasterSample(outgoing.color + incoming.color, height);
+        }
+        return RasterSample(mix(outgoing.color, incoming.color, t), height);
     }
     return sample_temporal(a, b, t, draw.next_scale, draw.next_range);
 }
@@ -85,7 +89,17 @@ fn sample_temporal(a: vec2<f32>, b: vec2<f32>, t: f32, next_scale: vec2<f32>, ne
     // then perform exactly one palette lookup, never a blend of palette colors.
     let a_value = a.x * draw.scale.x + draw.scale.y;
     let b_value = b.x * next_scale.x + next_scale.y;
-    // A lone valid endpoint supplies the value; only its opacity fades.
+    // A fading full-height bar still writes depth and hides neighboring walls.
+    // Animate geometry instead, keeping the valid endpoint's style and opacity.
+    if draw.extrusion.z > 0.0 && a.y != b.y {
+        if a.y > 0.0 {
+            let bar = sample_color(a_value, draw.range, 1.0);
+            return RasterSample(bar.color, bar.height * (1.0 - t));
+        }
+        let bar = sample_color(b_value, next_range, 1.0);
+        return RasterSample(bar.color, bar.height * t);
+    }
+    // Flat rasters fade the lone valid endpoint.
     let single = select(b_value, a_value, a.y > 0.0);
     let value = select(single, mix(a_value, b_value, t), a.y == b.y);
     // Display ranges describe the temporal frame, not pixel validity. Keeping

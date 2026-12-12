@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context as _, Result, ensure};
@@ -29,7 +30,9 @@ struct FrameExchange {
     // Taking a lease for paint doesn't unblock rendering. The map shares GPU
     // queue ordering with GPUI, so let GPUI submit its scene first.
     awaiting_submission: bool,
-    retired: Option<AcquiredFrame>,
+    // A ring replacement can return the displayed lease before the worker
+    // has collected the previous one.
+    retired: VecDeque<AcquiredFrame>,
 }
 
 impl TextureFrames {
@@ -62,18 +65,16 @@ impl TextureFrames {
     }
 
     pub(crate) fn retire(&self, frame: AcquiredFrame) -> Result<()> {
-        let mut exchange = self.lock()?;
-        ensure!(exchange.retired.is_none(), "Previous shared frame has not been released");
-        exchange.retired = Some(frame);
+        self.lock()?.retired.push_back(frame);
         Ok(())
     }
 
     pub(super) fn release_retired(&self, map: &mut Map) -> Result<()> {
-        let retired = self.lock()?.retired.take();
-        if let Some(frame) = retired {
+        loop {
+            let retired = self.lock()?.retired.pop_front();
+            let Some(frame) = retired else { return Ok(()) };
             release(map, frame)?;
         }
-        Ok(())
     }
 }
 

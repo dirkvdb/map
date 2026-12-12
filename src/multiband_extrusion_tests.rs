@@ -501,9 +501,16 @@ fn gpu_extrusion_multiband_height_respects_masks_clamping_and_zero_maximum() -> 
     let (device, queue) = device()?;
     let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
-    for (values, row) in [([f32::NAN, 10.0], Some(18)), ([5.0, f32::NAN], Some(30)), ([f32::NAN; 2], None)] {
-        let image = render_heights(&device, &queue, &pipeline, height_uniform(), values)?;
-        assert_eq!(top_row(&image), row);
+    for (values, row) in [([f32::NAN, 10.0], Some(28)), ([5.0, f32::NAN], Some(28)), ([f32::NAN; 2], None)] {
+        for manual in [0.0, 1.0] {
+            let mut data = height_uniform();
+            data.parameters[3] = manual;
+            let image = render_heights(&device, &queue, &pipeline, data, values)?;
+            assert_eq!(top_row(&image), row);
+            if let Some(y) = row {
+                assert_eq!(image.get_pixel(32, y)[3], 255, "values={values:?}, manual={manual}");
+            }
+        }
     }
     for (value, row) in [(-100.0, 32), (100.0, 16)] {
         let mut data = height_uniform();
@@ -540,6 +547,33 @@ fn gpu_extrusion_multiband_endpoints_use_only_the_selected_bands_style_and_valid
         // A valid unused band must not resurrect an invalid selected endpoint.
         let invalid = render_heights(&device, &queue, &pipeline, data, [values[1], values[0]])?;
         assert!(invalid.pixels().all(|pixel| pixel.0 == [0; 4]), "blend={blend}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a native graphics device"]
+fn gpu_extrusion_multiband_exposes_neighbor_walls_inside_nodata_gap() -> Result<()> {
+    use crate::raster_layer::extrusion_tests::{rotated_height_matrix, write_solid_palette};
+    let (device, queue) = device()?;
+    let pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
+    write_solid_palette(&queue, &pipeline.palette, [200, 200, 200, 255]);
+    // Raw 3x3 neighborhood from pressure_scaled band 108, with byte 255 decoded as NoData.
+    let values = [231.0, 253.0, 242.0, 232.0, f32::NAN, 246.0, 233.0, 248.0, 239.0];
+    for azimuth in 0..4 {
+        let data = DrawUniform {
+            matrix: rotated_height_matrix(azimuth),
+            scale: [1.0, 0.0],
+            range: [0.0, 253.0],
+            parameters: [0.0, 1.0, 64.0, 0.0],
+            extrusion: [3.0, 3.0, 0.5, 1.0],
+            ..height_uniform()
+        };
+        let bands = std::array::from_fn(|_| sample_tile([3; 2], &values));
+        let image = render_bands(&device, &queue, &pipeline, data, bands)?;
+        let pixel = image.get_pixel(32, 25);
+        assert_eq!(pixel[3], 255, "basemap visible at azimuth {azimuth}");
+        assert!((1..200).contains(&pixel[0]), "expected shaded wall at azimuth {azimuth}: {pixel:?}");
     }
     Ok(())
 }
@@ -731,22 +765,22 @@ fn gpu_extrusion_multiband_averaging_flags_select_current_and_next_means_indepen
 
 #[test]
 #[ignore = "requires a native graphics device"]
-fn gpu_extrusion_multiband_averaging_fades_only_missing_endpoints_and_omits_all_nodata() -> Result<()> {
+fn gpu_extrusion_multiband_averaging_animates_height_not_opacity_at_nodata() -> Result<()> {
     let (device, queue) = device()?;
     let mut pipeline = MultibandPipeline::new(&device, (Rgba8Unorm, Some(Depth32Float), false, false));
     pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
     let partial = [50.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
     let missing = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
     for (values, means, alphas) in [
-        ([partial, missing], [50.0, f32::NAN], [255, 191, 0]),
-        ([missing, partial], [f32::NAN, 50.0], [0, 64, 255]),
+        ([partial, missing], [50.0, f32::NAN], [255, 255, 0]),
+        ([missing, partial], [f32::NAN, 50.0], [0, 255, 255]),
         ([missing; 2], [f32::NAN; 2], [0, 0, 0]),
     ] {
         for (blend, alpha) in [0.0, 0.25, 1.0].into_iter().zip(alphas) {
             let mut data = averaging_uniform();
             data.parameters[0] = blend;
             let image = render_bands(&device, &queue, &pipeline, data, values.map(|band| sample_tile([2; 2], &band)))?;
-            assert_eq!(image.get_pixel(32, 26)[3], alpha, "means={means:?}, blend={blend}");
+            assert_eq!(image.get_pixel(32, 31)[3], alpha, "means={means:?}, blend={blend}");
             data.geometry[3] = 0;
             assert_eq!(
                 image,

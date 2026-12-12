@@ -78,6 +78,24 @@ fn rust_worker_recycles_shared_slots_without_overwriting_the_displayed_frame() -
 
 #[test]
 #[ignore = "requires a native graphics device"]
+fn shared_ring_accepts_both_retired_frames_before_the_worker_polls() -> Result<()> {
+    let request = request();
+    let (renderer, frames) = shared_worker(request.viewport)?;
+    render_shared(&renderer, request)?;
+    let first = take_shared(&frames)?;
+    finish_shared(&renderer, &frames)?;
+    render_shared(&renderer, request)?;
+    let last = take_shared(&frames)?;
+
+    // Replacing the ring also retires its last displayed frame.
+    frames.retire(first)?;
+    frames.retire(last)?;
+    finish_shared(&renderer, &frames)?;
+    render_shared(&renderer, request)
+}
+
+#[test]
+#[ignore = "requires a native graphics device"]
 fn extruded_zoom_waits_for_the_previous_texture_to_be_submitted() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let source = open_gray_fixture(&directory.path().join("zoom.tif"), GRAY_RANGE)?.with_extrusion(true, 5.0)?;
