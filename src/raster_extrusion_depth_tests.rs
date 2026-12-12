@@ -256,7 +256,11 @@ fn assert_visible_faces(image: &image::RgbaImage) {
 #[ignore = "requires a wgpu-compatible graphics device"]
 fn gpu_globe_varying_nonzero_heights_match_high_precision_w_depth() -> Result<()> {
     let (device, queue) = device()?;
-    let resources = RasterPipeline::new(&device, (wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::TextureFormat::Depth32Float), false, true));
+    let resources = RasterPipeline::new(
+        &device,
+        &queue,
+        (wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::TextureFormat::Depth32Float), false, true),
+    );
     let palette: Vec<_> = (0..256).flat_map(|_| GOLD).collect();
     write_texture(&queue, &resources.palettes[0], &palette, 256, 1, 4);
     let tile = varying_heights(&device, &queue);

@@ -1,6 +1,98 @@
 use super::*;
 use crate::raster_tiles::test_support::{assert_half_opacity, device, paint, pan_right, parameters};
 
+fn bench_tile(size: u32) -> NumericTile {
+    let values = (0..size * size).map(|i| if i % 10 == 0 { f32::NAN } else { (i % 256) as f32 }).collect();
+    NumericTile {
+        width: size,
+        height: size,
+        values,
+    }
+}
+
+#[test]
+#[ignore = "manual GPU timing: cargo test --release raster_tile_bench -- --ignored --nocapture"]
+fn raster_tile_bench() -> Result<()> {
+    let (device, queue) = device()?;
+    for size in [256, 512] {
+        let tile = bench_tile(size);
+        let mut times = Vec::new();
+        for _ in 0..55 {
+            let tiles: Vec<_> = (0..16)
+                .map(|_| NumericTile {
+                    width: size,
+                    height: size,
+                    values: tile.values.clone(),
+                })
+                .collect();
+            let start = Instant::now();
+            let textures: Vec<_> = tiles.into_iter().map(|tile| upload_tile(&device, &queue, tile)).collect();
+            queue.submit([]);
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            times.push(start.elapsed());
+            drop(textures);
+        }
+        times[5..].sort();
+        eprintln!("16 x {size}px uploads: median {:?}, p90 {:?}", times[30], times[50]);
+    }
+
+    bench_cached_draws(device, queue)
+}
+
+fn bench_cached_draws(device: wgpu::Device, queue: wgpu::Queue) -> Result<()> {
+    let (_directory, source) = source()?;
+    let mut layer = RasterLayer::new(device.clone(), queue.clone())?;
+    layer.set_source(Some(source.clone()), 1.0, 1);
+    let mut frame = parameters(2.0);
+    frame.width = 2048.0;
+    frame.height = 2048.0;
+    for i in [0, 5, 12, 13] {
+        frame.projection[i] /= 32.0;
+    }
+    let tiles = visible_tiles(&frame, &source);
+    for tile in &tiles {
+        let texture = Some(upload_tile(&device, &queue, bench_tile(512)));
+        layer.cache.insert(tile.canonical(), CachedTile { texture, used: 0 });
+    }
+    let output = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 2048,
+            height: 2048,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: frame.color_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = output.create_view(&Default::default());
+    let mut times = Vec::new();
+    for _ in 0..110 {
+        let start = Instant::now();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Default::default(),
+            })],
+            ..Default::default()
+        });
+        layer.render(&mut pass, &frame);
+        drop(pass);
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        times.push(start.elapsed());
+    }
+    times[10..].sort();
+    eprintln!("{} cached draws: median {:?}, p90 {:?}", layer.draws.len(), times[60], times[100]);
+    Ok(())
+}
+
 fn grid(z: i32) -> Vec<VisibleTile> {
     vec![VisibleTile { z, x: 0, y: 0 }, VisibleTile { z, x: -1, y: 0 }]
 }

@@ -102,7 +102,6 @@ struct DrawUniform {
 
 pub(crate) struct TileTexture {
     values: wgpu::TextureView,
-    valid: wgpu::TextureView,
     bytes: usize,
     size: [u32; 2],
 }
@@ -514,7 +513,7 @@ impl RasterLayer {
             active_globe(parameters),
         );
         if self.pipeline.as_ref().is_none_or(|pipeline| pipeline.formats != formats) {
-            self.pipeline = Some(RasterPipeline::new(&self.device, formats));
+            self.pipeline = Some(RasterPipeline::new(&self.device, &self.queue, formats));
             self.draws.clear();
         }
     }
@@ -708,12 +707,12 @@ fn retained_zoom_tiles(displayed: &mut Vec<VisibleTile>, target: Vec<VisibleTile
 }
 
 impl RasterPipeline {
-    fn new(device: &wgpu::Device, formats: RasterPipelineFormats) -> Self {
-        let texture_binding = |binding| wgpu::BindGroupLayoutEntry {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, formats: RasterPipelineFormats) -> Self {
+        let texture_binding = |binding, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
             ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                sample_type,
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
@@ -732,12 +731,10 @@ impl RasterPipeline {
                     },
                     count: None,
                 },
-                texture_binding(1),
-                texture_binding(2),
-                texture_binding(3),
-                texture_binding(4),
-                texture_binding(5),
-                texture_binding(6),
+                texture_binding(1, wgpu::TextureSampleType::Uint),
+                texture_binding(2, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_binding(3, wgpu::TextureSampleType::Uint),
+                texture_binding(4, wgpu::TextureSampleType::Float { filterable: false }),
             ],
         });
         let pipeline = create_pipeline(device, formats, &layout, "fragment");
@@ -753,18 +750,20 @@ impl RasterPipeline {
             palettes,
             palette_views,
             presets: [None; 2],
-            empty: TileTexture {
-                values: create_texture(device, 1, 1, wgpu::TextureFormat::R32Float).create_view(&Default::default()),
-                valid: create_texture(device, 1, 1, wgpu::TextureFormat::R8Unorm).create_view(&Default::default()),
-                bytes: 5,
-                size: [1, 1],
-            },
+            // Zero is valid data, so explicitly initialize absent coverage to nodata.
+            empty: upload_tile(
+                device,
+                queue,
+                NumericTile {
+                    width: 1,
+                    height: 1,
+                    values: vec![f32::NAN],
+                },
+            ),
         }
     }
 
     fn draw_tile(&self, device: &wgpu::Device, sampled: (Option<Tile>, Option<Tile>), tile: Option<&TileTexture>, previous: Option<&TileTexture>) -> DrawTile {
-        // WebGPU zero-initializes the empty mask, making absent coverage fully
-        // transparent without special shader branches or stale bindings.
         let tile = tile.unwrap_or(&self.empty);
         let previous = previous.unwrap_or(&self.empty);
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -787,22 +786,14 @@ impl RasterPipeline {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&tile.valid),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
                     resource: wgpu::BindingResource::TextureView(&self.palette_views[0]),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 4,
+                    binding: 3,
                     resource: wgpu::BindingResource::TextureView(&previous.values),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&previous.valid),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
+                    binding: 4,
                     resource: wgpu::BindingResource::TextureView(&self.palette_views[1]),
                 },
             ],
@@ -931,29 +922,13 @@ fn write_texture(queue: &wgpu::Queue, texture: &wgpu::Texture, bytes: &[u8], wid
     );
 }
 
-pub(crate) fn upload_tile(device: &wgpu::Device, queue: &wgpu::Queue, mut data: NumericTile) -> TileTexture {
-    // A separate mask avoids relying on NaN comparisons in WGSL, where NaN
-    // behavior is not guaranteed. Nodata never participates in color mapping.
-    let valid: Vec<u8> = data
-        .values
-        .iter_mut()
-        .map(|value| {
-            if value.is_finite() {
-                255
-            } else {
-                *value = 0.0;
-                0
-            }
-        })
-        .collect();
-    let values = create_texture(device, data.width, data.height, wgpu::TextureFormat::R32Float);
-    let mask = create_texture(device, data.width, data.height, wgpu::TextureFormat::R8Unorm);
+pub(crate) fn upload_tile(device: &wgpu::Device, queue: &wgpu::Queue, data: NumericTile) -> TileTexture {
+    // Preserve the f32 bits so the shader can reject nodata before any float operations.
+    let values = create_texture(device, data.width, data.height, wgpu::TextureFormat::R32Uint);
     write_texture(queue, &values, bytemuck::cast_slice(&data.values), data.width, data.height, 4);
-    write_texture(queue, &mask, &valid, data.width, data.height, 1);
     TileTexture {
         values: values.create_view(&Default::default()),
-        valid: mask.create_view(&Default::default()),
-        bytes: data.values.len() * 5,
+        bytes: std::mem::size_of_val(data.values.as_slice()),
         size: [data.width, data.height],
     }
 }

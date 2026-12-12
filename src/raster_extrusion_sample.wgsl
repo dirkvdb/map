@@ -1,8 +1,8 @@
 // Compose after raster_sample.wgsl and before raster_extrusion.wgsl.
 // Average raw valid values in source-grid space, before styling each snapshot.
-fn extrusion_endpoint(values: texture_2d<f32>, valid: texture_2d<f32>, palette: texture_2d<f32>, uv: vec2<f32>, transform: vec4<f32>, range: vec2<f32>, scale_offset: vec2<f32>, clamp_colors: u32, average: bool) -> RasterSample {
+fn extrusion_endpoint(values: texture_2d<u32>, palette: texture_2d<f32>, uv: vec2<f32>, transform: vec4<f32>, range: vec2<f32>, scale_offset: vec2<f32>, clamp_colors: u32, average: bool) -> RasterSample {
     if !average {
-        return sample_at(values, valid, palette, transform.xy + uv * transform.zw,
+        return sample_at(values, palette, transform.xy + uv * transform.zw,
             range, scale_offset, clamp_colors);
     }
     let grid = vec2<u32>(draw.extrusion.xy);
@@ -17,10 +17,11 @@ fn extrusion_endpoint(values: texture_2d<f32>, valid: texture_2d<f32>, palette: 
         let logical_uv = (vec2<f32>(logical) + vec2(0.5)) / vec2<f32>(grid);
         let mapped_uv = transform.xy + logical_uv * transform.zw;
         let pixel = clamp(vec2<i32>(mapped_uv * vec2<f32>(size)), vec2(0), size - vec2(1));
-        if textureLoad(valid, pixel, 0).r < 0.5 { continue; }
+        let bits = textureLoad(values, pixel, 0).r;
+        if is_nodata(bits) { continue; }
         // Scaling each term first prevents overflow when four finite values sum.
         // Repeated coarser texels retain their logical-pixel area weights.
-        total += textureLoad(values, pixel, 0).r * 0.25;
+        total += bitcast<f32>(bits) * 0.25;
         weight += 0.25;
     }
     if weight == 0.0 {
@@ -35,17 +36,17 @@ fn extrusion_sample(uv: vec2<f32>) -> RasterSample {
     let flags = draw.geometry.w & 3u;
     if flags == 0u { return raster_sample(uv); }
     if draw.blend <= 0.0 {
-        let previous = extrusion_endpoint(previous_values, previous_valid, previous_palette,
+        let previous = extrusion_endpoint(previous_values, previous_palette,
             uv, draw.previous_uv, draw.previous_range, draw.previous_scale_offset,
             draw.clamp_colors.y, (flags & 1u) != 0u);
         return RasterSample(previous.color * draw.opacity, previous.height * draw.previous_extrusion_height);
     }
-    let current = extrusion_endpoint(values, valid, palette, uv, draw.uv,
+    let current = extrusion_endpoint(values, palette, uv, draw.uv,
         draw.range, draw.scale_offset, draw.clamp_colors.x, (flags & 2u) != 0u);
     if draw.blend >= 1.0 {
         return RasterSample(current.color * draw.opacity, current.height * draw.extrusion.z);
     }
-    let previous = extrusion_endpoint(previous_values, previous_valid, previous_palette,
+    let previous = extrusion_endpoint(previous_values, previous_palette,
         uv, draw.previous_uv, draw.previous_range, draw.previous_scale_offset,
         draw.clamp_colors.y, (flags & 1u) != 0u);
     return blend_samples(previous, current);

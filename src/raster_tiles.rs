@@ -96,8 +96,7 @@ fn run_tile_worker(
         if job.generation != generation.load(Ordering::Relaxed) {
             continue;
         }
-        // Finish mask generation and queue the writes before publishing the
-        // texture, without holding the render state's mutex.
+        // Queue the upload before publishing the texture, outside the render state's mutex.
         let texture = data.map(|data| data.map(|tile| upload_tile(device, queue, tile)));
         if job.generation != generation.load(Ordering::Relaxed) {
             continue;

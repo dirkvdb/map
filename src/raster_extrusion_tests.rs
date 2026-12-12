@@ -396,6 +396,7 @@ fn gpu_extrusion_omits_nodata_out_of_range_and_transparent_palette_without_occlu
     let (device, queue) = device()?;
     let pipeline = RasterPipeline::new(
         &device,
+        &queue,
         (wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::TextureFormat::Depth32Float), false, false),
     );
     let palette: Vec<u8> = (0..=255).flat_map(|v| [v, v, v, if v == 200 { 0 } else { 255 }]).collect();
@@ -447,6 +448,7 @@ fn gpu_extrusion_parent_uv_and_outgoing_snapshot_keep_pixel_color_on_walls() -> 
     let (device, queue) = device()?;
     let pipeline = RasterPipeline::new(
         &device,
+        &queue,
         (wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::TextureFormat::Depth32Float), false, false),
     );
     let palette: Vec<u8> = (0..=255).flat_map(|v| [v, v, v, 255]).collect();
@@ -536,7 +538,11 @@ pub(crate) fn top_row(image: &image::RgbaImage) -> Option<u32> {
 }
 
 fn height_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> RasterPipeline {
-    let pipeline = RasterPipeline::new(device, (wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::TextureFormat::Depth32Float), false, false));
+    let pipeline = RasterPipeline::new(
+        device,
+        queue,
+        (wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::TextureFormat::Depth32Float), false, false),
+    );
     let palette: Vec<u8> = (0..=255).flat_map(|v| [v, v, v, 255]).collect();
     for texture in &pipeline.palettes {
         write_texture(queue, texture, &palette, 256, 1, 4);
@@ -711,6 +717,8 @@ fn gpu_extrusion_zero_height_matches_flat_with_masked_endpoints_and_blends() -> 
         ([f32::NAN, 20.0], [255, 128, 0]),
         ([15.0, f32::NAN], [0, 128, 255]),
         ([f32::NAN; 2], [0, 0, 0]),
+        ([f32::INFINITY, f32::NEG_INFINITY], [0, 0, 0]),
+        ([-0.0, 0.0], [255, 255, 255]),
     ] {
         for (blend, alpha) in [0.0, 0.5, 1.0].into_iter().zip(alphas) {
             let mut data = DrawUniform {
@@ -720,6 +728,7 @@ fn gpu_extrusion_zero_height_matches_flat_with_masked_endpoints_and_blends() -> 
                 previous_range: [20.0, 100.0],
                 previous_scale_offset: [3.0, 20.0],
                 previous_extrusion_height: 0.0,
+                clamp_colors: [1; 4],
                 extrusion: [1.0, 1.0, 0.0, 1.0],
                 ..height_uniform()
             };
