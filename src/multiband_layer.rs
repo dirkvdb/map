@@ -64,6 +64,7 @@ struct DrawUniform {
 
 struct DrawTile {
     sampled: [Option<WindowKey>; 3],
+    layers: [[u8; DEFAULT_WINDOW]; 3],
     uniform: wgpu::Buffer,
     bindings: wgpu::BindGroup,
 }
@@ -406,7 +407,7 @@ impl MultibandLayer {
             return visible_tiles(parameters, source);
         }
 
-        let bytes_per_band = self.tile_size as usize * self.tile_size as usize * 5;
+        let bytes_per_band = tiles::band_bytes(self.tile_size);
         let limit = (MAX_GRID_BYTES / (3 * bytes_per_band)).clamp(1, MAX_VISIBLE_TILES);
         // Cached/retained grid heights must not cap the replacement's request LOD.
         extrusion_view::visible_tiles(parameters, &[(source, height)], limit)
@@ -429,10 +430,7 @@ impl MultibandLayer {
             size > 0 && size <= self.device.limits().max_texture_dimension_2d,
             "Unsupported multiband tile size {size}"
         );
-        ensure!(
-            size as u64 * size as u64 * 15 <= MAX_GRID_BYTES as u64,
-            "Multiband tile size exceeds cache budget"
-        );
+        ensure!(tiles::band_bytes(size) <= MAX_GRID_BYTES / 3, "Multiband tile size exceeds cache budget");
         Ok(())
     }
 
@@ -455,7 +453,7 @@ impl MultibandLayer {
     }
 
     fn update_coverage(&mut self, mut visible: Vec<VisibleTile>, now: Instant) -> Vec<VisibleTile> {
-        let bytes_per_band = self.tile_size as usize * self.tile_size as usize * 5;
+        let bytes_per_band = tiles::band_bytes(self.tile_size);
         // Reserve a third window for an accepted frame crossing into its prefetch.
         let tile_limit = (MAX_GRID_BYTES / (3 * bytes_per_band)).clamp(1, MAX_VISIBLE_TILES);
         coarsen_coverage(&mut visible, tile_limit);
@@ -728,12 +726,9 @@ fn paint_draw(
     pipeline: &MultibandPipeline,
     parameters: &RasterFrame,
 ) {
-    for (layer, sampled) in data.layers[..2].iter_mut().zip(draw.sampled) {
-        *layer = sampled.map_or(0, |_| *layer);
-    }
-    if draw.sampled[2].is_none() {
-        data.outgoing[1] = 0.0;
-    }
+    data.layers[0] = u32::from(draw.layers[0][data.layers[0] as usize]);
+    data.layers[1] = u32::from(draw.layers[1][data.layers[1] as usize]);
+    data.outgoing[1] = f32::from(draw.layers[2][data.outgoing[1] as usize]);
     data.layers[3] = debug_status;
     let plan = geometry::projected_plan(parameters, &data.matrix, data.extrusion);
     data.geometry = geometry::with_averaging(plan, data.geometry[3], data.parameters[0]);
@@ -852,9 +847,9 @@ impl MultibandPipeline {
             ..Default::default()
         };
         let empty = WindowTexture {
-            values: tiles::texture(device, 1, 1, wgpu::TextureFormat::R32Float).create_view(&view),
-            mask: tiles::texture(device, 1, 1, wgpu::TextureFormat::R8Unorm).create_view(&view),
-            bytes: 5,
+            values: tiles::texture(device, 1, 1).create_view(&view),
+            layers: [u8::MAX; DEFAULT_WINDOW],
+            bytes: tiles::band_bytes(1),
         };
         Self {
             formats,
@@ -911,15 +906,7 @@ impl MultibandPipeline {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let views = [
-            &textures[0].values,
-            &textures[0].mask,
-            &textures[1].values,
-            &textures[1].mask,
-            &self.palette_view,
-            &textures[2].values,
-            &textures[2].mask,
-        ];
+        let views = [&textures[0].values, &textures[1].values, &textures[2].values, &self.palette_view];
         let mut entries = vec![wgpu::BindGroupEntry {
             binding: 0,
             resource: uniform.as_entire_binding(),
@@ -933,7 +920,12 @@ impl MultibandPipeline {
             layout: &self.layout,
             entries: &entries,
         });
-        DrawTile { sampled, uniform, bindings }
+        DrawTile {
+            sampled,
+            layers: textures.map(|texture| texture.layers),
+            uniform,
+            bindings,
+        }
     }
 }
 
@@ -948,12 +940,16 @@ fn create_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         },
         count: None,
     }];
-    entries.extend((1..=7).map(|binding| wgpu::BindGroupLayoutEntry {
+    entries.extend((1..=4).map(|binding| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
         ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: if binding == 5 {
+            sample_type: if binding == 4 {
+                wgpu::TextureSampleType::Float { filterable: false }
+            } else {
+                wgpu::TextureSampleType::Uint
+            },
+            view_dimension: if binding == 4 {
                 wgpu::TextureViewDimension::D2
             } else {
                 wgpu::TextureViewDimension::D2Array
@@ -1123,9 +1119,9 @@ mod tests {
 
     #[test]
     fn adaptive_windows_recover_to_configured_maximum_after_coverage_reductions() {
-        let bytes = 256 * 256 * 5;
+        let bytes = tiles::band_bytes(256);
         let mut size = DEFAULT_WINDOW;
-        for (tiles, expected) in [(64, 2), (48, 2), (32, 4), (24, 4), (16, 8), (13, 8), (8, 17), (4, 20)] {
+        for (tiles, expected) in [(64, 2), (48, 2), (32, 5), (24, 5), (16, 10), (13, 10), (8, 20), (4, 20)] {
             size = adaptive_window_size(size, DEFAULT_WINDOW, bytes, tiles);
             assert_eq!(size, expected, "Coverage {tiles}");
             assert!(3 * bytes * tiles * size <= MAX_GRID_BYTES);
@@ -1134,7 +1130,7 @@ mod tests {
 
     #[test]
     fn adaptive_windows_do_not_oscillate_on_small_coverage_fluctuations() {
-        let bytes = 256 * 256 * 5;
+        let bytes = tiles::band_bytes(256);
         let mut size = 2;
         for tiles in [64, 60, 56, 48, 56, 64] {
             size = adaptive_window_size(size, DEFAULT_WINDOW, bytes, tiles);
@@ -1144,7 +1140,7 @@ mod tests {
 
     #[test]
     fn adaptive_window_recovery_respects_device_ceiling_and_empty_coverage() {
-        let bytes = 256 * 256 * 5;
+        let bytes = tiles::band_bytes(256);
         assert_eq!(adaptive_window_size(2, 6, bytes, 16), 6);
         assert_eq!(adaptive_window_size(4, 6, bytes, 0), 6);
         assert_eq!(adaptive_window_size(1, 1, bytes, 0), 1);
@@ -1173,7 +1169,7 @@ mod tests {
         layer.pending.insert(key);
         let generation = layer.generation;
         layer.update_coverage(visible[..32].to_vec(), now);
-        assert_eq!(layer.window_size, 4);
+        assert_eq!(layer.window_size, 5);
         assert!(layer.cache.is_empty() && layer.pending.is_empty());
         assert!(layer.generation > generation);
         assert!(layer.clock.is_buffering());
@@ -1453,12 +1449,12 @@ mod tests {
                 Some(crate::raster_source::NumericTile {
                     width: 2,
                     height: 2,
-                    values: vec![0.0, f32::NAN, 8.0, f32::NAN],
+                    values: vec![0.0, f32::INFINITY, 8.0, f32::NAN],
                 }),
                 Some(crate::raster_source::NumericTile {
                     width: 2,
                     height: 2,
-                    values: vec![10.0, 10.0, f32::NAN, f32::NAN],
+                    values: vec![10.0, 10.0, f32::NEG_INFINITY, f32::NAN],
                 }),
             ];
             let texture = tiles::upload_window(&device, &queue, bands, 2)?.expect("nonempty test bands");

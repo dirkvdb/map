@@ -19,6 +19,85 @@ const LOGICAL: [f64; 2] = [1920.0, 1080.0];
 const PIXEL_RATIO: f32 = 2.0;
 const FRAMES: usize = 40;
 
+fn bench_window(present: usize) -> Vec<Option<crate::raster_source::NumericTile>> {
+    let values: Vec<_> = (0..256 * 256).map(|i| if i % 10 == 0 { f32::NAN } else { (i % 256) as f32 }).collect();
+    (0..DEFAULT_WINDOW)
+        .map(|band| {
+            (band < present).then(|| crate::raster_source::NumericTile {
+                width: 256,
+                height: 256,
+                values: values.clone(),
+            })
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "cargo test --release multiband_window_bench -- --ignored --nocapture"]
+fn multiband_window_bench() -> Result<()> {
+    let (device, queue) = device()?;
+    for present in [20, 10, 1] {
+        let mut times = Vec::new();
+        for _ in 0..55 {
+            let data = bench_window(present);
+            let start = Instant::now();
+            let texture = tiles::upload_window(&device, &queue, data, 256)?;
+            queue.submit([]);
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            times.push(start.elapsed());
+            drop(texture);
+        }
+        times[5..].sort();
+        eprintln!("{present} bands: median {:?}, p90 {:?}", times[30], times[50]);
+    }
+    bench_interpolation(device, queue)
+}
+
+fn bench_interpolation(device: wgpu::Device, queue: wgpu::Queue) -> Result<()> {
+    let mut layer = MultibandLayer::new(device.clone(), queue.clone())?;
+    layer.prepare_pipeline(&crate::raster_tiles::test_support::parameters(0.0));
+    let pipeline = layer.pipeline.as_mut().unwrap();
+    pipeline.update_palette(&queue, (ColorMapPreset::Gray, ColorMapDirection::Regular));
+    let window = tiles::upload_window(&device, &queue, bench_window(20), 256)?;
+    let draw = pipeline.draw_tile(&device, [None; 3], [window.as_ref(); 3]);
+    let mut data = DrawUniform {
+        matrix: [[2.0, 0.0, 0.0, 0.0], [0.0, -2.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-1.0, 1.0, 0.0, 1.0]],
+        scale: [1.0, 0.0],
+        next_scale: [1.0, 0.0],
+        range: [0.0, 255.0],
+        next_range: [0.0, 255.0],
+        parameters: [0.5, 1.0, 3840.0, 0.0],
+        ..DrawUniform::zeroed()
+    };
+    let view = target(&device, wgpu::TextureFormat::Rgba8Unorm).create_view(&Default::default());
+    let mut times = Vec::new();
+    for i in 0..110 {
+        let start = Instant::now();
+        data.layers = [i % 20, (i + 1) % 20, 1, 0];
+        queue.write_buffer(&draw.uniform, 0, bytemuck::bytes_of(&data));
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Default::default(),
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&pipeline.pipeline);
+        pass.set_bind_group(0, &draw.bindings, &[]);
+        pass.draw(0..6, 0..1);
+        drop(pass);
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        times.push(start.elapsed());
+    }
+    times[10..].sort();
+    eprintln!("4K interpolation: median {:?}, p90 {:?}", times[60], times[100]);
+    Ok(())
+}
+
 /// MapLibre's camera: world pixels in X/Y and meters in Z to WebGPU clip space.
 fn camera_frame(latitude: f64, longitude: f64, zoom: f64, pitch: f64, bearing: f64) -> RasterFrame {
     let [width, height] = LOGICAL;

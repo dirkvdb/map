@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context as _, Result, ensure};
 use geo::Tile;
 
+use super::clock::DEFAULT_WINDOW;
 use crate::raster_source::{NumericTile, RasterSource};
 
 pub(super) const MAX_JOBS: usize = 4;
@@ -132,8 +133,13 @@ fn run_worker<T>(
 
 pub(super) struct WindowTexture {
     pub values: wgpu::TextureView,
-    pub mask: wgpu::TextureView,
+    // Logical band slots map to packed array layers. Missing slots are out of range.
+    pub layers: [u8; DEFAULT_WINDOW],
     pub bytes: usize,
+}
+
+pub(super) fn band_bytes(size: u32) -> usize {
+    size as usize * size as usize * size_of::<f32>()
 }
 
 pub(super) struct CachedWindow {
@@ -151,16 +157,18 @@ impl CachedWindow {
 
 pub(super) fn upload_window(device: &wgpu::Device, queue: &wgpu::Queue, data: Vec<Option<NumericTile>>, size: u32) -> Result<Option<WindowTexture>> {
     validate_window(&data, size)?;
-    if data.iter().all(Option::is_none) {
+    let count = data.iter().flatten().count();
+    if count == 0 {
         return Ok(None);
     }
-    let layers = data.len() as u32;
-    let values = texture(device, size, layers, wgpu::TextureFormat::R32Float);
-    let mask = texture(device, size, layers, wgpu::TextureFormat::R8Unorm);
-    for (layer, tile) in data.into_iter().enumerate() {
-        if let Some(tile) = tile {
-            upload_band(queue, &values, &mask, layer as u32, tile);
-        }
+    let values = texture(device, size, count as u32);
+    let mut layers = [u8::MAX; DEFAULT_WINDOW];
+    let mut layer = 0;
+    for (slot, tile) in data.into_iter().enumerate() {
+        let Some(tile) = tile else { continue };
+        layers[slot] = layer;
+        write_layer(queue, &values, u32::from(layer), &tile.values, size);
+        layer += 1;
     }
     let view = wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -168,13 +176,14 @@ pub(super) fn upload_window(device: &wgpu::Device, queue: &wgpu::Queue, data: Ve
     };
     Ok(Some(WindowTexture {
         values: values.create_view(&view),
-        mask: mask.create_view(&view),
-        bytes: size as usize * size as usize * layers as usize * 5,
+        layers,
+        bytes: band_bytes(size) * count,
     }))
 }
 
 fn validate_window(data: &[Option<NumericTile>], size: u32) -> Result<()> {
     ensure!(!data.is_empty(), "Multiband tile returned no band slots");
+    ensure!(data.len() <= DEFAULT_WINDOW, "Multiband tile exceeds the maximum window size");
     for tile in data.iter().flatten() {
         ensure!(
             tile.width == size && tile.height == size,
@@ -185,23 +194,7 @@ fn validate_window(data: &[Option<NumericTile>], size: u32) -> Result<()> {
     Ok(())
 }
 
-fn upload_band(queue: &wgpu::Queue, values: &wgpu::Texture, mask: &wgpu::Texture, layer: u32, mut tile: NumericTile) {
-    // Explicit masks avoid WGSL's non-portable NaN handling. Keep valid values raw.
-    let valid: Vec<u8> = tile.values.iter_mut().map(mask_value).collect();
-    write_layer(queue, values, layer, bytemuck::cast_slice(&tile.values), tile.width, 4);
-    write_layer(queue, mask, layer, &valid, tile.width, 1);
-}
-
-fn mask_value(value: &mut f32) -> u8 {
-    if value.is_finite() {
-        255
-    } else {
-        *value = 0.0;
-        0
-    }
-}
-
-pub(super) fn texture(device: &wgpu::Device, size: u32, layers: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
+pub(super) fn texture(device: &wgpu::Device, size: u32, layers: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Multiband raw data"),
         size: wgpu::Extent3d {
@@ -212,21 +205,21 @@ pub(super) fn texture(device: &wgpu::Device, size: u32, layers: u32, format: wgp
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format,
+        format: wgpu::TextureFormat::R32Uint,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
 }
 
-fn write_layer(queue: &wgpu::Queue, texture: &wgpu::Texture, layer: u32, bytes: &[u8], size: u32, stride: u32) {
+fn write_layer(queue: &wgpu::Queue, texture: &wgpu::Texture, layer: u32, pixels: &[f32], size: u32) {
     let mut destination = texture.as_image_copy();
     destination.origin.z = layer;
     queue.write_texture(
         destination,
-        bytes,
+        bytemuck::cast_slice(pixels),
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(size * stride),
+            bytes_per_row: Some(size * 4),
             rows_per_image: Some(size),
         },
         wgpu::Extent3d {
@@ -361,13 +354,6 @@ mod tests {
         assert!(sources[0].numeric_band_tiles_cancellable(tile, 99..100, || false).is_err());
         assert!(sources[0].numeric_band_tiles_cancellable(tile, 1..4, || true).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn nodata_is_zeroed_and_masked_without_touching_valid_raw_values() {
-        let mut values = [f32::NAN, f32::INFINITY, -12.5, 0.0];
-        let mask: Vec<_> = values.iter_mut().map(mask_value).collect();
-        assert_eq!((values, mask), ([0.0, 0.0, -12.5, 0.0], vec![0, 0, 255, 255]));
     }
 
     #[test]

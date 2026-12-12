@@ -39,6 +39,37 @@ fn seed(layer: &mut MultibandLayer, visible: &[VisibleTile], value: Option<f32>)
 }
 
 #[test]
+#[ignore = "requires a native graphics device"]
+fn gpu_sparse_window_fades_in_the_correct_band_after_a_gap() -> Result<()> {
+    let (_directory, bands) = tiles::cog_fixture(3)?;
+    let (device, queue) = device()?;
+    let mut layer = MultibandLayer::new(device, queue)?;
+    let style = PlaybackStyle::default().with_palette(ColorMapPreset::Gray).with_range((0.0, 255.0))?;
+    layer.set_playback(tests::request(&bands, 1.25, 1).with_style(style), 1.0);
+    for tile in visible_tiles(&parameters(0.0), &bands[0]) {
+        let band = |value| {
+            Some(NumericTile {
+                width: 1,
+                height: 1,
+                values: vec![value],
+            })
+        };
+        let texture = tiles::upload_window(&layer.device, &layer.queue, vec![band(0.0), None, band(255.0)], 1)?;
+        let key = WindowKey {
+            tile: tile.canonical(),
+            start: 0,
+        };
+        let window = CachedWindow { texture, used: 0 };
+        assert_eq!(window.bytes(), 8);
+        layer.cache_bytes += window.bytes();
+        layer.cache.insert(key, window);
+    }
+    let result = image(&mut layer, 0.0)?;
+    assert_eq!(result.get_pixel(32, 32).0, [64; 4]);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a native graphics device; deterministic local tiles, no network"]
 fn gpu_zoom_coverage_retains_the_accepted_multiband_frame_until_all_tiles_are_ready() -> Result<()> {
     let (_directory, bands) = tiles::cog_fixture(3)?;
