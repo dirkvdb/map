@@ -149,8 +149,7 @@ fn normalized_mercator(coordinate: Coordinate) -> Point<f64> {
     )
 }
 
-fn intersects_bounds(tile: VisibleTile, bounds: LatLonBounds) -> bool {
-    let tile_bounds = tile.canonical().bounds();
+fn intersects_bounds(tile_bounds: LatLonBounds, bounds: LatLonBounds) -> bool {
     if bounds.west() <= bounds.east() {
         tile_bounds.intersects(&bounds)
     } else {
@@ -209,17 +208,33 @@ fn tiles_at_zoom(parameters: &RasterFrame, z: i32, bounds: &[LatLonBounds]) -> V
     for y in top..bottom {
         for x in left..right {
             let tile = VisibleTile { z, x, y };
-            if bounds.iter().any(|bounds| intersects_bounds(tile, *bounds)) {
+            let tile_bounds = tile.canonical().bounds();
+            if bounds.iter().any(|bounds| intersects_bounds(tile_bounds, *bounds)) {
                 tiles.push(tile);
             }
         }
     }
-    // Scheduling nearest the camera first makes sparse cache misses useful sooner.
-    tiles.sort_by(|a, b| {
-        let distance = |tile: &VisibleTile| (tile.x as f64 + 0.5 - center_x * n).hypot(f64::from(tile.y) + 0.5 - center_y * n);
-        distance(a).total_cmp(&distance(b))
-    });
+    sort_nearest(&mut tiles, z, [center_x, center_y], false);
     tiles
+}
+
+// All tiles in a coverage grid share a zoom. Squared distances preserve
+// nearest-first scheduling without a square root on every comparison.
+fn sort_nearest(tiles: &mut [VisibleTile], z: i32, [x, y]: [f64; 2], globe: bool) {
+    let n = f64::from(1_u32 << z);
+    let center_x = if globe { x.rem_euclid(1.0) } else { x } * n;
+    let center_y = y * n;
+    let distance = |tile: &VisibleTile| {
+        let dx = if globe {
+            let dx = (f64::from(tile.canonical().x) + 0.5 - center_x).abs();
+            dx.min(n - dx)
+        } else {
+            tile.x as f64 + 0.5 - center_x
+        };
+        let dy = f64::from(tile.y) + 0.5 - center_y;
+        dx * dx + dy * dy
+    };
+    tiles.sort_unstable_by(|a, b| distance(a).total_cmp(&distance(b)).then(a.y.cmp(&b.y)).then(a.x.cmp(&b.x)));
 }
 
 pub(crate) fn active_globe(parameters: &RasterFrame) -> bool {
@@ -232,7 +247,8 @@ pub(crate) fn active_globe(parameters: &RasterFrame) -> bool {
 fn globe_tiles(parameters: &RasterFrame, mut z: i32, bounds: &[LatLonBounds], limit: usize, height: Option<f64>) -> Vec<VisibleTile> {
     loop {
         if let Some(mut tiles) = globe_coverage(parameters, z, bounds, limit, height) {
-            sort_globe_tiles(&mut tiles, parameters);
+            let center = normalized_mercator(Coordinate::latlon(parameters.latitude, parameters.longitude));
+            sort_nearest(&mut tiles, z, [center.x(), center.y()], true);
             return tiles;
         }
         z -= 1;
@@ -240,6 +256,7 @@ fn globe_tiles(parameters: &RasterFrame, mut z: i32, bounds: &[LatLonBounds], li
 }
 
 fn globe_coverage(parameters: &RasterFrame, z: i32, bounds: &[LatLonBounds], limit: usize, height: Option<f64>) -> Option<Vec<VisibleTile>> {
+    let visible = globe_visibility(parameters, height);
     let mut pending = vec![VisibleTile { z: 0, x: 0, y: 0 }];
     let mut tiles = Vec::new();
     let mut visits = 0;
@@ -248,14 +265,11 @@ fn globe_coverage(parameters: &RasterFrame, z: i32, bounds: &[LatLonBounds], lim
         if visits > MAX_GLOBE_VISITS {
             return None;
         }
-        if !bounds.iter().any(|bounds| intersects_bounds(tile, *bounds)) {
+        let tile_bounds = tile.canonical().bounds();
+        if !bounds.iter().any(|bounds| intersects_bounds(tile_bounds, *bounds)) {
             continue;
         }
-        let visible = match height {
-            Some(height) => globe_volume_visible(parameters, tile, height),
-            None => globe_tile_visible(parameters, tile),
-        };
-        if !visible {
+        if !visible(tile, tile_bounds) {
             continue;
         }
         if tile.z < z {
@@ -268,16 +282,6 @@ fn globe_coverage(parameters: &RasterFrame, z: i32, bounds: &[LatLonBounds], lim
         }
     }
     Some(tiles)
-}
-
-fn sort_globe_tiles(tiles: &mut [VisibleTile], parameters: &RasterFrame) {
-    let center = normalized_mercator(Coordinate::latlon(parameters.latitude, parameters.longitude));
-    let distance = |tile: &VisibleTile| {
-        let n = f64::from(1_u32 << tile.z);
-        let dx = (f64::from(tile.canonical().x) + 0.5 - center.x().rem_euclid(1.0) * n).abs();
-        dx.min(n - dx).hypot(f64::from(tile.y) + 0.5 - center.y() * n)
-    };
-    tiles.sort_by(|a, b| distance(a).total_cmp(&distance(b)).then(a.y.cmp(&b.y)).then(a.x.cmp(&b.x)));
 }
 
 /// Native's Mercator fallback includes world wrap, unlike its sphere input.
@@ -319,8 +323,7 @@ fn globe_mercator_ranges(parameters: &RasterFrame, tile: VisibleTile) -> [Range;
 
 /// A spherical cap encloses the *entire* curved tile, not just its corners.
 /// The latitude/longitude path bounds angular distance by the sum of its arcs.
-fn sphere_ranges(tile: VisibleTile) -> [Range; 3] {
-    let bounds = tile.canonical().bounds();
+fn sphere_ranges(bounds: LatLonBounds) -> [Range; 3] {
     let latitude = ((bounds.north() + bounds.south()) * 0.5).to_radians();
     let longitude = ((bounds.west() + bounds.east()) * 0.5).to_radians();
     let radius = ((bounds.north() - bounds.south() + bounds.east() - bounds.west()) * 0.5)
@@ -348,25 +351,36 @@ fn product_range(a: Range, b: Range) -> Range {
     ]
 }
 
-fn globe_tile_visible(parameters: &RasterFrame, tile: VisibleTile) -> bool {
-    if !parameters
+// Validate the projection once per traversal. Blended volumes have a different
+// flat matrix and horizon depth than surfaces, so conservatively keep them.
+fn globe_visibility(parameters: &RasterFrame, height: Option<f64>) -> impl Fn(VisibleTile, LatLonBounds) -> bool {
+    let valid = parameters
         .globe_projection
         .iter()
-        .chain(&parameters.mercator_projection)
         .chain(&parameters.globe_clipping_plane)
-        .all(|value| value.is_finite())
-        || !parameters.depth_offset.is_finite()
-    {
-        return true;
+        .all(|value| value.is_finite());
+    let cull = valid
+        && match height {
+            Some(height) => height.is_finite() && parameters.projection_transition.is_finite() && parameters.projection_transition > 0.999,
+            None => parameters.depth_offset.is_finite() && parameters.mercator_projection.iter().all(|value| value.is_finite()),
+        };
+    move |tile, bounds| {
+        !cull
+            || match height {
+                Some(height) => globe_volume_visible(parameters, bounds, height),
+                None => globe_tile_visible(parameters, tile, bounds),
+            }
     }
-    let sphere = sphere_ranges(tile);
-    let mercator = globe_mercator_ranges(parameters, tile);
+}
+
+fn globe_tile_visible(parameters: &RasterFrame, tile: VisibleTile, bounds: LatLonBounds) -> bool {
+    let sphere = sphere_ranges(bounds);
     // Native snaps to the full globe path above 0.999, before interpolation.
-    let blend = if parameters.projection_transition > 0.999 {
-        1.0
-    } else {
-        parameters.projection_transition
-    };
+    let blend = parameters.projection_transition;
+    if blend > 0.999 {
+        return inside_globe_frustum(&parameters.globe_projection, &sphere) && globe_depth_visible(parameters, &sphere);
+    }
+    let mercator = globe_mercator_ranges(parameters, tile);
     for (row, sign) in [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0), (3, 0.0)] {
         let plane = |matrix: &[f64; 16]| std::array::from_fn(|axis| matrix[axis * 4 + 3] + sign * matrix[axis * 4 + row]);
         let globe = linear_range(plane(&parameters.globe_projection), &sphere);
@@ -377,36 +391,31 @@ fn globe_tile_visible(parameters: &RasterFrame, tile: VisibleTile) -> bool {
     }
     // During blending globe projection changes horizon depth, not a hard hemisphere
     // discard. Omitting depth rejection there deliberately retains extra tiles.
-    blend < 1.0 || globe_depth_visible(parameters, &sphere)
+    true
 }
 
-fn globe_volume_visible(parameters: &RasterFrame, tile: VisibleTile, height: f64) -> bool {
-    let transition = parameters.projection_transition;
-    if !(0..=22).contains(&tile.z) || !height.is_finite() || !transition.is_finite() || transition <= 0.999 {
-        // Blended volumes use a different flat matrix and horizon depth than surfaces.
-        return true;
-    }
+fn globe_volume_visible(parameters: &RasterFrame, bounds: LatLonBounds, height: f64) -> bool {
     let matrix = &parameters.globe_projection;
     let horizon = parameters.globe_clipping_plane;
-    if !matrix.iter().chain(&horizon).all(|value| value.is_finite()) {
-        return true;
-    }
     // Match the sphere radius in raster_projection.wgsl. Pad the unit ranges
     // for the shader's f32 tile coordinates and trigonometry before raising them.
     let radius = 1.0 + height.max(0.0) / 6_371_008.8;
-    let volume = sphere_ranges(tile).map(|[low, high]| {
+    let volume = sphere_ranges(bounds).map(|[low, high]| {
         let low = low - 2e-6;
         let high = high + 2e-6;
         [low.min(low * radius), high.max(high * radius)]
     });
-    let frustum = [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0), (3, 0.0)];
-    let outside = frustum.into_iter().any(|(row, sign)| {
-        let plane = std::array::from_fn(|axis| matrix[axis * 4 + 3] + sign * matrix[axis * 4 + row]);
-        linear_range(plane, &volume)[1] < -1e-8
-    });
     // Flat fallback during an extrusion fade can use surface depth offset.
     let behind_horizon = parameters.depth_offset == 0.0 && linear_range(horizon, &volume)[1] < -1e-8;
-    !outside && !behind_horizon
+    !behind_horizon && inside_globe_frustum(matrix, &volume)
+}
+
+fn inside_globe_frustum(matrix: &[f64; 16], volume: &[Range; 3]) -> bool {
+    let frustum = [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0), (3, 0.0)];
+    !frustum.into_iter().any(|(row, sign)| {
+        let plane = std::array::from_fn(|axis| matrix[axis * 4 + 3] + sign * matrix[axis * 4 + row]);
+        linear_range(plane, volume)[1] < -1e-8
+    })
 }
 
 fn globe_depth_visible(parameters: &RasterFrame, sphere: &[Range; 3]) -> bool {
@@ -451,6 +460,25 @@ mod tests {
     use std::{collections::HashSet, path::Path};
 
     use super::*;
+
+    fn intersects_bounds(tile: VisibleTile, bounds: LatLonBounds) -> bool {
+        super::intersects_bounds(tile.canonical().bounds(), bounds)
+    }
+
+    pub(super) fn time_coverage(label: &str, iterations: u32, mut coverage: impl FnMut() -> Vec<VisibleTile>) {
+        let expected = coverage();
+        assert!(!expected.is_empty());
+        let mut times = Vec::new();
+        for _ in 0..31 {
+            let start = std::time::Instant::now();
+            for _ in 0..iterations {
+                std::hint::black_box(coverage());
+            }
+            times.push(start.elapsed() / iterations);
+        }
+        times.sort();
+        eprintln!("{label}: {} tiles, median {:?}, p90 {:?}", expected.len(), times[15], times[27]);
+    }
 
     pub(super) fn coverage_source(path: &Path, [west, south, east, north]: [f64; 4]) -> Result<Arc<RasterSource>> {
         crate::raster_source::test_support::write_raster(path, 4326, 1)?;

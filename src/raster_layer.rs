@@ -481,7 +481,7 @@ impl RasterLayer {
         let mut tiles = visible.to_vec();
         if sources.iter().any(|(_, height)| *height > 0.0) {
             let height = extrusion_view::maximum_height(parameters, &sources);
-            tiles.retain(|tile| extrusion_view::tile_visible(parameters, *tile, height));
+            tiles.retain(extrusion_view::visibility_filter(parameters, height));
             geometry::sort_tiles(parameters, &mut tiles);
         }
         tiles

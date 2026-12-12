@@ -5,6 +5,27 @@ use anyhow::Result;
 use super::*;
 use crate::raster_tiles::{test_support::parameters, tests::coverage_source};
 
+#[test]
+#[ignore = "cargo test --release coverage_bench -- --ignored --nocapture --test-threads=1"]
+fn extrusion_coverage_bench() {
+    let p = orthographic(6.0, 0.0, 0.0, 1536.0, 35.0);
+    let bounds = [[-180.0, -85.0, 180.0, 85.0].into()];
+    let height = 1000.0;
+    let coverage = || {
+        let view = View::new(std::hint::black_box(&p), height);
+        let mut tiles = view.coverage(7, &bounds, 256).unwrap();
+        super::super::sort_nearest(&mut tiles, 7, view.origin, false);
+        tiles
+    };
+    super::super::tests::time_coverage("extrusion coverage", 100, coverage);
+    let visible = coverage();
+    super::super::tests::time_coverage("extrusion draw culling", 200, || {
+        let mut tiles = visible.clone();
+        tiles.retain(visibility_filter(&p, height));
+        tiles
+    });
+}
+
 fn orthographic(zoom: f64, longitude: f64, latitude: f64, half_span: f64, bearing: f64) -> RasterFrame {
     let mut p = parameters(zoom);
     p.longitude = longitude;

@@ -2,6 +2,14 @@ use std::collections::HashSet;
 
 use super::*;
 
+fn globe_tile_visible(parameters: &RasterFrame, tile: VisibleTile) -> bool {
+    globe_visibility(parameters, None)(tile, tile.canonical().bounds())
+}
+
+fn globe_volume_visible(parameters: &RasterFrame, tile: VisibleTile, height: f64) -> bool {
+    globe_visibility(parameters, Some(height))(tile, tile.canonical().bounds())
+}
+
 fn parameters() -> RasterFrame {
     let mut parameters = tests::coverage_parameters();
     parameters.globe = true;
@@ -14,6 +22,21 @@ fn parameters() -> RasterFrame {
 
 fn world_bounds() -> [LatLonBounds; 1] {
     [[-180.0, -85.0511287798066, 180.0, 85.0511287798066].into()]
+}
+
+#[test]
+#[ignore = "cargo test --release coverage_bench -- --ignored --nocapture --test-threads=1"]
+fn surface_coverage_bench() {
+    let bounds = world_bounds();
+    let mut flat = tests::coverage_parameters();
+    flat.zoom = 6.0;
+    flat.width = 3840.0;
+    flat.height = 2160.0;
+    tests::time_coverage("4K flat", 200, || tiles_at_zoom(std::hint::black_box(&flat), 7, &bounds));
+    let globe = parameters();
+    tests::time_coverage("globe", 5, || tiles_at_zoom(std::hint::black_box(&globe), 6, &bounds));
+    let blend = dateline_blend_parameters(179.99);
+    tests::time_coverage("dateline blend", 100, || tiles_at_zoom(std::hint::black_box(&blend), 12, &bounds));
 }
 
 #[test]
@@ -71,7 +94,11 @@ fn globe_antimeridian_coverage_is_canonical_and_respects_source_bounds() {
     assert!(!tiles.is_empty());
     assert!(tiles.iter().any(|tile| tile.x == 0));
     assert!(tiles.iter().any(|tile| tile.x == 63));
-    assert!(tiles.iter().all(|tile| (0..64).contains(&tile.x) && intersects_bounds(*tile, bounds[0])));
+    assert!(
+        tiles
+            .iter()
+            .all(|tile| (0..64).contains(&tile.x) && intersects_bounds(tile.canonical().bounds(), bounds[0]))
+    );
     assert_eq!(tiles.len(), tiles.iter().map(|tile| tile.canonical()).collect::<HashSet<_>>().len());
     parameters.longitude = -180.0;
     assert_eq!(tiles, tiles_at_zoom(&parameters, 6, &bounds));
@@ -181,8 +208,8 @@ fn globe_invalid_projection_fails_open_with_bounded_coverage() {
 fn globe_surface_ranges_enclose_curved_tile_edges_and_interior() {
     for (z, x, y) in [(0, 0, 0), (1, 0, 0), (3, 7, 0), (6, 15, 32), (22, 1_234_567, 2_000_000)] {
         let tile = VisibleTile { z, x, y };
-        let ranges = sphere_ranges(tile);
         let bounds = tile.canonical().bounds();
+        let ranges = sphere_ranges(bounds);
         for x in 0..=16 {
             for y in 0..=16 {
                 let longitude = (bounds.west() + (bounds.east() - bounds.west()) * f64::from(x) / 16.0).to_radians();

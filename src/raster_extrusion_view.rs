@@ -40,7 +40,7 @@ pub fn visible_tiles(parameters: &RasterFrame, sources: &[(&RasterSource, f32)],
     let view = View::new(parameters, height);
     loop {
         if let Some(mut tiles) = view.coverage(z, &bounds, tile_limit) {
-            sort_tiles(&mut tiles, view.origin);
+            super::sort_nearest(&mut tiles, z, view.origin, false);
             return tiles;
         }
         z -= 1;
@@ -61,15 +61,27 @@ pub fn maximum_height(parameters: &RasterFrame, sources: &[(&RasterSource, f32)]
 /// Blended globe, non-finite projection/height, or unsupported zoom inputs fail
 /// open; this helper never enumerates tiles.
 pub fn tile_visible(parameters: &RasterFrame, tile: VisibleTile, maxheight: f64) -> bool {
-    if super::active_globe(parameters) {
-        return super::globe_volume_visible(parameters, tile, maxheight);
-    }
-    if !(0..=22).contains(&tile.z) || !maxheight.is_finite() {
-        return true;
-    }
+    visibility_filter(parameters, maxheight)(&tile)
+}
+
+/// Prepare the camera-relative clip planes once for a retained grid.
+pub fn visibility_filter(parameters: &RasterFrame, maxheight: f64) -> impl Fn(&VisibleTile) -> bool {
+    let globe = super::active_globe(parameters).then(|| super::globe_visibility(parameters, Some(maxheight)));
     let origin = camera_origin(parameters);
-    let planes = clip_planes(parameters, origin, maxheight.max(0.0));
-    planes.is_none_or(|planes| box_visible(&planes, origin, tile))
+    let planes = if globe.is_some() || !maxheight.is_finite() {
+        None
+    } else {
+        clip_planes(parameters, origin, maxheight.max(0.0))
+    };
+    move |&tile: &VisibleTile| {
+        if !(0..=22).contains(&tile.z) {
+            return true;
+        }
+        if let Some(visible) = &globe {
+            return visible(tile, tile.canonical().bounds());
+        }
+        planes.as_ref().is_none_or(|planes| box_visible(planes, origin, tile))
+    }
 }
 
 struct View {
@@ -99,7 +111,8 @@ impl View {
             return Some(Vec::new());
         }
         let mut pending: Vec<_> = (left.floor() as i64..right.ceil() as i64).map(|x| VisibleTile { z: 0, x, y: 0 }).collect();
-        let mut canonical = HashSet::new();
+        // Only multiple world copies can visit the same canonical leaf twice.
+        let mut canonical = (pending.len() > 1).then(HashSet::new);
         let mut tiles = Vec::new();
         let mut visits = 0;
         while let Some(tile) = pending.pop() {
@@ -114,11 +127,14 @@ impl View {
                 push_children(&mut pending, tile);
                 continue;
             }
-            canonical.insert(tile.canonical());
-            if z > 0 && canonical.len() > tile_limit {
+            tiles.push(tile);
+            let count = canonical.as_mut().map_or(tiles.len(), |seen| {
+                seen.insert(tile.canonical());
+                seen.len()
+            });
+            if z > 0 && count > tile_limit {
                 return None;
             }
-            tiles.push(tile);
         }
         Some(tiles)
     }
@@ -128,12 +144,11 @@ impl View {
         let x = tile.x as f64 / n;
         let y = f64::from(tile.y) / n;
         let [left, top, right, bottom] = self.bounds;
-        x < right
-            && x + 1.0 / n > left
-            && y < bottom
-            && y + 1.0 / n > top
-            && bounds.iter().any(|bounds| intersects_bounds(tile, *bounds))
-            && self.planes.as_ref().is_none_or(|planes| box_visible(planes, self.origin, tile))
+        if x >= right || x + 1.0 / n <= left || y >= bottom || y + 1.0 / n <= top {
+            return false;
+        }
+        let tile_bounds = tile.canonical().bounds();
+        bounds.iter().any(|bounds| intersects_bounds(tile_bounds, *bounds)) && self.planes.as_ref().is_none_or(|planes| box_visible(planes, self.origin, tile))
     }
 }
 
@@ -147,16 +162,6 @@ pub(super) fn push_children(pending: &mut Vec<VisibleTile>, tile: VisibleTile) {
             });
         }
     }
-}
-
-fn sort_tiles(tiles: &mut [VisibleTile], origin: [f64; 2]) {
-    tiles.sort_by(|a, b| {
-        let distance = |tile: &VisibleTile| {
-            let n = f64::from(1_u32 << tile.z);
-            (tile.x as f64 + 0.5 - origin[0] * n).hypot(f64::from(tile.y) + 0.5 - origin[1] * n)
-        };
-        distance(a).total_cmp(&distance(b)).then(a.y.cmp(&b.y)).then(a.x.cmp(&b.x))
-    });
 }
 
 fn camera_origin(parameters: &RasterFrame) -> [f64; 2] {
@@ -220,17 +225,17 @@ fn clip_planes(parameters: &RasterFrame, origin: [f64; 2], height: f64) -> Optio
 
 fn box_visible(planes: &[Plane; 6], origin: [f64; 2], tile: VisibleTile) -> bool {
     let n = f64::from(1_u32 << tile.z);
-    let corners: [[f64; 3]; 8] = std::array::from_fn(|corner| {
-        [
-            (tile.x as f64 + (corner & 1) as f64) / n - origin[0],
-            (f64::from(tile.y) + ((corner >> 1) & 1) as f64) / n - origin[1],
-            (corner >> 2) as f64,
-        ]
-    });
-    !planes.iter().any(|plane| {
-        corners
-            .iter()
-            .all(|p| plane[0] * p[0] + plane[1] * p[1] + plane[2] * p[2] + plane[3] < -PLANE_EPSILON)
+    let x = tile.x as f64;
+    let y = f64::from(tile.y);
+    let left = x / n - origin[0];
+    let right = (x + 1.0) / n - origin[0];
+    let top = y / n - origin[1];
+    let bottom = (y + 1.0) / n - origin[1];
+    // Only the corner furthest along each plane normal can maximize its dot product.
+    planes.iter().all(|&[a, b, c, d]| {
+        let x = if a < 0.0 { left } else { right };
+        let y = if b < 0.0 { top } else { bottom };
+        a * x + b * y + c.max(0.0) + d >= -PLANE_EPSILON
     })
 }
 
