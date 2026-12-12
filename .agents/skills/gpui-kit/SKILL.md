@@ -105,7 +105,7 @@ gpui_kit::application()
         gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| AppView::new(window, cx))
         })
-        .expect("failed to open window");
+        .detach_and_log_err(cx);
     });
 ```
 
@@ -200,6 +200,7 @@ fetch the component's `.md` doc.
 | `Collapsible`     | `collapsible::Collapsible`                                               | Single collapsible        |
 | `GroupBox`        | `group_box::GroupBox`                                                    | Labeled container         |
 | `Resizable`       | `resizable::{h_resizable, v_resizable, resizable_panel, ResizableState}` | Draggable split panes     |
+| `ResizeHandle`    | `resizable::{resize_handle, HandleEdge}`                                 | Standalone resize edge    |
 | `Scrollbar`       | `scroll::Scrollbar`                                                      | Custom scrollbar          |
 
 ### Data Display
