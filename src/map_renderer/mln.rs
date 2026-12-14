@@ -35,6 +35,7 @@ const FRAME_WAIT: Duration = Duration::from_millis(16);
 const RASTER_SOURCE: &str = "local-raster";
 const RASTER_LAYER: &str = "local-raster-layer";
 const VECTOR_SOURCE: &str = "local-vector";
+const VECTOR_QUERY_TOLERANCE: f64 = 4.0;
 
 pub(super) struct RustMap {
     map: Map,
@@ -300,10 +301,10 @@ impl RustMap {
 
     pub(super) fn query_vector_features(&mut self, (x, y): (f64, f64)) -> Result<Vec<Value>> {
         let Some(source) = &self.vector else { return Ok(Vec::new()) };
-        let geometry = if source.points_only() {
+        let geometry = if source.points_or_lines_only() {
             RenderedQueryGeometry::Box {
-                min: ScreenCoordinate::new(x - 4.0, y - 4.0),
-                max: ScreenCoordinate::new(x + 4.0, y + 4.0),
+                min: ScreenCoordinate::new(x - VECTOR_QUERY_TOLERANCE, y - VECTOR_QUERY_TOLERANCE),
+                max: ScreenCoordinate::new(x + VECTOR_QUERY_TOLERANCE, y + VECTOR_QUERY_TOLERANCE),
             }
         } else {
             RenderedQueryGeometry::Point(ScreenCoordinate::new(x, y))

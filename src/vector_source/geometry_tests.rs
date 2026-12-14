@@ -10,45 +10,47 @@ fn features(geometries: &[Value]) -> Vec<Value> {
 }
 
 #[test]
-fn materialized_points_only_accepts_points_multipoints_and_their_combination() {
+fn materialized_points_or_lines_only_accepts_points_lines_and_their_combination() {
     let point = json!({"type": "Point", "coordinates": [4, 51]});
     let point_z = json!({"type": "Point", "coordinates": [4, 51, 7]});
     let multipoint = json!({"type": "MultiPoint", "coordinates": [[4, 51], [5, 52]]});
     let multipoint_z = json!({"type": "MultiPoint", "coordinates": [[4, 51, 7], [5, 52, 8]]});
+    let line = json!({"type": "LineString", "coordinates": [[4, 51], [5, 52]]});
+    let multiline = json!({"type": "MultiLineString", "coordinates": [[[4, 51], [5, 52]]]});
     for geometries in [
         vec![point.clone()],
         vec![point_z.clone()],
         vec![multipoint.clone()],
         vec![multipoint_z.clone()],
-        vec![point, point_z, multipoint, multipoint_z],
+        vec![line.clone()],
+        vec![multiline.clone()],
+        vec![point, point_z, multipoint, multipoint_z, line, multiline],
     ] {
-        assert!(geojson_points_only(&features(&geometries)), "geometries={geometries:?}");
+        assert!(geojson_points_or_lines_only(&features(&geometries)), "geometries={geometries:?}");
     }
 }
 
 #[test]
-fn materialized_points_only_rejects_nonpoints_unknown_and_collections() {
+fn materialized_points_or_lines_only_rejects_polygons_unknown_and_collections() {
     let point = json!({"type": "Point", "coordinates": [4, 51]});
     for geometry in [
-        json!({"type": "LineString", "coordinates": [[4, 51], [5, 52]]}),
         json!({"type": "Polygon", "coordinates": [[[4, 51], [5, 51], [5, 52], [4, 51]]]}),
-        json!({"type": "MultiLineString", "coordinates": [[[4, 51], [5, 52]]]}),
         json!({"type": "MultiPolygon", "coordinates": [[[[4, 51], [5, 51], [5, 52], [4, 51]]]]}),
         json!({"type": "GeometryCollection", "geometries": [point]}),
         json!({"type": "Unknown", "coordinates": [4, 51]}),
         Value::Null,
     ] {
-        assert!(!geojson_points_only(&features(std::slice::from_ref(&geometry))), "geometry={geometry}");
+        assert!(!geojson_points_or_lines_only(&features(std::slice::from_ref(&geometry))), "geometry={geometry}");
         assert!(
-            !geojson_points_only(&features(&[point.clone(), geometry.clone()])),
+            !geojson_points_or_lines_only(&features(&[point.clone(), geometry.clone()])),
             "mixed point and geometry={geometry}"
         );
     }
 }
 
 #[test]
-fn materialized_points_only_rejects_empty_and_malformed_geometries() {
-    assert!(!geojson_points_only(&[]));
+fn materialized_points_or_lines_only_rejects_empty_and_malformed_geometries() {
+    assert!(!geojson_points_or_lines_only(&[]));
     for geometry in [
         json!({}),
         json!({"type": "Point"}),
@@ -66,10 +68,15 @@ fn materialized_points_only_rejects_empty_and_malformed_geometries() {
         json!({"type": "MultiPoint", "coordinates": [[4, 51], []]}),
         json!({"type": "MultiPoint", "coordinates": [[4, 51], [5]]}),
         json!({"type": "MultiPoint", "coordinates": [[4, 51], [5, null]]}),
+        json!({"type": "LineString", "coordinates": [[4, 51]]}),
+        json!({"type": "LineString", "coordinates": [4, 51]}),
+        json!({"type": "LineString", "coordinates": [[4, 51], [5, null]]}),
+        json!({"type": "MultiLineString", "coordinates": []}),
+        json!({"type": "MultiLineString", "coordinates": [[[4, 51]]]}),
     ] {
-        assert!(!geojson_points_only(&features(std::slice::from_ref(&geometry))), "geometry={geometry}");
+        assert!(!geojson_points_or_lines_only(&features(std::slice::from_ref(&geometry))), "geometry={geometry}");
     }
-    assert!(!geojson_points_only(&[json!({"type": "Feature", "properties": {}})]));
+    assert!(!geojson_points_or_lines_only(&[json!({"type": "Feature", "properties": {}})]));
 }
 
 #[test]
@@ -83,9 +90,10 @@ fn open_retains_materialized_geometry_classification() -> Result<()> {
         ("point", vec![point.clone()], true),
         ("multipoint", vec![multipoint.clone()], true),
         ("point_and_multipoint", vec![point.clone(), multipoint], true),
-        ("line", vec![line.clone()], false),
+        ("line", vec![line.clone()], true),
         ("polygon", vec![polygon.clone()], false),
-        ("mixed_line", vec![point.clone(), line], false),
+        ("mixed_line", vec![point.clone(), line.clone()], true),
+        ("line_and_polygon", vec![line, polygon.clone()], false),
         ("mixed_polygon", vec![point.clone(), polygon], false),
         ("null", vec![Value::Null], false),
         ("point_and_null", vec![point, Value::Null], false),
@@ -96,20 +104,20 @@ fn open_retains_materialized_geometry_classification() -> Result<()> {
         std::fs::write(&path, serde_json::to_vec(&data)?)?;
         let source = VectorSource::open(&path)?.context("Expected materialized vector source")?.remove(0);
         std::fs::remove_file(path)?;
-        assert_eq!(source.points_only(), expected, "dataset={name}");
+        assert_eq!(source.points_or_lines_only(), expected, "dataset={name}");
     }
     Ok(())
 }
 
 #[test]
-fn tiled_schema_points_only_flattens_z_m_and_rejects_unknown_or_nonpoints_without_features() -> Result<()> {
+fn tiled_schema_points_or_lines_only_flattens_z_m_and_rejects_unknown_or_nonpoints_without_features() -> Result<()> {
     for (base, expected) in [
         (OGRwkbGeometryType::wkbPoint, true),
         (OGRwkbGeometryType::wkbMultiPoint, true),
         (OGRwkbGeometryType::wkbUnknown, false),
         (OGRwkbGeometryType::wkbNone, false),
-        (OGRwkbGeometryType::wkbLineString, false),
-        (OGRwkbGeometryType::wkbMultiLineString, false),
+        (OGRwkbGeometryType::wkbLineString, true),
+        (OGRwkbGeometryType::wkbMultiLineString, true),
         (OGRwkbGeometryType::wkbPolygon, false),
         (OGRwkbGeometryType::wkbMultiPolygon, false),
         (OGRwkbGeometryType::wkbGeometryCollection, false),
@@ -118,39 +126,44 @@ fn tiled_schema_points_only_flattens_z_m_and_rejects_unknown_or_nonpoints_withou
             let ty = geometry_type_set_modifier(base, z, m);
             let mut dataset = gdal::DriverManager::get_driver_by_name("Memory")?.create_vector_only("")?;
             let layer = dataset.create_layer(LayerOptions { ty, ..Default::default() })?;
-            assert_eq!(schema_points_only(layer.defn()), expected, "geometry type={ty}, Z={z}, M={m}");
+            assert_eq!(schema_points_or_lines_only(layer.defn()), expected, "geometry type={ty}, Z={z}, M={m}");
         }
     }
     Ok(())
 }
 
 #[test]
-fn tiled_schema_points_only_accepts_legacy_25d_point_types() -> Result<()> {
-    for ty in [OGRwkbGeometryType::wkbPoint25D, OGRwkbGeometryType::wkbMultiPoint25D] {
+fn tiled_schema_points_or_lines_only_accepts_legacy_25d_point_types() -> Result<()> {
+    for ty in [
+        OGRwkbGeometryType::wkbPoint25D,
+        OGRwkbGeometryType::wkbMultiPoint25D,
+        OGRwkbGeometryType::wkbLineString25D,
+        OGRwkbGeometryType::wkbMultiLineString25D,
+    ] {
         let mut dataset = gdal::DriverManager::get_driver_by_name("Memory")?.create_vector_only("")?;
         let layer = dataset.create_layer(LayerOptions { ty, ..Default::default() })?;
-        assert!(schema_points_only(layer.defn()), "geometry type={ty}");
+        assert!(schema_points_or_lines_only(layer.defn()), "geometry type={ty}");
     }
     Ok(())
 }
 
 #[test]
-fn tiled_schema_points_only_keeps_unknown_false_for_point_and_mixed_contents() -> Result<()> {
+fn tiled_schema_points_or_lines_only_keeps_unknown_false_for_point_and_mixed_contents() -> Result<()> {
     let mut dataset = gdal::DriverManager::get_driver_by_name("Memory")?.create_vector_only("")?;
     let mut layer = dataset.create_layer(LayerOptions {
         ty: OGRwkbGeometryType::wkbUnknown,
         ..Default::default()
     })?;
     layer.create_feature(Geometry::from_wkt("POINT (4 51)")?)?;
-    assert!(!schema_points_only(layer.defn()));
+    assert!(!schema_points_or_lines_only(layer.defn()));
     layer.create_feature(Geometry::from_wkt("LINESTRING (4 51, 5 52)")?)?;
-    assert!(!schema_points_only(layer.defn()));
+    assert!(!schema_points_or_lines_only(layer.defn()));
     Ok(())
 }
 
 #[test]
-fn points_only_is_retained_by_clone_property_selection_and_restyling() -> Result<()> {
-    for points_only in [true, false] {
+fn points_or_lines_only_is_retained_by_clone_property_selection_and_restyling() -> Result<()> {
+    for points_or_lines_only in [true, false] {
         for data in [
             VectorData::GeoJson(Arc::new("{\"type\":\"FeatureCollection\",\"features\":[]}".to_owned())),
             VectorData::Tiled {
@@ -171,13 +184,13 @@ fn points_only_is_retained_by_clone_property_selection_and_restyling() -> Result
                         range: (2.0, 3.0),
                     },
                 ],
-                points_only,
+                points_or_lines_only,
             );
             let cloned = source.clone();
             let selected = source.with_property("b")?;
             let styled = selected.restyled(ColorMapPreset::Rainbow, (-1.0, 10.0))?;
             for snapshot in [&source, &cloned, &*selected, &*styled] {
-                assert_eq!(snapshot.points_only(), points_only);
+                assert_eq!(snapshot.points_or_lines_only(), points_or_lines_only);
             }
         }
     }

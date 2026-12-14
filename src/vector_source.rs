@@ -85,7 +85,7 @@ pub struct VectorSource {
     name: String,
     bounds: [f64; 4],
     data: VectorData,
-    points_only: bool,
+    points_or_lines_only: bool,
     numeric_properties: Arc<[NumericProperty]>,
     property: Option<usize>,
     palette: ColorMapPreset,
@@ -106,7 +106,7 @@ impl std::fmt::Debug for VectorSource {
             .field("name", &self.name)
             .field("bounds", &self.bounds)
             .field("data", &self.data)
-            .field("points_only", &self.points_only)
+            .field("points_or_lines_only", &self.points_or_lines_only)
             .field("numeric_properties", &self.numeric_properties)
             .field("property", &self.property)
             .field("palette", &self.palette)
@@ -226,7 +226,7 @@ impl VectorSource {
                     bounds_array(gdalio::layer_bounds(&layer)?.unwrap_or_else(geo::LatLonBounds::world)),
                     VectorData::Tiled { url: url.clone() },
                     schema_numeric_properties(layer.defn()),
-                    schema_points_only(layer.defn()),
+                    schema_points_or_lines_only(layer.defn()),
                 )))
             })
             .collect()
@@ -284,7 +284,7 @@ impl VectorSource {
         log::info!(target: "map::vector_load", "layer={name:?} stage=validate-features elapsed={:?} features={feature_count}", validated.elapsed());
         let metadata_started = Instant::now();
         let numeric_properties = geojson_numeric_properties(features);
-        let points_only = geojson_points_only(features);
+        let points_or_lines_only = geojson_points_or_lines_only(features);
         log::info!(target: "map::vector_load", "layer={name:?} stage=numeric-and-geometry-metadata elapsed={:?} numeric_properties={}", metadata_started.elapsed(), numeric_properties.len());
         // Retain GDAL's original text unless CSV null restoration changed it.
         // The temporary JSON tree is only needed for validation and metadata.
@@ -298,12 +298,12 @@ impl VectorSource {
         log::info!(target: "map::vector_load", "layer={name:?} stage=release-rust-json-tree elapsed={:?}", released.elapsed());
         let bounds = bounds_array(bounds.unwrap_or(fallback));
         Ok((
-            Self::new(name, bounds, VectorData::GeoJson(Arc::new(geojson)), numeric_properties, points_only),
+            Self::new(name, bounds, VectorData::GeoJson(Arc::new(geojson)), numeric_properties, points_or_lines_only),
             feature_count,
         ))
     }
 
-    fn new(name: String, bounds: [f64; 4], data: VectorData, numeric_properties: Vec<NumericProperty>, points_only: bool) -> Self {
+    fn new(name: String, bounds: [f64; 4], data: VectorData, numeric_properties: Vec<NumericProperty>, points_or_lines_only: bool) -> Self {
         let range = numeric_properties.first().map(NumericProperty::range);
         Self {
             id: NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed),
@@ -311,7 +311,7 @@ impl VectorSource {
             name,
             bounds,
             data,
-            points_only,
+            points_or_lines_only,
             property: range.map(|_| 0),
             numeric_properties: numeric_properties.into(),
             palette: ColorMapPreset::Turbo,
@@ -320,12 +320,13 @@ impl VectorSource {
         }
     }
 
-    /// Retained point-only classification, computed once during loading.
-    /// Materialized layers must be nonempty with valid, nonempty Point/MultiPoint
-    /// geometries. Tiled layers trust only declared GDAL geometry metadata;
-    /// unknown or mixed types are false, without scanning features or tiles.
-    pub fn points_only(&self) -> bool {
-        self.points_only
+    /// Retained point/line-only classification, computed once during loading.
+    /// Materialized layers must be nonempty with valid, nonempty Point, MultiPoint,
+    /// LineString or MultiLineString geometries. Tiled layers trust only declared
+    /// GDAL geometry metadata; unknown or mixed types are false, without scanning
+    /// features or tiles.
+    pub fn points_or_lines_only(&self) -> bool {
+        self.points_or_lines_only
     }
 
     /// Numeric metadata prepared during loading, never by scanning on the UI thread.
@@ -516,33 +517,44 @@ impl VectorSource {
     }
 }
 
-fn geojson_points_only(features: &[Value]) -> bool {
-    fn valid_position(value: &Value) -> bool {
-        value
-            .as_array()
-            .is_some_and(|coordinates| coordinates.len() >= 2 && coordinates.iter().all(|coordinate| coordinate.as_f64().is_some_and(f64::is_finite)))
-    }
-
+fn geojson_points_or_lines_only(features: &[Value]) -> bool {
     !features.is_empty()
         && features.iter().all(|feature| {
             let geometry = &feature["geometry"];
+            let coordinates = &geometry["coordinates"];
             match geometry["type"].as_str() {
-                Some("Point") => valid_position(&geometry["coordinates"]),
-                Some("MultiPoint") => geometry["coordinates"]
-                    .as_array()
-                    .is_some_and(|positions| !positions.is_empty() && positions.iter().all(valid_position)),
+                Some("Point") => valid_position(coordinates),
+                Some("MultiPoint") => nonempty_all(coordinates, valid_position),
+                Some("LineString") => valid_line(coordinates),
+                Some("MultiLineString") => nonempty_all(coordinates, valid_line),
                 _ => false,
             }
         })
 }
 
-fn schema_points_only(defn: &gdal::vector::Defn) -> bool {
+fn valid_position(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|coordinates| coordinates.len() >= 2 && coordinates.iter().all(|coordinate| coordinate.as_f64().is_some_and(f64::is_finite)))
+}
+
+fn valid_line(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|positions| positions.len() >= 2 && positions.iter().all(valid_position))
+}
+
+fn nonempty_all(value: &Value, valid: fn(&Value) -> bool) -> bool {
+    value.as_array().is_some_and(|items| !items.is_empty() && items.iter().all(valid))
+}
+
+fn schema_points_or_lines_only(defn: &gdal::vector::Defn) -> bool {
     use gdal::vector::{OGRwkbGeometryType, geometry_type_flatten};
 
     defn.geom_fields().count() == 1
         && matches!(
             geometry_type_flatten(defn.geometry_type()),
-            OGRwkbGeometryType::wkbPoint | OGRwkbGeometryType::wkbMultiPoint
+            OGRwkbGeometryType::wkbPoint | OGRwkbGeometryType::wkbMultiPoint | OGRwkbGeometryType::wkbLineString | OGRwkbGeometryType::wkbMultiLineString
         )
 }
 
@@ -1193,7 +1205,7 @@ mod tests {
         assert_eq!(snapshot.source_json(), source.source_json());
         assert_eq!(snapshot.name(), source.name());
         assert_eq!(snapshot.bounds(), source.bounds());
-        assert_eq!(snapshot.points_only(), source.points_only());
+        assert_eq!(snapshot.points_or_lines_only(), source.points_or_lines_only());
         assert_eq!(snapshot.tile_url(), source.tile_url());
         assert!(Arc::ptr_eq(&snapshot.numeric_properties, &source.numeric_properties));
         assert_eq!(snapshot.geojson().map(str::as_ptr), source.geojson().map(str::as_ptr));

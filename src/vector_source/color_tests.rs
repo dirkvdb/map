@@ -10,13 +10,13 @@ fn features(properties: &[Value]) -> Vec<Value> {
 fn source(properties: &[Value]) -> VectorSource {
     let features = features(properties);
     let numeric_properties = geojson_numeric_properties(&features);
-    let points_only = geojson_points_only(&features);
+    let points_or_lines_only = geojson_points_or_lines_only(&features);
     VectorSource::new(
         "values".to_owned(),
         [4.0, 51.0, 4.0, 51.0],
         VectorData::GeoJson(Arc::new(json!({"type": "FeatureCollection", "features": features}).to_string())),
         numeric_properties,
-        points_only,
+        points_or_lines_only,
     )
 }
 
@@ -380,7 +380,7 @@ fn write_mbtiles_fixture(path: &Path, metadata: &Value) -> Result<()> {
 
 fn assert_tiled_numeric_schema(source: &VectorSource) {
     assert!(matches!(source.data, VectorData::Tiled { .. }));
-    assert!(!source.points_only(), "Archive schema does not declare a point geometry type");
+    assert!(!source.points_or_lines_only(), "Archive schema does not declare a point geometry type");
     assert!(source.numeric_properties().iter().any(|property| property.name() == "value"));
     assert!(
         source
@@ -400,14 +400,14 @@ fn tiled_archives_use_schema_ranges_and_keep_their_tile_urls_after_styling() -> 
         assert_tiled_numeric_schema(&source);
         // GDAL may also expose the MVT feature identifier as numeric `mvt_id`.
         let source = source.with_property("value")?;
-        assert!(!source.points_only());
+        assert!(!source.points_or_lines_only());
         assert_eq!(source.property(), Some("value"));
         assert_eq!(source.range(), Some((0.0, 1.0)));
         let styled = source.restyled(ColorMapPreset::Rainbow, (-2.5, 42.5))?;
         assert_eq!(styled.data_range(), Some((0.0, 1.0)));
         assert_eq!(styled.source_json(), source.source_json());
         assert_eq!(styled.source_json()["type"], "vector");
-        assert!(!styled.points_only());
+        assert!(!styled.points_or_lines_only());
         assert_eq!(styled.id(), source.id());
         assert_ne!(styled.style_id(), source.style_id());
         let layers = styled.layers_json(0.5, "red");

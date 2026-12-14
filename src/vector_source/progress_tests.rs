@@ -187,7 +187,7 @@ fn load_progress_preserves_normal_output_properties_and_reprojected_crs() -> Res
     assert_eq!(normal_json, phased_json);
     assert_eq!(normal.name(), phased.name());
     assert_eq!(normal.bounds(), phased.bounds());
-    assert_eq!(normal.points_only(), phased.points_only());
+    assert_eq!(normal.points_or_lines_only(), phased.points_or_lines_only());
     assert_eq!(phased.numeric_properties()[0].name(), "ratio");
     assert_eq!(phased.numeric_properties()[0].range(), (0.125, 127.125));
     assert_eq!(phased_json["features"][0]["properties"], json!({"ratio": 0.125, "code": "00123"}));
