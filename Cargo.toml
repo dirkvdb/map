@@ -32,7 +32,7 @@ tempfile = "3"
 tiler = { path = "infra-rs/crates/tiler" }
 url = "2"
 # Match mln-rs's WebGPU backend.
-wgpu = "=30.0.1"
+wgpu = "=31.0.1"
 
 [dev-dependencies]
 gpui-kit = { version = "0.13", default-features = false, features = ["test-support"] }
