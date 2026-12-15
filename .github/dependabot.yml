@@ -4,3 +4,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Major wgpu upgrades must be coordinated with the renderer and GPUI backend.
+      - dependency-name: wgpu
+        update-types: ["version-update:semver-major"]
