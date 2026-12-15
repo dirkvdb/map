@@ -92,14 +92,26 @@ fn startup_input(args: impl IntoIterator<Item = PathBuf>) -> anyhow::Result<Star
     let (Some(first), Some(second), None) = (args.next(), args.next(), args.next()) else {
         anyhow::bail!("Usage: map diff FIRST SECOND");
     };
+    let [first, second] = [first, second].map(resolve_file_url);
     let source =
         raster_source::RasterSource::open_diff(&first, &second).with_context(|| format!("Could not compute {} minus {}", first.display(), second.display()))?;
     Ok(StartupInput::Diff(source))
 }
 
+fn resolve_file_url(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if !text.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file")) {
+        return path;
+    }
+    // Keep unconvertible URLs on the normal open-error path.
+    url::Url::parse(text).ok().and_then(|url| url.to_file_path().ok()).unwrap_or(path)
+}
+
 fn command_line_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for path in paths {
+    for path in paths.into_iter().map(resolve_file_url) {
         if !path.is_dir() {
             files.push(path);
             continue;
@@ -203,20 +215,35 @@ mod tests {
     }
 
     #[test]
+    fn startup_resolves_file_urls_before_expanding_directories() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let raster = directory.path().join("raster space #%.tif");
+        crate::raster_source::test_support::write_raster(&raster, 4326, 1)?;
+        let urls = [raster.as_path(), directory.path()].map(|path| PathBuf::from(url::Url::from_file_path(path).unwrap().as_str()));
+
+        assert!(matches!(startup_input(urls), Ok(StartupInput::Paths(files)) if files == [raster.clone(), raster]));
+        Ok(())
+    }
+
+    #[test]
     fn diff_steps_through_multiband_inputs_with_a_fixed_reference() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let single = directory.path().join("single.tif");
-        let multi = directory.path().join("multi.tif");
+        let multi = directory.path().join("multi band.tif");
         crate::raster_source::test_support::write_raster(&single, 4326, 1)?;
         crate::raster_source::test_support::write_raster(&multi, 4326, 2)?;
-        for (first, second) in [(&single, &multi), (&multi, &single)] {
+        let multi_url = PathBuf::from(url::Url::from_file_path(multi).unwrap().as_str());
+        for (first, second) in [(&single, &multi_url), (&multi_url, &single)] {
             let StartupInput::Diff(bands) = startup_input([PathBuf::from("diff"), first.clone(), second.clone()])? else {
                 panic!("expected a diff dataset");
             };
             assert_eq!(bands.len(), 2);
             assert_ne!(bands[0].metadata().id, bands[1].metadata().id);
-            assert_eq!(bands[1].metadata().band_nr, Some(if first == &multi { 2 } else { 1 }));
-            assert_eq!(bands[1].diff.as_ref().unwrap().metadata().band_nr, Some(if second == &multi { 2 } else { 1 }));
+            assert_eq!(bands[1].metadata().band_nr, Some(if first == &multi_url { 2 } else { 1 }));
+            assert_eq!(
+                bands[1].diff.as_ref().unwrap().metadata().band_nr,
+                Some(if second == &multi_url { 2 } else { 1 })
+            );
         }
         Ok(())
     }
