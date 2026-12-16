@@ -223,8 +223,10 @@ resource compilation, pkg-config, and linking use MinGW inputs.
 Every Windows build regenerates `dist/build/windows/map.ico` from `data/icon.png`
 with 16, 32, 48, 64, 128, and 256-pixel images. MinGW's `windres` compiles
 `dist/windows.rc` into a COFF resource object, and `cargo rustc` links it only
-into the Map executable. Packaging rejects an executable without both icon
-and icon-group resources. The `.ico` and resource object are build artifacts;
+into the Map executable. The resource file also embeds `dist/windows.manifest`,
+which selects Common Controls v6 (required by GPUI's `TaskDialogIndirect`) and
+per-monitor DPI awareness; `gpui-kit` disables GPUI's own manifest. Packaging
+rejects an executable without icon, icon-group, and manifest resources. The `.ico` and resource object are build artifacts;
 no separate icon file needs to be shipped beside `Map.exe`. The `--check`
 preflight also generates and compiles these resources.
 

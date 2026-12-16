@@ -2,3 +2,6 @@
 // map.ico is regenerated from data/icon.png in the distribution build directory.
 LANGUAGE 0, 0
 1 ICON "map.ico"
+
+// gpui-kit disables GPUI's own manifest, so Map must embed one (RT_MANIFEST).
+1 24 "windows.manifest"

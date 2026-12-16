@@ -29,6 +29,8 @@ CONFIG = {
     "gdal": "/mingw/gdal",
 }
 ROOT = Path("/tmp/Map Project")
+RESOURCES = ("010   Entry: ID: 0x000003, Value: 0x80000020\n018   Entry: ID: 0x00000e, Value: 0x80000040\n"
+             "020   Entry: ID: 0x000018, Value: 0x80000060\n")
 
 
 class PackageEnvironmentTests(unittest.TestCase):
@@ -154,7 +156,7 @@ class BuildTests(unittest.TestCase):
             binary = Path(directory) / "map.exe"
             output = Path(directory) / "bundle/Map.exe"
             binary.write_bytes(b"PE fixture")
-            result = subprocess.CompletedProcess([], 0, "map.exe: file format pei-x86-64\nSubsystem 00000002 (Windows GUI)\n DLL Name: KERNEL32.dll\n DLL Name: d3dcompiler_47.dll\n DLL Name: icuuc.dll\n010   Entry: ID: 0x000003, Value: 0x80000020\n018   Entry: ID: 0x00000e, Value: 0x80000040\n")
+            result = subprocess.CompletedProcess([], 0, "map.exe: file format pei-x86-64\nSubsystem 00000002 (Windows GUI)\n DLL Name: KERNEL32.dll\n DLL Name: d3dcompiler_47.dll\n DLL Name: icuuc.dll\n" + RESOURCES)
             for subsystem in ("00000002 (Windows GUI)", "00000003 (Windows CUI)"):
                 with self.subTest(subsystem=subsystem):
                     report = result.stdout.replace("00000002 (Windows GUI)", subsystem)
@@ -175,6 +177,7 @@ class BuildTests(unittest.TestCase):
             self.assertIn("icon:auto-resize=256,128,64,48,32,16", icon_command)
             self.assertEqual(rc_command[0], CONFIG["rc"])
             self.assertIn(str(root / "dist/windows.rc"), rc_command)
+            self.assertIn(str(root / "dist"), rc_command)
             self.assertIn("--target=pe-x86-64", rc_command)
             self.assertIn("--output-format=coff", rc_command)
             self.assertEqual(resource, root / "dist/build/windows/map-icon.o")
@@ -200,8 +203,17 @@ class BuildTests(unittest.TestCase):
                         packaging.package_executable(Path("map.exe"), Path("Map.exe"), CONFIG, {})
                     copy.assert_not_called()
 
+    def test_missing_application_manifest_is_rejected_before_copying(self):
+        resources = RESOURCES.replace("020   Entry: ID: 0x000018", "040     Entry: ID: 0x000018")
+        result = subprocess.CompletedProcess([], 0, "pei-x86-64\nSubsystem 00000002 (Windows GUI)\n" + resources)
+        with patch.object(packaging.subprocess, "run", return_value=result):
+            with patch.object(packaging.shutil, "copy2") as copy:
+                with self.assertRaisesRegex(ValueError, "missing its embedded application manifest"):
+                    packaging.package_executable(Path("map.exe"), Path("Map.exe"), CONFIG, {})
+                copy.assert_not_called()
+
     def test_non_windows_or_non_static_binary_is_rejected(self):
-        for report in ("file format elf64-x86-64", "pei-x86-64\nSubsystem 00000002 (Windows GUI)\n DLL Name: libstdc++-6.dll\n010   Entry: ID: 0x000003, Value: 0x80000020\n018   Entry: ID: 0x00000e, Value: 0x80000040\n"):
+        for report in ("file format elf64-x86-64", "pei-x86-64\nSubsystem 00000002 (Windows GUI)\n DLL Name: libstdc++-6.dll\n" + RESOURCES):
             with self.subTest(report=report):
                 result = subprocess.CompletedProcess([], 0, report)
                 with patch.object(packaging.subprocess, "run", return_value=result):
@@ -209,7 +221,7 @@ class BuildTests(unittest.TestCase):
                         packaging.package_executable(Path("map.exe"), Path("Map.exe"), CONFIG, {})
 
     def test_external_icu_is_rejected_while_windows_system_icu_is_allowed(self):
-        report = "pei-x86-64\nSubsystem 00000002 (Windows GUI)\n010   Entry: ID: 0x000003, Value: 0x80000020\n018   Entry: ID: 0x00000e, Value: 0x80000040\n DLL Name: icuuc76.dll\n"
+        report = "pei-x86-64\nSubsystem 00000002 (Windows GUI)\n" + RESOURCES + " DLL Name: icuuc76.dll\n"
         result = subprocess.CompletedProcess([], 0, report)
         with patch.object(packaging.subprocess, "run", return_value=result):
             with self.assertRaisesRegex(ValueError, "Unexpected runtime DLL dependencies: icuuc76.dll"):

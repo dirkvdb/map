@@ -111,7 +111,8 @@ def prepare_resources(config, env, root):
     subprocess.run([
         config["rc"], "--input", str(Path(root) / "dist/windows.rc"),
         "--input-format=rc", "--output-format=coff", "--target=pe-x86-64",
-        "--include-dir", str(work), "--output", str(resource),
+        "--include-dir", str(work), "--include-dir", str(Path(root) / "dist"),
+        "--output", str(resource),
     ], env=env, check=True)
     return resource
 
@@ -135,14 +136,17 @@ def package_executable(binary, output, config, env):
     if "pei-x86-64" not in result.stdout:
         raise ValueError("The built executable is not a Windows x86_64 PE image")
 
-    # Root resource types 3 and 14 are RT_ICON and RT_GROUP_ICON. Restrict
-    # matches to the root so nested icon IDs cannot masquerade as resource types.
+    # Root resource types 3, 14 and 24 are RT_ICON, RT_GROUP_ICON and RT_MANIFEST.
+    # Restrict matches to the root so nested IDs cannot masquerade as resource types.
     resource_types = {
         int(match.group(1), 16)
         for match in re.finditer(r"^[0-9a-fA-F]+ {3}Entry: ID: 0x([0-9a-fA-F]+),", result.stdout, re.MULTILINE)
     }
     if not {3, 14}.issubset(resource_types):
         raise ValueError("The Windows executable is missing embedded icon resources")
+    # Without the Common Controls v6 manifest, GPUI's TaskDialogIndirect import fails.
+    if 24 not in resource_types:
+        raise ValueError("The Windows executable is missing its embedded application manifest")
     # Do not silently distribute a binary requiring MinGW or geospatial DLLs.
     imports = [line.split(":", 1)[1].strip().lower()
                for line in result.stdout.splitlines() if "DLL Name:" in line]
