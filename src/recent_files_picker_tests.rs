@@ -151,7 +151,10 @@ fn filtering_by_directory_activates_the_original_path_not_the_filtered_row(cx: &
         let mut command = window.within("command");
         let row = command.within(IndexPath::new(1));
         assert_eq!(row.find("file-name").label(), Some("elevation.tif"));
-        assert_eq!(row.find("file-directory").label(), harness.paths[1].parent().unwrap().to_str());
+        // The temp directory can be under $HOME (e.g. a project-local TMPDIR).
+        let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+        let directory = display_directory(harness.paths[1].parent().unwrap(), home.as_deref());
+        assert_eq!(row.find("file-directory").label(), Some(directory.as_str()));
         window.input("SOUTH/", cx);
     });
     harness.ui(cx, |window, cx| {
