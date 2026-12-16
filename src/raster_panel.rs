@@ -440,7 +440,7 @@ impl RasterPanel {
             cx.subscribe_in(&max, window, Self::on_range_input),
         ];
         Self {
-            recent_files: initial_recent_files(),
+            recent_files: initial_recent_files(cx),
             sources: Vec::new(),
             raster_datasets: Vec::new(),
             source_indices: HashMap::new(),
@@ -478,6 +478,33 @@ impl RasterPanel {
             tile_errors_source: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Removes deleted files from the history
+    fn prune_recent_files(recent_files: &crate::recent_files::RecentFiles, cx: &mut Context<Self>) {
+        let paths = recent_files.paths();
+        if paths.is_empty() {
+            return;
+        }
+        let revision = recent_files.revision();
+        let (sender, missing) = async_channel::bounded(1);
+        // Not the background executor: an unreachable share can block for a
+        // long time and must not hold up startup dataset loading.
+        let spawned = std::thread::Builder::new().name("recent-files-scan".into()).spawn(move || {
+            let _ = sender.send_blocking(crate::recent_files::missing_paths(paths));
+        });
+        if let Err(error) = spawned {
+            log::warn!("Could not scan recent files: {error}");
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let Ok(missing) = missing.recv().await else { return };
+            let saved = this.update(cx, |this, _| this.recent_files.remove_missing(revision, &missing));
+            if let Ok(Err(error)) = saved {
+                log::warn!("Could not save recent files: {error:#}");
+            }
+        })
+        .detach();
     }
 
     fn active(&self) -> Option<&Arc<RasterSource>> {
@@ -2042,12 +2069,14 @@ async fn receive_load_progress(
     futures_lite::future::pending().await
 }
 
-fn initial_recent_files() -> crate::recent_files::RecentFiles {
+fn initial_recent_files(cx: &mut Context<RasterPanel>) -> crate::recent_files::RecentFiles {
     // Headless tests must never read or overwrite the user's history.
     if cfg!(test) {
         crate::recent_files::RecentFiles::default()
     } else {
-        crate::recent_files::RecentFiles::load()
+        let recent_files = crate::recent_files::RecentFiles::load();
+        RasterPanel::prune_recent_files(&recent_files, cx);
+        recent_files
     }
 }
 

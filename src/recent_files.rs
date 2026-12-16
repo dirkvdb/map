@@ -30,6 +30,8 @@ enum StoredEntry {
 pub(crate) struct RecentFiles {
     entries: Vec<RecentFile>,
     storage: Option<PathBuf>,
+    // Bumped on every recorded path, so a stale existence scan is discarded.
+    revision: u64,
 }
 
 impl RecentFiles {
@@ -64,10 +66,29 @@ impl RecentFiles {
         self.entries.retain(|entry| entry.path != path);
         self.entries.insert(0, RecentFile { path, epsg });
         self.entries.truncate(MAX_ENTRIES);
+        self.revision += 1;
+        self.save()
+    }
+
+    /// Drops the entries that a scan of [`Self::revision`] found missing. The
+    /// result is discarded if a path was recorded since the scan started.
+    pub(crate) fn remove_missing(&mut self, revision: u64, missing: &[PathBuf]) -> anyhow::Result<()> {
+        if revision != self.revision || missing.is_empty() {
+            return Ok(());
+        }
+        self.entries.retain(|entry| !missing.contains(&entry.path));
+        self.save()
+    }
+
+    fn save(&self) -> anyhow::Result<()> {
         if let Some(storage) = &self.storage {
             write_json(storage, &serde_json::to_vec_pretty(&self.entries)?)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub(crate) fn paths(&self) -> Vec<PathBuf> {
@@ -78,6 +99,16 @@ impl RecentFiles {
         let path = normalize(path).ok()?;
         self.entries.iter().find(|entry| entry.path == path)?.epsg
     }
+}
+
+/// Blocks on file system access (possibly a slow network share), so call it off
+/// the UI thread. A path counts as missing only when it is reported as not found
+/// while its drive or share root is reachable: an offline share keeps its entries.
+pub(crate) fn missing_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter(|path| matches!(path.try_exists(), Ok(false)) && path.ancestors().last().is_some_and(Path::exists))
+        .collect()
 }
 
 fn read_entries(path: &Path) -> anyhow::Result<Vec<RecentFile>> {
@@ -113,6 +144,44 @@ fn normalize(path: &Path) -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_paths_reports_only_removed_files_on_a_reachable_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let present = directory.path().join("present.tif");
+        fs::write(&present, []).unwrap();
+        let removed = directory.path().join("removed.tif");
+        let removed_folder = directory.path().join("gone/removed.tif");
+        let paths = vec![present, removed.clone(), removed_folder.clone(), directory.path().to_path_buf()];
+        assert_eq!(missing_paths(paths), [removed, removed_folder]);
+    }
+
+    #[test]
+    fn remove_missing_prunes_and_persists_the_scanned_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("recent-files.json");
+        let mut recent = RecentFiles::load_from(Some(storage.clone()));
+        let [first, second, third] = ["first.tif", "second.tif", "third.tif"].map(|name| directory.path().join(name));
+        for path in [&first, &second, &third] {
+            recent.record(path, None).unwrap();
+        }
+        recent.remove_missing(recent.revision(), std::slice::from_ref(&second)).unwrap();
+        assert_eq!(recent.paths(), [third.clone(), first.clone()]);
+        assert_eq!(RecentFiles::load_from(Some(storage)).paths(), [third, first]);
+    }
+
+    #[test]
+    fn remove_missing_ignores_a_scan_older_than_the_latest_recorded_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("recreated.tif");
+        let mut recent = RecentFiles::default();
+        recent.record(&path, None).unwrap();
+        let scanned = recent.revision();
+        // The file was missing during the scan, then recreated and reopened.
+        recent.record(&path, None).unwrap();
+        recent.remove_missing(scanned, std::slice::from_ref(&path)).unwrap();
+        assert_eq!(recent.paths(), [path]);
+    }
 
     #[test]
     fn record_moves_duplicates_to_the_front() {
