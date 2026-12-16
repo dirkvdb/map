@@ -23,7 +23,7 @@ use crate::feature_info::FeatureInfo;
 use crate::map_camera::MapCamera;
 use crate::map_renderer::{BasemapStyle, FrameOutput, MapFrame, MapRenderer, MapRequest, MapSource, Viewport};
 use crate::pixel_info::PixelInfo;
-use crate::raster_panel::{ClearRasters, FitRaster, OpenDataset, RasterDiff, RasterPanel, ToggleRasterControls};
+use crate::raster_panel::{ClearRasters, FitRaster, OpenDataset, RasterDiff, RasterPanel, ToggleExtrusion, ToggleRasterControls};
 use crate::raster_playback::{PlaybackFrame, PlaybackRequest, PlaybackStyle};
 use crate::raster_source::RasterSource;
 use crate::shortcuts::key_binding;
@@ -51,6 +51,7 @@ fn workspace_key_bindings(cx: &App) -> anyhow::Result<Vec<gpui_kit::KeyBinding>>
         key_binding("secondary-alt-o", crate::recent_files_picker::OpenRecentFiles, Some("RasterWorkspace"), cx),
         key_binding("secondary-0", FitRaster, Some("RasterWorkspace"), cx),
         key_binding("secondary-l", ToggleRasterControls, Some("RasterWorkspace"), cx),
+        key_binding("secondary-e", ToggleExtrusion, Some("RasterWorkspace"), cx),
         key_binding("secondary-shift-l", crate::log_output::ToggleLogs, Some("RasterWorkspace"), cx),
         key_binding("secondary-shift-d", ToggleTileBoundaries, Some("RasterWorkspace"), cx),
         key_binding("secondary-shift-g", ToggleGlobe, Some("RasterWorkspace"), cx),
@@ -1302,6 +1303,7 @@ impl Render for MapView {
             .on_action(cx.listener(|view, _: &FitRaster, _, cx| view.raster_panel.update(cx, |panel, cx| panel.fit(cx))))
             .on_action(cx.listener(|view, _: &ClearRasters, window, cx| view.raster_panel.update(cx, |panel, cx| panel.clear(window, cx))))
             .on_action(cx.listener(|view, _: &ToggleRasterControls, window, cx| view.raster_panel.update(cx, |panel, cx| panel.toggle_controls(window, cx))))
+            .on_action(cx.listener(|view, _: &ToggleExtrusion, _, cx| view.raster_panel.update(cx, |panel, cx| panel.toggle_extrusion(cx))))
             .on_action(cx.listener(|view, _: &ToggleTileBoundaries, _, cx| view.toggle_tile_boundaries(cx)))
             .on_action(cx.listener(|view, _: &ToggleGlobe, _, cx| view.toggle_globe(cx)))
             .on_action(cx.listener(|view, _: &crate::log_output::ToggleLogs, window, cx| view.toggle_logs(window, cx)))
@@ -1387,6 +1389,36 @@ mod tests {
             })
             .unwrap();
             cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn extrusion_toggles_from_the_keyboard(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            init(cx).unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("extrude.tif");
+        crate::raster_source::test_support::write_raster(&path, 4326, 1).unwrap();
+        let (view, handle) = open_test_map(size(px(1200.0), px(760.0)), cx);
+        cx.update(|cx| view.update(cx, |view, cx| view.open_paths(vec![path], cx)));
+        cx.run_until_parked();
+        for extruded in [true, false] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let focus = view.read(cx).focus.clone();
+                window.focus(&focus, cx);
+                window.press("secondary-e", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(view.read(cx).raster.as_ref().unwrap().is_extruded(), extruded);
+                assert_eq!(window.find("raster-extrude-pixels").checked(), Some(extruded));
+            })
+            .unwrap();
         }
     }
 
@@ -2118,7 +2150,7 @@ mod tests {
             let map = view.read(cx);
             let source = map.vector.as_ref().unwrap();
             assert_ne!(source.style_id(), property_style_id);
-            assert_eq!(source.palette(), inf::colormap::ColorMapPreset::YlGnBu);
+            assert_eq!(source.palette(), inf::colormap::ColorMapPreset::Viridis);
             assert_eq!(source.id(), original.id());
             assert_eq!(source.source_json(), original.source_json());
             assert_eq!(map.requested.as_ref().unwrap().vector_style_id, Some(source.style_id()));

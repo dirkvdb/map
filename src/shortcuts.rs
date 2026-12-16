@@ -68,6 +68,13 @@ fn workspace_shortcuts(window: &Window, cx: &App) -> impl IntoElement {
             window,
         ))
         .child(shortcut(
+            "shortcut-extrude",
+            "Extrude pixels",
+            &crate::raster_panel::ToggleExtrusion,
+            "RasterWorkspace",
+            window,
+        ))
+        .child(shortcut(
             "shortcut-settings",
             "Settings…",
             &crate::settings::OpenSettings,
