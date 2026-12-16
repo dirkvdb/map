@@ -75,6 +75,10 @@ const DRAG_SAMPLE_WINDOW: Duration = Duration::from_millis(100);
 const MIN_COAST_SPEED: f64 = 30.0;
 const MAX_COAST_SPEED: f64 = 3_000.0;
 const COAST_DECELERATION: f64 = 2_500.0;
+const WHEEL_ZOOM_PER_LINE: f64 = 0.25;
+// Seconds for a wheel notch to cover ~63% of its zoom; it settles in about 5x this.
+const WHEEL_ZOOM_TIME_CONSTANT: f64 = 0.04;
+const WHEEL_ZOOM_SETTLED: f64 = 1e-3;
 
 struct MapDrag {
     button: MouseButton,
@@ -148,6 +152,26 @@ impl MapCoast {
     }
 }
 
+/// Eases discrete mouse-wheel notches toward their accumulated zoom target.
+struct WheelZoom {
+    remaining: f64,
+    offset: (f64, f64),
+    sampled_at: Instant,
+}
+
+impl WheelZoom {
+    fn advance(&mut self, now: Instant) -> f64 {
+        let seconds = now.duration_since(self.sampled_at).as_secs_f64();
+        self.sampled_at = now;
+        let mut step = -self.remaining * (-seconds / WHEEL_ZOOM_TIME_CONSTANT).exp_m1();
+        if (self.remaining - step).abs() < WHEEL_ZOOM_SETTLED {
+            step = self.remaining;
+        }
+        self.remaining -= step;
+        step
+    }
+}
+
 fn basemap_style(cx: &App) -> BasemapStyle {
     BasemapStyle::default_for_theme(cx)
 }
@@ -207,7 +231,8 @@ pub struct MapView {
     has_presented: bool,
     drag: Option<MapDrag>,
     coast: Option<MapCoast>,
-    coast_frame_pending: bool,
+    wheel_zoom: Option<WheelZoom>,
+    animation_frame_pending: bool,
     focus: FocusHandle,
     #[cfg(test)]
     image: Option<Arc<RenderImage>>,
@@ -283,7 +308,8 @@ impl MapView {
             has_presented: false,
             drag: None,
             coast: None,
-            coast_frame_pending: false,
+            wheel_zoom: None,
+            animation_frame_pending: false,
             focus,
             #[cfg(test)]
             image: None,
@@ -316,6 +342,7 @@ impl MapView {
         self.opacity = event.opacity();
         if selection_changed || playback_changed || event.should_fit() {
             self.coast = None;
+            self.wheel_zoom = None;
             self.drag = None;
         }
         // Playback band selection keeps the anchor band and issues a new command
@@ -357,6 +384,7 @@ impl MapView {
             && let (Some(bounds), Some(viewport)) = (self.source_bounds(), self.viewport)
         {
             self.camera = MapCamera::fit_bounds(bounds, f64::from(viewport.width.get()), f64::from(viewport.height.get()));
+            self.wheel_zoom = None;
             self.fit_pending = false;
         }
     }
@@ -636,6 +664,7 @@ impl MapView {
     fn toggle_globe(&mut self, cx: &mut Context<Self>) {
         self.globe = !self.globe;
         self.coast = None;
+        self.wheel_zoom = None;
         self.drag = None;
         self.request_render(cx);
         cx.notify();
@@ -659,40 +688,75 @@ impl MapView {
         self.request_render(cx);
     }
 
+    fn scroll_zoom(&mut self, event: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
+        let Some(bounds) = self.bounds else { return };
+        let point = event.position - bounds.center();
+        let offset = (f64::from(f32::from(point.x)), f64::from(f32::from(point.y)));
+        let delta = match event.delta {
+            // Trackpads already stream small pixel deltas; only discrete wheel notches need easing.
+            ScrollDelta::Pixels(delta) => return self.zoom(f64::from(f32::from(delta.y)) / 240.0, offset, cx),
+            ScrollDelta::Lines(delta) => f64::from(delta.y) * WHEEL_ZOOM_PER_LINE,
+        };
+        if cx.reduce_motion() {
+            self.zoom(delta, offset, cx);
+            return;
+        }
+        self.coast = None;
+        let remaining = self.wheel_zoom.as_ref().map_or(0.0, |zoom| zoom.remaining);
+        let sampled_at = self.wheel_zoom.as_ref().map_or_else(Instant::now, |zoom| zoom.sampled_at);
+        self.wheel_zoom = Some(WheelZoom {
+            remaining: remaining + delta,
+            offset,
+            sampled_at,
+        });
+        self.schedule_animation(window, cx);
+    }
+
     fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(drag) = self.drag.take() {
             self.coast = if cx.reduce_motion() { None } else { drag.release(Instant::now()) };
-            self.schedule_coast(window, cx);
+            self.schedule_animation(window, cx);
             cx.notify();
         }
     }
 
-    fn schedule_coast(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.coast.is_none() || self.coast_frame_pending {
+    fn schedule_animation(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if (self.coast.is_none() && self.wheel_zoom.is_none()) || self.animation_frame_pending {
             return;
         }
-        self.coast_frame_pending = true;
+        self.animation_frame_pending = true;
         let view = cx.entity().downgrade();
         window.on_next_frame(move |window, cx| {
             let _ = view.update(cx, |view, cx| {
-                view.coast_frame_pending = false;
-                view.advance_coast(Instant::now(), cx);
-                view.schedule_coast(window, cx);
+                view.animation_frame_pending = false;
+                view.advance_animation(Instant::now(), cx);
+                view.schedule_animation(window, cx);
             });
         });
     }
 
-    fn advance_coast(&mut self, now: Instant, cx: &mut Context<Self>) {
+    fn advance_animation(&mut self, now: Instant, cx: &mut Context<Self>) {
         if cx.reduce_motion() {
             self.coast = None;
+            self.wheel_zoom = None;
             return;
         }
-        let Some(coast) = &mut self.coast else { return };
-        let (dx, dy) = coast.advance(now);
-        if coast.velocity == (0.0, 0.0) {
-            self.coast = None;
+        if let Some(coast) = &mut self.coast {
+            let (dx, dy) = coast.advance(now);
+            if coast.velocity == (0.0, 0.0) {
+                self.coast = None;
+            }
+            self.camera.pan(dx, dy);
         }
-        self.camera.pan(dx, dy);
+        if let Some(zoom) = &mut self.wheel_zoom {
+            let before = self.camera;
+            let step = zoom.advance(now);
+            self.camera.zoom_at(step, zoom.offset);
+            // Stop at the zoom limits instead of banking notches the camera cannot apply.
+            if zoom.remaining == 0.0 || (step != 0.0 && self.camera == before) {
+                self.wheel_zoom = None;
+            }
+        }
         self.request_render(cx);
     }
 
@@ -702,6 +766,7 @@ impl MapView {
         }
         window.focus(&self.focus, cx);
         self.coast = None;
+        self.wheel_zoom = None;
         let mut drag = MapDrag::new(event.position, Instant::now());
         drag.button = event.button;
         self.drag = Some(drag);
@@ -908,14 +973,8 @@ impl MapView {
             .cursor(if self.drag.is_some() { CursorStyle::ClosedHand } else { CursorStyle::Arrow })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_drag))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::begin_drag))
-            .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
-                let Some(bounds) = view.bounds else { return };
-                let offset = event.position - bounds.center();
-                let delta = match event.delta {
-                    ScrollDelta::Lines(delta) => f64::from(delta.y) * 0.25,
-                    ScrollDelta::Pixels(delta) => f64::from(f32::from(delta.y)) / 240.0,
-                };
-                view.zoom(delta, (f64::from(f32::from(offset.x)), f64::from(f32::from(offset.y))), cx);
+            .on_scroll(cx.listener(|view, event: &ScrollEvent, window, cx| {
+                view.scroll_zoom(event, window, cx);
                 cx.stop_propagation();
             }))
             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
@@ -1262,6 +1321,16 @@ impl Render for MapView {
 #[cfg(test)]
 #[path = "map_view_camera_tests.rs"]
 mod camera_tests;
+
+/// Backdate the wheel animation so the next frame settles it at its target.
+#[cfg(test)]
+fn finish_wheel_zoom(view: &Entity<MapView>, window: &mut Window, cx: &mut App) {
+    view.update(cx, |view, _| {
+        view.wheel_zoom.as_mut().expect("A wheel notch must start a zoom animation").sampled_at -= Duration::from_secs(1);
+    });
+    window.simulate_next_frame(cx);
+    assert!(view.read(cx).wheel_zoom.is_none());
+}
 
 #[cfg(test)]
 #[path = "map_view_playback_tests.rs"]
@@ -2639,6 +2708,7 @@ mod tests {
                 window.scroll("background-layer", delta, cx);
                 assert_eq!(window.find("background-layer").value(), Some(name));
                 assert_eq!(view.read(cx).camera, camera);
+                assert!(view.read(cx).wheel_zoom.is_none());
                 assert_eq!(view.read(cx).requested.as_ref().unwrap().basemap, view.read(cx).selected_basemap(cx));
             }
             for _ in 0..3 {
@@ -3420,6 +3490,7 @@ mod tests {
                 assert_eq!(map.camera, camera, "{id} must not pan or zoom the map underneath");
                 assert!(map.drag.is_none());
                 assert!(map.coast.is_none());
+                assert!(map.wheel_zoom.is_none());
             });
         }
     }
@@ -3451,6 +3522,7 @@ mod tests {
             let from = layers.origin + point(px(20.0), px(20.0));
             window.drag(from, from + point(px(20.0), px(20.0)), cx);
             assert_eq!(view.read(cx).camera, before, "The cards must own their input");
+            assert!(view.read(cx).wheel_zoom.is_none(), "The cards must own their input");
             let below = point(controls.center().x, (controls.bottom() + map.bottom()) * 0.5);
             assert!(below.y > window.find("raster-controls").bounds().bottom());
             window.dispatch_event(
@@ -3464,6 +3536,7 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
+            finish_wheel_zoom(&view, window, cx);
             window.render_frame(cx);
             assert_ne!(view.read(cx).camera, before, "Scrolling below the cards must zoom the map");
             let before_drag = view.read(cx).camera;
@@ -3488,6 +3561,7 @@ mod tests {
             window.scroll("raster-layers-card", ScrollDelta::Lines(point(0.0, -30.0)), cx);
             assert!(window.find("raster-max").visible(), "Controls must remain scrollable in short windows");
             assert_eq!(view.read(cx).camera, before, "Scrolling the controls must not zoom the map");
+            assert!(view.read(cx).wheel_zoom.is_none(), "Scrolling the controls must not zoom the map");
         })
         .unwrap();
     }
@@ -3686,6 +3760,38 @@ mod tests {
     }
 
     #[test]
+    fn wheel_zoom_eases_out_and_lands_exactly_on_its_target() {
+        let now = Instant::now();
+        let mut zoom = WheelZoom {
+            remaining: 0.5,
+            offset: (0.0, 0.0),
+            sampled_at: now,
+        };
+        let frame = Duration::from_millis(16);
+        let first = zoom.advance(now + frame);
+        let second = zoom.advance(now + frame * 2);
+        assert!(first > second && second > 0.0, "Each frame must cover less of the remaining zoom");
+        let rest = zoom.advance(now + Duration::from_secs(1));
+        assert_eq!(zoom.remaining, 0.0);
+        assert!((first + second + rest - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn wheel_zoom_progress_is_independent_of_frame_rate() {
+        let now = Instant::now();
+        let start = || WheelZoom {
+            remaining: -1.0,
+            offset: (0.0, 0.0),
+            sampled_at: now,
+        };
+        let mut single = start();
+        let mut multiple = start();
+        let expected = single.advance(now + Duration::from_millis(60));
+        let total: f64 = (1..=6).map(|frame| multiple.advance(now + Duration::from_millis(10 * frame))).sum();
+        assert!(expected < 0.0 && (total - expected).abs() < 1e-12);
+    }
+
+    #[test]
     fn coast_slows_and_stops_without_reversing() {
         let now = Instant::now();
         let mut coast = MapCoast {
@@ -3739,6 +3845,8 @@ mod tests {
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.scroll("map-surface", ScrollDelta::Lines(point(0.0, 2.0)), cx);
+            assert_eq!(view.read(cx).camera, MapCamera::default(), "Wheel notches must ease in over later frames");
+            finish_wheel_zoom(&view, window, cx);
             assert_ne!(view.read(cx).camera, MapCamera::default());
             let after_zoom = view.read(cx).camera;
             let bounds = window.find("map-surface").bounds();
@@ -4285,6 +4393,7 @@ mod tests {
                     .to_platform_input(),
                     cx,
                 );
+                finish_wheel_zoom(view, window, cx);
                 window.render_frame(cx);
             }
             assert_ne!(view.read(cx).camera, camera);
@@ -4328,6 +4437,7 @@ mod tests {
         assert!(window.find("feature-info-properties").visible());
         window.scroll("feature-info-heading", ScrollDelta::Lines(point(0.0, 1.0)), cx);
         assert_eq!(view.read(cx).camera, camera, "Scrolling properties must not zoom the map");
+        assert!(view.read(cx).wheel_zoom.is_none(), "Scrolling properties must not zoom the map");
 
         // Pointer-only queries retain the inspector until the latest hit arrives.
         let info_bounds = window.find("feature-info").bounds();
@@ -4591,6 +4701,7 @@ mod tests {
         window.scroll("feature-info-properties", ScrollDelta::Lines(point(0.0, -3.0)), cx);
         assert!(window.within("feature-info-properties").find("field_63").visible());
         assert_eq!(view.read(cx).camera, camera, "Scrolling past the last property must not zoom the map");
+        assert!(view.read(cx).wheel_zoom.is_none(), "Scrolling past the last property must not zoom the map");
         window.scroll(
             "feature-info-properties",
             ScrollDelta::Pixels(point(px(0.0), scroll_extent + body.size.height)),
@@ -4614,6 +4725,7 @@ mod tests {
         assert!(view.read(cx).drag.is_none(), "The collapse button must not start a map drag");
         window.scroll("feature-info-heading", ScrollDelta::Lines(point(0.0, -3.0)), cx);
         assert_eq!(view.read(cx).camera, camera, "The collapsed header must not zoom the map");
+        assert!(view.read(cx).wheel_zoom.is_none(), "The collapsed header must not zoom the map");
     }
 
     fn check_property_keyboard_toggle(view: &Entity<MapView>, properties: Bounds<Pixels>, camera: MapCamera, window: &mut Window, cx: &mut App) {

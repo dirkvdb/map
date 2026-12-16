@@ -3,7 +3,7 @@ use gpui_kit::{
     App, AppContext, InputEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, TestAppContext, Window, point, px, size,
 };
 
-use super::MapView;
+use super::{MapView, finish_wheel_zoom};
 
 fn with_map(cx: &mut TestAppContext, test: impl FnOnce(&gpui_kit::Entity<MapView>, &mut Window, &mut App)) {
     cx.update(gpui_kit::init);
@@ -164,6 +164,7 @@ fn pitched_rotated_off_center_drag_and_scroll_keep_the_ground_anchor(cx: &mut Te
             .to_platform_input(),
             cx,
         );
+        finish_wheel_zoom(view, window, cx);
         window.render_frame(cx);
         assert_same_coordinate(view.read(cx).camera.coordinate_at(to), anchor);
     });
@@ -187,6 +188,7 @@ fn left_pan_and_scroll_preserve_bearing_and_pitch(cx: &mut TestAppContext) {
         expected.pan(20., 0.);
         assert_eq!(view.read(cx).camera, expected);
         window.scroll("map-surface", ScrollDelta::Lines(point(0., 1.)), cx);
+        finish_wheel_zoom(view, window, cx);
         expected.zoom_at(0.25, (0., 0.));
         assert_eq!(view.read(cx).camera, expected);
     });
