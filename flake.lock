@@ -21,11 +21,11 @@
     "infra-rs": {
       "flake": false,
       "locked": {
-        "lastModified": 1795974339,
-        "narHash": "sha256-YDUIPYaqTZQCBb+G7WainRiDO9nS4W/Ym2BCGRfWmug=",
+        "lastModified": 1797430196,
+        "narHash": "sha256-hZeg+aK5ckmhOSMLnK8sH7SgTnM2QuAPXtgEgylqIPE=",
         "owner": "VITObelgium",
         "repo": "infra-rs",
-        "rev": "09f4a3387003b616b9f3c2b9bda6469e540dc91e",
+        "rev": "073d674bd6e4562f9b23285455c3cbe5ec75e37a",
         "type": "github"
       },
       "original": {
@@ -37,11 +37,11 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1795747814,
-        "narHash": "sha256-T3EcbbtG9rUZcTf6d8CbZzS0kgDTVy4M5uVd2Hx08gg=",
+        "lastModified": 1797243615,
+        "narHash": "sha256-cYyke1a3amlesLdu33moyhg7741pkxk5mSHfta6kYyo=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "3068c73a96a6979ee8e72e7196577d0bd842d412",
+        "rev": "58ac2f0e900fb9d4929b18f4e4c5864aeabeb978",
         "type": "github"
       },
       "original": {
@@ -56,11 +56,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1796304121,
-        "narHash": "sha256-9Ygl0Lpt8IUZYSQcfDmtV1eb5SzuIUFJ8cbRW7LZayY=",
+        "lastModified": 1797418879,
+        "narHash": "sha256-QL180KkXh/ke7izVcjtl2UZNs2TopdEtmkqxsjY0YHw=",
         "owner": "VITO-RMA",
         "repo": "nix-pkgs",
-        "rev": "49d06b8076fe2f78ea10ccf732874c9aa173588e",
+        "rev": "c1250e2e5f60ac46f089135b378d90afa4f22a83",
         "type": "github"
       },
       "original": {
