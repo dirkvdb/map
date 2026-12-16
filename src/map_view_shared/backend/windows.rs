@@ -1,10 +1,7 @@
+use anyhow::{Context as _, Result, bail};
+use gpui_kit::{Bounds, DevicePixels, DynamicTexture, Pixels, Size, Window};
 use std::cell::Cell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use anyhow::{Context as _, Result, ensure};
-use gpui_kit::{Bounds, DevicePixels, DynamicTexture, Pixels, Size, Window};
 use wgpu::hal::dx12;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::{
@@ -15,7 +12,7 @@ use windows::Win32::Graphics::{
 use windows::core::{Interface as _, PCWSTR};
 
 use super::Gpu;
-use super::native::{Import, Sprite, lost_flag, target_descriptor};
+use super::native::{DeviceFailure, Import, Sprite, target_descriptor};
 
 type Graphics = (IDXGIAdapter1, ID3D11Device, ID3D11DeviceContext, Import<ID3D11Texture2D>, fn(DynamicTexture));
 
@@ -28,7 +25,7 @@ pub(crate) struct Backend {
     retired: SharedFence,
     import: Import<ID3D11Texture2D>,
     release: fn(DynamicTexture),
-    lost: Arc<AtomicBool>,
+    failure: DeviceFailure,
 }
 
 pub(crate) struct Slot {
@@ -57,7 +54,7 @@ impl Backend {
             .context("GPUI context does not support shared fences")?;
         let ready = SharedFence::new(&d3d12, &d3d11)?;
         let retired = SharedFence::new(&d3d12, &d3d11)?;
-        let lost = lost_flag(&gpu.device);
+        let failure = DeviceFailure::watch(&gpu.device);
         Ok(Self {
             gpu,
             d3d12,
@@ -67,7 +64,7 @@ impl Backend {
             retired,
             import,
             release,
-            lost,
+            failure,
         })
     }
 
@@ -76,7 +73,12 @@ impl Backend {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        ensure!(!self.lost.load(Ordering::Relaxed), "The shared D3D12 map device was lost");
+        if let Some(failure) = self.failure.get() {
+            // SAFETY: The producer device is retained by this backend.
+            let removed = unsafe { self.d3d12.GetDeviceRemovedReason() }.err();
+            let removed = removed.map_or_else(String::new, |reason| format!(" (D3D12 removal reason: {reason})"));
+            bail!("The shared D3D12 map device failed: {failure}{removed}");
+        }
         // SAFETY: The consumer device is retained by this backend.
         unsafe { self.d3d11.GetDeviceRemovedReason() }.context("GPUI's D3D11 device was lost")
     }
@@ -223,6 +225,14 @@ fn shared_device(adapter: &IDXGIAdapter1) -> Result<Gpu> {
         required_features: adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8,
         ..Default::default()
     };
+    let info = adapter.get_info();
+    log::info!(
+        "Shared map device: {} ({:?}, driver {} {})",
+        info.name,
+        info.device_type,
+        info.driver,
+        info.driver_info
+    );
     let (device, queue) = futures_lite::future::block_on(adapter.request_device(&descriptor))?;
     Ok(Gpu {
         instance,

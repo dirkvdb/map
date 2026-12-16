@@ -1,7 +1,4 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use gpui_kit::{Bounds, DevicePixels, DynamicTexture, Pixels, Size, Window};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
@@ -10,7 +7,7 @@ use objc2_metal::{
 use wgpu::hal::{OpenDevice, metal};
 
 use super::Gpu;
-use super::native::{Import, Sprite, lost_flag, target_descriptor};
+use super::native::{DeviceFailure, Import, Sprite, target_descriptor};
 
 type MetalDevice = Retained<ProtocolObject<dyn MTLDevice>>;
 type MetalQueue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
@@ -22,7 +19,7 @@ pub(crate) struct Backend {
     device: MetalDevice,
     import: Import<MetalTexture>,
     release: fn(DynamicTexture),
-    lost: Arc<AtomicBool>,
+    failure: DeviceFailure,
 }
 
 pub(crate) struct Slot(Sprite);
@@ -31,13 +28,13 @@ impl Backend {
     pub(crate) fn open(window: &Window) -> Result<Self> {
         let (device, queue, import, release) = window.graphics_context::<Graphics>().context("GPUI window has no Metal context")?;
         let gpu = shared_device(&device, queue)?;
-        let lost = lost_flag(&gpu.device);
+        let failure = DeviceFailure::watch(&gpu.device);
         Ok(Self {
             gpu,
             device,
             import,
             release,
-            lost,
+            failure,
         })
     }
 
@@ -46,7 +43,9 @@ impl Backend {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        ensure!(!self.lost.load(Ordering::Relaxed), "GPUI's shared Metal map device was lost");
+        if let Some(failure) = self.failure.get() {
+            bail!("GPUI's shared Metal map device failed: {failure}");
+        }
         Ok(())
     }
 

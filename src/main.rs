@@ -46,6 +46,7 @@ fn main() -> anyhow::Result<()> {
     logging_builder()
         .parse_env(env_logger::Env::default().default_filter_or(DEFAULT_LOG_FILTER))
         .init();
+    log_panics();
 
     let startup = startup_input(std::env::args_os().skip(1).map(PathBuf::from))?;
 
@@ -70,6 +71,17 @@ fn logging_builder() -> env_logger::Builder {
         .write_style(env_logger::WriteStyle::Never)
         .target(env_logger::Target::Pipe(Box::new(log_output::LogWriter)));
     builder
+}
+
+/// Windows GUI builds have no visible stderr; show panics (e.g. a stopped map
+/// worker) in the log panel too.
+fn log_panics() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        log::error!("Thread '{}' panicked: {info}", thread.name().unwrap_or("<unnamed>"));
+        default_hook(info);
+    }));
 }
 
 fn init_actions(cx: &mut App) -> anyhow::Result<()> {

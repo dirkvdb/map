@@ -14,8 +14,7 @@ pub(crate) struct Gpu {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
 
     use anyhow::Result;
     use gpui_kit::{Bounds, DevicePixels, DynamicTexture, Pixels, Size, Window};
@@ -46,11 +45,30 @@ mod native {
         }
     }
 
-    pub(super) fn lost_flag(device: &wgpu::Device) -> Arc<AtomicBool> {
-        let lost = Arc::new(AtomicBool::new(false));
-        let reported = lost.clone();
-        device.set_device_lost_callback(move |_, _| reported.store(true, Ordering::Relaxed));
-        lost
+    /// The first fatal error on the shared device, reported from any thread.
+    #[derive(Clone, Default)]
+    pub(super) struct DeviceFailure(Arc<OnceLock<String>>);
+
+    impl DeviceFailure {
+        pub(super) fn watch(device: &wgpu::Device) -> Self {
+            let failure = Self::default();
+            let lost = failure.clone();
+            device.set_device_lost_callback(move |reason, message| lost.report(format!("device lost ({reason:?}): {message}")));
+            // wgpu's default handler panics, which silently stops the map
+            // worker. mln-rs leaves this handler to the owner of the device.
+            let uncaptured = failure.clone();
+            device.on_uncaptured_error(Arc::new(move |error| uncaptured.report(error.to_string())));
+            failure
+        }
+
+        fn report(&self, failure: String) {
+            log::error!("Shared map device failure: {failure}");
+            let _ = self.0.set(failure);
+        }
+
+        pub(super) fn get(&self) -> Option<&str> {
+            self.0.get().map(String::as_str)
+        }
     }
 
     pub(super) fn target_descriptor(size: Size<DevicePixels>) -> wgpu::TextureDescriptor<'static> {
