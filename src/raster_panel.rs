@@ -30,7 +30,10 @@ use crate::raster_playback::{PlaybackFrame, PlaybackRequest, PlaybackStyle};
 use crate::raster_source::{DEFAULT_EXTRUSION_HEIGHT, RasterSource};
 use crate::vector_source::{VectorLoadProgress, VectorSource};
 
-gpui_kit::actions!(raster, [OpenDataset, RasterDiff, FitRaster, ClearRasters, ToggleRasterControls]);
+gpui_kit::actions!(
+    raster,
+    [OpenDataset, RasterDiff, FitRaster, ClearRasters, ToggleRasterControls, ToggleExtrusion]
+);
 
 #[path = "raster_diff_dialog.rs"]
 mod diff_dialog;
@@ -38,18 +41,22 @@ mod diff_dialog;
 #[path = "raster_projection_prompt.rs"]
 mod projection_prompt;
 
-const PALETTES: [(&str, ColorMapPreset); 24] = [
+const PALETTES: [(&str, ColorMapPreset); 29] = [
     ("Blues", ColorMapPreset::Blues),
     ("BrBG", ColorMapPreset::BrBg),
+    ("Cividis", ColorMapPreset::Cividis),
     ("Cool", ColorMapPreset::Cool),
     ("Copper", ColorMapPreset::Copper),
     ("GistEarth", ColorMapPreset::GistEarth),
     ("Gray", ColorMapPreset::Gray),
     ("Greens", ColorMapPreset::Greens),
     ("Hot", ColorMapPreset::Hot),
+    ("Inferno", ColorMapPreset::Inferno),
     ("Jet", ColorMapPreset::Jet),
+    ("Magma", ColorMapPreset::Magma),
     ("Oranges", ColorMapPreset::Oranges),
     ("PiYG", ColorMapPreset::PiYg),
+    ("Plasma", ColorMapPreset::Plasma),
     ("PRGn", ColorMapPreset::PrGn),
     ("PuOr", ColorMapPreset::PuOr),
     ("Purples", ColorMapPreset::Purples),
@@ -61,6 +68,7 @@ const PALETTES: [(&str, ColorMapPreset); 24] = [
     ("Spectral", ColorMapPreset::Spectral),
     ("Terrain", ColorMapPreset::Terrain),
     ("Turbo", ColorMapPreset::Turbo),
+    ("Viridis", ColorMapPreset::Viridis),
     ("YlGnBu", ColorMapPreset::YlGnBu),
     ("YlOrRd", ColorMapPreset::YlOrRd),
 ];
@@ -1912,11 +1920,13 @@ impl RasterPanel {
                 .tooltip("Extrude pixels")
                 .selected(enabled)
                 .toggled(enabled)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let (enabled, height) = this.extrusion();
-                    this.set_extrusion(!enabled, height, cx);
-                })),
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_extrusion(cx))),
         )
+    }
+
+    pub fn toggle_extrusion(&mut self, cx: &mut Context<Self>) {
+        let (enabled, height) = self.extrusion();
+        self.set_extrusion(!enabled, height, cx);
     }
 
     fn render_extrusion_height(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -2503,18 +2513,23 @@ mod tests {
 
     fn assert_palette_preview_alignment(window: &Window) {
         let control = window.find("raster-palette").bounds();
-        let reference = window.find("palette-preview-Spectral").bounds();
-        let name_left = window.find("palette-name-Spectral").bounds().left();
-        for name in ["RdYlBu", "RdYlGn", "Reds", "Spectral"] {
-            let preview = window.find(SharedString::from(format!("palette-preview-{name}")));
-            let label = window.find(SharedString::from(format!("palette-name-{name}")));
-            assert!(preview.visible(), "{name}: preview={:?}, control={control:?}", preview.bounds());
-            assert!(label.visible(), "{name}");
-            assert_eq!(preview.bounds().left(), reference.left());
-            assert_eq!(preview.bounds().right(), reference.right());
-            assert_eq!(label.bounds().left(), name_left);
-            let left_margin = label.bounds().left() - control.left();
-            let right_margin = control.right() - preview.bounds().right();
+        // The popup's scroll position varies with font size, so check whichever rows are visible.
+        let rows: Vec<_> = PALETTES
+            .iter()
+            .filter_map(|(name, _)| {
+                let preview = window.try_find(SharedString::from(format!("palette-preview-{name}")))?;
+                let label = window.try_find(SharedString::from(format!("palette-name-{name}")))?;
+                (preview.visible() && label.visible()).then(|| (*name, preview.bounds(), label.bounds()))
+            })
+            .collect();
+        assert!(rows.len() >= 4, "Expected several visible palette rows, found {rows:?}");
+        let (_, reference, reference_label) = rows[0];
+        for (name, preview, label) in rows {
+            assert_eq!(preview.left(), reference.left(), "{name}");
+            assert_eq!(preview.right(), reference.right(), "{name}");
+            assert_eq!(label.left(), reference_label.left(), "{name}");
+            let left_margin = label.left() - control.left();
+            let right_margin = control.right() - preview.right();
             assert!(
                 (left_margin - right_margin).abs() <= px(1.0),
                 "{name}: left={left_margin:?}, right={right_margin:?}"
@@ -2566,14 +2581,14 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(panel.read(cx).color_map_direction() == ColorMapDirection::Reversed);
-            assert_eq!(window.find("raster-palette").value(), Some("YlGnBu"));
+            assert_eq!(window.find("raster-palette").value(), Some("Viridis"));
             window.click("raster-palette", cx);
         })
         .unwrap();
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.find("palette-preview-YlGnBu").visible());
+            assert!(window.find("palette-preview-Viridis").visible());
             window.press("escape", cx);
             assert!(events.read(cx).iter().all(|event| !event.should_fit()));
             assert!(
@@ -2999,7 +3014,7 @@ mod tests {
         let (panel, handle) = open_test_panel(cx, 1000.0);
         load_test_paths(&panel, handle, paths, cx);
         let first = style_active_band(&panel, handle, 1, (25.0, 45.0), cx);
-        assert_eq!(first.palette(), ColorMapPreset::YlGnBu);
+        assert_eq!(first.palette(), ColorMapPreset::Viridis);
         assert_eq!(first.range(), (25.0, 45.0));
         select_adjacent_parameter(handle, "down", cx);
         cx.update(|cx| {
@@ -3010,9 +3025,9 @@ mod tests {
             assert_ne!(source.metadata().id, first.metadata().id);
         });
         let second = style_active_band(&panel, handle, 2, (35.0, 55.0), cx);
-        assert_eq!(second.palette(), ColorMapPreset::YlOrRd);
+        assert_eq!(second.palette(), ColorMapPreset::YlGnBu);
         assert_eq!(second.range(), (35.0, 55.0));
-        for (direction, source, palette) in [("up", &first, "YlGnBu"), ("down", &second, "YlOrRd")] {
+        for (direction, source, palette) in [("up", &first, "Viridis"), ("down", &second, "YlGnBu")] {
             select_adjacent_parameter(handle, direction, cx);
             cx.update(|cx| {
                 assert_eq!(panel.read(cx).active().unwrap().id(), source.id());
@@ -3346,7 +3361,7 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, _, cx| {
             let source = panel.read(cx).active_vector().unwrap().clone();
-            assert_eq!(source.palette(), ColorMapPreset::YlGnBu);
+            assert_eq!(source.palette(), ColorMapPreset::Viridis);
             assert_eq!(source.range(), Some((0.200001, 0.800001)));
             assert_eq!(source.source_json(), original.source_json());
             assert_eq!(panel.read(cx).range_domain, (0.125, 0.875));
