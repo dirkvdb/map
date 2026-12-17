@@ -124,7 +124,7 @@ fn read_entries(path: &Path) -> anyhow::Result<Vec<RecentFile>> {
             StoredEntry::File(file) => file,
             StoredEntry::Path(path) => RecentFile { path, epsg: None },
         };
-        entry.path = normalize(&entry.path)?;
+        entry.path = std::path::absolute(&entry.path).with_context(|| format!("Could not resolve {}", entry.path.display()))?;
         if !files.iter().any(|file| file.path == entry.path) {
             files.push(entry);
         }
@@ -256,14 +256,14 @@ mod tests {
     }
 
     #[test]
-    fn loaded_entries_are_normalized_deduplicated_and_capped_in_order() {
+    fn loaded_entries_are_made_absolute_deduplicated_and_capped_in_order() {
         let directory = tempfile::tempdir().unwrap();
         let storage = directory.path().join("recent-files.json");
         let mut entries = vec![PathBuf::from("Cargo.toml"), std::env::current_dir().unwrap().join("Cargo.toml")];
         entries.extend((0..60).map(|index| directory.path().join(format!("{index}.tif"))));
         write_json(&storage, &serde_json::to_vec(&entries).unwrap()).unwrap();
         let recent = RecentFiles::load_from(Some(storage));
-        let mut expected = vec![fs::canonicalize("Cargo.toml").unwrap()];
+        let mut expected = vec![std::path::absolute("Cargo.toml").unwrap()];
         expected.extend((0..49).map(|index| directory.path().join(format!("{index}.tif"))));
         assert_eq!(recent.paths(), expected);
     }
@@ -307,6 +307,19 @@ mod tests {
         let mut recent = RecentFiles::default();
         recent.record(&path, None).unwrap();
         assert_eq!(recent.paths(), &[std::path::absolute(path).unwrap()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_keeps_stored_paths_without_file_system_resolution() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("recent-files.json");
+        let target = directory.path().join("target.tif");
+        let link = directory.path().join("link.tif");
+        fs::write(&target, []).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_json(&storage, &serde_json::to_vec(&[&link]).unwrap()).unwrap();
+        assert_eq!(RecentFiles::load_from(Some(storage)).paths(), [link]);
     }
 
     #[cfg(unix)]
