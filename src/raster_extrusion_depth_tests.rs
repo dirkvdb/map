@@ -8,7 +8,7 @@ use mln_rs::glam::{DMat4, DVec3};
 use mln_rs::mln_engine::camera::{TransformState, ViewProjection};
 use mln_rs::mln_engine::tile::UnwrappedTileID;
 use mln_rs::mln_style::constants::EXTENT;
-use mln_rs::mln_style::geo::LatLng;
+use mln_rs::mln_style::geo::UnwrappedLatLng;
 use mln_rs::mln_style::size::Size;
 use mln_rs::mln_style::types::ProjectionDefinition;
 
@@ -29,9 +29,9 @@ fn camera_frame(zoom: f64, offset: f64) -> Result<RasterFrame> {
     camera.set_size(Size::new(512, 512));
     let definition = ProjectionDefinition::new("globe");
     camera.set_projection(ViewProjection::from_definition(&definition, zoom, mln_rs::registry().style())?);
-    camera.set_lat_lng_zoom(&LatLng::new(latitude, longitude)?, zoom);
+    camera.set_lat_lng_zoom(&UnwrappedLatLng::new(latitude, longitude)?, zoom);
     camera.set_pitch(55_f64.to_radians());
-    camera.set_angle(-(37.0 + offset * 0.01).to_radians());
+    camera.set_bearing_rad((37.0 + offset * 0.01).to_radians());
     let view = camera.view();
     let data = view.projection_data(&UnwrappedTileID::new(0, 0, 0));
     let extent = f64::from(EXTENT);

@@ -169,6 +169,7 @@ fn target(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::Texture {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
+        texture_binding_view_dimension: None,
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
@@ -233,7 +234,7 @@ impl Bench {
             });
             layer.render_scaled(&mut pass, &self.parameters, PIXEL_RATIO);
         }
-        let submission = layer.queue.submit([encoder.finish()]);
+        let submission = layer.queue.submit([encoder.finish()]).context("Could not submit benchmark frame")?;
         layer
             .device
             .poll(wgpu::PollType::Wait {

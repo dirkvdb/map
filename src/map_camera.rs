@@ -4,7 +4,7 @@ const MIN_ZOOM: f64 = 0.0;
 const MAX_ZOOM: f64 = 18.0;
 const PREVIEW_FIT_FRACTION: f64 = 0.8;
 // Maximum pitch in degrees for map navigation.
-const MAX_PITCH: f64 = 60.0;
+pub(crate) const MAX_PITCH: f64 = 60.0;
 const PITCH_DEGREES_PER_PIXEL: f64 = 0.5;
 /// Web Mercator cuts off here; latitudes beyond project onto the map edge.
 const MAX_LATITUDE: f64 = 85.05112878;

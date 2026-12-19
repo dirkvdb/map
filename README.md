@@ -22,7 +22,7 @@ cargo run --locked --release --bin map -- path/to/data.tif
 cargo run --locked --release --bin map -- diff after.tif before.tif
 ```
 
-Use the checked-in lockfile and upgrade `gpui-kit`, `gpui-fps`, and the GPUI Fast fork together: the releases share exact GPUI Pre support-crate versions.
+Use the checked-in lockfile and upgrade `gpui-kit`, `gpui-fps`, and the GPUI Fast fork together to keep their GPUI dependencies compatible.
 
 Palette and range edits reuse cached raw GPU tiles without regenerating PNGs. Tile boundary debugging is available for numeric raster tiles only.
 
@@ -40,7 +40,7 @@ GPU texture and has no CPU readback mode. If GPU setup or rendering fails, Map
 shows the error without switching renderers. The static Geospatial extent
 preview in Dataset properties uses a separate renderer and may read back pixels.
 
-`Cargo.toml` pins the GPUI Fast 0.1.22 [Map fork](https://github.com/dirkvdb/gpui-fast/tree/map-gpui-fast-0.1.22)
+`Cargo.toml` pins the GPUI Fast 0.1.23 [Map fork](https://github.com/dirkvdb/gpui-fast/tree/map-gpui-fast-0.1.23)
 for both development and packaged builds. Its D3D11 renderer embeds runtime
 HLSL for MinGW cross-builds without a separate Cargo source override.
 

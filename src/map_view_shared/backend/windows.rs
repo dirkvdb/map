@@ -91,12 +91,13 @@ impl Backend {
         let native = unsafe { self.d3d11.OpenSharedResource1::<ID3D11Texture2D>(raw_handle(&handle)) }?;
         let sprite = Sprite::new(native, size, self.import, self.release)?;
         // SAFETY: The resource is on wgpu's own D3D12 device, matches the
-        // descriptor and was created in COMMON. The fences order external access.
+        // descriptor and was created in COMMON. MapLibre clears it before it is
+        // published for sampling, and the fences order external access.
         let target = unsafe {
-            let texture = dx12::Device::texture_from_raw(resource, descriptor.format, descriptor.dimension, descriptor.size, 1, 1);
+            let texture = dx12::Device::texture_from_raw(resource, descriptor.format, descriptor.dimension, descriptor.size, 1, 1, None);
             self.gpu
                 .device
-                .create_texture_from_hal::<dx12::Api>(texture, &descriptor, wgpu::TextureUses::UNINITIALIZED)
+                .create_texture_from_hal::<dx12::Api>(texture, &descriptor, wgpu::TextureUses::UNINITIALIZED, false)
         };
         Ok((target.clone(), Slot { sprite, target }))
     }

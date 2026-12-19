@@ -64,6 +64,7 @@ fn bench_cached_draws(device: wgpu::Device, queue: wgpu::Queue) -> Result<()> {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
+        texture_binding_view_dimension: None,
         format: frame.color_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],

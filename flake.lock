@@ -21,16 +21,16 @@
     "infra-rs": {
       "flake": false,
       "locked": {
-        "lastModified": 1797430196,
-        "narHash": "sha256-hZeg+aK5ckmhOSMLnK8sH7SgTnM2QuAPXtgEgylqIPE=",
+        "lastModified": 1797710057,
+        "narHash": "sha256-6/4srTVZ5UrWkSAPFg3CF56zDQqboZqlBTl7WnWeg8Y=",
         "owner": "VITObelgium",
         "repo": "infra-rs",
-        "rev": "073d674bd6e4562f9b23285455c3cbe5ec75e37a",
+        "rev": "632270c1c0ddcd028030ade7a7c930d1f1770ec8",
         "type": "github"
       },
       "original": {
         "owner": "VITObelgium",
-        "ref": "main",
+        "ref": "terrio",
         "repo": "infra-rs",
         "type": "github"
       }
@@ -51,34 +51,12 @@
         "type": "github"
       }
     },
-    "pkgs-mod": {
-      "inputs": {
-        "nixpkgs": "nixpkgs"
-      },
-      "locked": {
-        "lastModified": 1797418879,
-        "narHash": "sha256-QL180KkXh/ke7izVcjtl2UZNs2TopdEtmkqxsjY0YHw=",
-        "owner": "VITO-RMA",
-        "repo": "nix-pkgs",
-        "rev": "c1250e2e5f60ac46f089135b378d90afa4f22a83",
-        "type": "github"
-      },
-      "original": {
-        "owner": "VITO-RMA",
-        "ref": "main",
-        "repo": "nix-pkgs",
-        "type": "github"
-      }
-    },
+
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
         "infra-rs": "infra-rs",
-        "nixpkgs": [
-          "pkgs-mod",
-          "nixpkgs"
-        ],
-        "pkgs-mod": "pkgs-mod",
+        "nixpkgs": "nixpkgs",
         "rust-overlay": "rust-overlay"
       }
     },

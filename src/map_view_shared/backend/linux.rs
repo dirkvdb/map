@@ -1,6 +1,6 @@
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::{Bounds, DevicePixels, Pixels, Size, Window};
-use gpui_wgpu::{WgpuContext, WgpuDynamicTexture};
+use gpui_renderer_wgpu::{WgpuContext, WgpuDynamicTexture};
 
 use super::Gpu;
 

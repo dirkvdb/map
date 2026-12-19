@@ -4,19 +4,20 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, ensure};
 use image::RgbaImage;
 use mln_rs::mln_engine::RenderMode;
-use mln_rs::mln_engine::camera::ConstrainMode;
+use mln_rs::mln_engine::camera::{CameraSettingsOptions, ConstrainMode, PitchLimit};
 use mln_rs::mln_engine::geo::ScreenCoordinate;
 use mln_rs::mln_engine::map::MapEvent;
 use mln_rs::mln_style::bitmap::PremultipliedImage;
 use mln_rs::mln_style::size::Size;
 use mln_rs::{
     BackendType, Context as MlnContext, ContextOptions, DemandMode, Device, DeviceOptions, FrameDisposition, FrameResult, LogicalExtent, Map, MapOptions,
-    MapTarget, RenderedQueryGeometry, RenderedQueryOptions, SyncKind, SyncKinds, ViewportOptions,
+    MapTarget, RenderedQueryGeometry, RenderedQueryOptions, SyncKind, SyncKinds,
 };
 use serde_json::{Value, json};
 
 use super::shared::TextureTarget;
 use super::{BasemapStyle, FeatureQuery, FrameOutput, MapRequest, PlaybackFrame, RasterSource, RenderRequest, VectorSource, Viewport};
+use crate::map_camera::MAX_PITCH;
 use crate::raster_layer::RasterLayer;
 use crate::raster_playback::PlaybackRequest;
 
@@ -60,17 +61,11 @@ pub(super) struct RustMap {
 impl RustMap {
     pub(super) fn new(request: &RenderRequest, json: Option<&str>) -> Result<Self> {
         let viewport = request.map.viewport;
-        let size = viewport_size(viewport);
         let registry = numeric::registry()?;
         let context = MlnContext::with_registry(&ContextOptions::default(), registry.clone())?;
         let raster_resources = RasterResources::default();
         raster_resources.install(&context)?;
-        let mut map = context.create_map(MapOptions {
-            size,
-            pixel_ratio: viewport.scale,
-            constrain_mode: constrain_mode(request.unconstrained_camera),
-            ..Default::default()
-        })?;
+        let mut map = create_map(&context, viewport, request.unconstrained_camera)?;
         let texture = request.target.shared().cloned();
         let numeric = attach_target(&mut map, viewport, texture.as_deref())?;
         load_style(&mut map, request.basemap, json)?;
@@ -115,10 +110,10 @@ impl RustMap {
 
     fn update_view(&mut self, request: &RenderRequest) -> Result<()> {
         if self.unconstrained != request.unconstrained_camera {
-            self.map.set_viewport_options(&ViewportOptions {
+            self.map.set_camera_settings(&CameraSettingsOptions {
                 constrain_mode: Some(constrain_mode(request.unconstrained_camera)),
                 ..Default::default()
-            });
+            })?;
             self.unconstrained = request.unconstrained_camera;
             self.camera = None;
         }
@@ -484,6 +479,21 @@ fn load_style_url(map: &mut Map, url: &str) -> Result<()> {
         ensure!(Instant::now() < deadline, "Timed out loading the mln-rs basemap");
         std::thread::sleep(FRAME_WAIT);
     }
+}
+
+fn create_map(context: &MlnContext, viewport: Viewport, unconstrained: bool) -> Result<Map> {
+    let mut map = context.create_map(MapOptions {
+        size: viewport_size(viewport),
+        scale_factor: f64::from(viewport.scale),
+        constrain_mode: constrain_mode(unconstrained),
+        ..Default::default()
+    })?;
+    // Keep the renderer's pitch limit in sync with MapCamera at every zoom.
+    map.set_camera_settings(&CameraSettingsOptions {
+        max_pitch: Some(PitchLimit::Fixed(MAX_PITCH)),
+        ..Default::default()
+    })?;
+    Ok(map)
 }
 
 fn viewport_size(viewport: Viewport) -> Size {

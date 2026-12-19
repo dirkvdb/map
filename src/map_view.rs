@@ -696,7 +696,7 @@ impl MapView {
         let delta = match event.delta {
             // Trackpads already stream small pixel deltas; only discrete wheel notches need easing.
             ScrollDelta::Pixels(delta) => return self.zoom(f64::from(f32::from(delta.y)) / 240.0, offset, cx),
-            ScrollDelta::Lines(delta) => f64::from(delta.y) * WHEEL_ZOOM_PER_LINE,
+            ScrollDelta::Lines(delta) | ScrollDelta::Pages(delta) => f64::from(delta.y) * WHEEL_ZOOM_PER_LINE,
         };
         if cx.reduce_motion() {
             self.zoom(delta, offset, cx);

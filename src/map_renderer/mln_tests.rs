@@ -8,12 +8,12 @@ use anyhow::{Context as _, Result, ensure};
 use gpui_kit::RenderImage;
 use inf::colormap::ColorMapPreset;
 use mln_rs::mln_gfx::Size;
-use mln_rs::mln_webgpu::BorrowedTextures;
+use mln_rs::mln_wgpu::BorrowedTextures;
 use mln_rs::{AcquiredFrame, BackendType, BorrowedRing, Device, DeviceOptions, SyncKind};
 
 use super::super::shared::{TextureFrames, TextureTarget};
 use super::super::{BasemapStyle, MapFrame, MapRenderer, MapRequest, MapSource, RendererOptions, Viewport};
-use super::load_style_url;
+use super::{create_map, load_style_url};
 use crate::map_camera::MapCamera;
 use crate::raster_playback::{PlaybackRequest, PlaybackStyle};
 use crate::raster_source::RasterSource;
@@ -34,6 +34,19 @@ fn style_url_load_waits_until_the_style_can_be_edited() -> Result<()> {
     let mut map = mln_rs::context(&Default::default())?.create_map(Default::default())?;
     load_style_url(&mut map, url.as_str())?;
     map.set_style_layer_property("background", "background-color", r##""#102030""##)?;
+    Ok(())
+}
+
+#[test]
+fn map_accepts_tilt_when_zoomed_out_to_full_world_bounds() -> Result<()> {
+    let viewport = request().viewport;
+    let mut camera = MapCamera::fit_bounds([-180.0, -85.0, 180.0, 85.0], f64::from(viewport.width.get()), f64::from(viewport.height.get()));
+    camera.tilt(-80.0);
+    let context = mln_rs::context(&Default::default())?;
+    let mut map = create_map(&context, viewport, false)?;
+    map.update_camera(&camera.mln_update()?);
+    let pitch = map.camera().pitch;
+    assert!((pitch - 40.0).abs() < 1e-6, "Expected 40° pitch at world zoom, got {pitch}°");
     Ok(())
 }
 
@@ -179,6 +192,7 @@ fn shared_target(viewport: Viewport) -> Result<TextureTarget> {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         })
         .collect();

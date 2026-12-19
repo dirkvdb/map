@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -10,9 +11,8 @@ use mln_rs::layer::{
 };
 use mln_rs::mln_engine::tile::UnwrappedTileID;
 use mln_rs::mln_style::constants::EXTENT;
-use mln_rs::mln_style::geo::WrapMode;
 use mln_rs::mln_style::layer::Layer as StyleLayer;
-use mln_rs::mln_webgpu::CustomLayerPass;
+use mln_rs::mln_wgpu::CustomLayerPass;
 
 use crate::raster_layer::{RasterFrame, RasterLayer};
 
@@ -35,7 +35,7 @@ struct NumericStyle;
 
 impl StyleLayerType for NumericStyle {
     const INFO: LayerTypeInfo = LayerTypeInfo {
-        name: "map-numeric-raster",
+        name: Cow::Borrowed("map-numeric-raster"),
         source: SourceKind::None,
         from_json: false,
     };
@@ -92,7 +92,7 @@ fn raster_parameters(lent: &Lent<'_>) -> Result<RasterFrame> {
         .ok_or_else(|| anyhow::anyhow!("Expected a WebGPU render pass"))?;
     ensure!(pass.sample_count == 1, "Expected a single-sampled map pass");
     let view = lent.frame.view();
-    let center = view.center(WrapMode::Unwrapped);
+    let center = view.center_unwrapped();
     let zoom = view.zoom();
     let size = view.size();
     let projection = tile_projection(&UnwrappedTileID::new(0, 0, 0), lent.frame, TileTransform::NONE);

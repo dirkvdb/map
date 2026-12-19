@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result, ensure};
 use gpui_kit::{App, Bounds, Context, DevicePixels, Pixels, WeakEntity, Window, size};
 use mln_rs::mln_gfx::Size as GpuSize;
 use mln_rs::mln_style::size::Size;
-use mln_rs::mln_webgpu::BorrowedTextures;
+use mln_rs::mln_wgpu::BorrowedTextures;
 use mln_rs::{AcquiredFrame, BorrowedRing, LogicalExtent, SyncKind};
 
 use super::{MapRenderer, MapView, Viewport};

@@ -2195,7 +2195,7 @@ fn netcdf_parameter_choices(path: &std::path::Path, sources: &[Arc<RasterSource>
 
 pub(crate) fn scroll_index(event: &ScrollEvent, scroll: &mut f32, ix: usize, count: usize, cx: &mut App) -> usize {
     let delta = match event.delta {
-        ScrollDelta::Lines(delta) => delta.y,
+        ScrollDelta::Lines(delta) | ScrollDelta::Pages(delta) => delta.y,
         // Accumulate precise device pixels so small trackpad events don't
         // race through choices. This is an input threshold, not layout size.
         ScrollDelta::Pixels(delta) => f32::from(delta.y) / 40.0,

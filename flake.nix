@@ -3,13 +3,12 @@
 
   inputs = {
     infra-rs = {
-      url = "github:VITObelgium/infra-rs/main";
+      # Match the Terrio-based infra-rs submodule used by Cargo.
+      url = "github:VITObelgium/infra-rs/terrio";
       flake = false;
     };
 
-    pkgs-mod.url = "github:VITO-RMA/nix-pkgs/main";
-    nixpkgs.follows = "pkgs-mod/nixpkgs";
-
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay/stable";
@@ -67,7 +66,8 @@
             lockFile = ./Cargo.lock;
             outputHashes = {
               # All gpui-fast patches share this Git revision and source hash.
-              "gpui-fast-0.1.22" = "sha256-KfvC4pscgkIOjoSVoP9SdXG4j27Ppj+spx4MqunMcXY=";
+              "gpui-fast-0.1.23" = "sha256-6cAVaIWR0PR27cJ6j6R5Kx9Ia66uMClSV+S4Lik17X8=";
+              "gpui_platform_web-0.3.0" = "sha256-PYTObTio+1Osfe7lsmfm1hibwTBSBDiY2nB6UbmSTSc=";
             };
           };
 
@@ -78,8 +78,12 @@
             pkgs.makeWrapper
             pkgs.imagemagick
           ];
-          buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxRuntimeDeps
+          buildInputs = [
+            pkgs.sqlite
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxRuntimeDeps
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk_15 ];
+          env.LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
 
           nativeCheckInputs = [ pkgs.cacert ];
           preCheck = ''

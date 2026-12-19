@@ -142,6 +142,7 @@ unsafe fn wrap_texture(device: &wgpu::Device, texture: MetalTexture, desc: &wgpu
             },
             None,
         );
-        device.create_texture_from_hal::<metal::Api>(raw, desc, wgpu::TextureUses::UNINITIALIZED)
+        // MapLibre clears the new texture before it is published for sampling.
+        device.create_texture_from_hal::<metal::Api>(raw, desc, wgpu::TextureUses::UNINITIALIZED, false)
     })
 }

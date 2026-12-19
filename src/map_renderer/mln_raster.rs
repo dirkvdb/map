@@ -64,30 +64,21 @@ fn serve_tile(active: &ActiveSource, request: ResourceRequest) {
                 tile_error(format!("{error:#}"))
             }
         },
-        None => tile_response(Vec::new()),
+        None => Response::no_content(),
     };
     let _ = request.respond(reply);
 }
 
 fn tile_response(data: Vec<u8>) -> Response {
     if data.is_empty() {
-        Response {
-            no_content: true,
-            ..Default::default()
-        }
+        Response::no_content()
     } else {
-        Response {
-            data: Some(Arc::new(data)),
-            ..Default::default()
-        }
+        Response::ok(Arc::new(data))
     }
 }
 
 fn tile_error(message: impl Into<String>) -> Response {
-    Response {
-        error: Some(Box::new(ResourceError::new(Reason::Other, message))),
-        ..Default::default()
-    }
+    Response::error(ResourceError::new(Reason::Other, message))
 }
 
 pub(super) struct RasterOverlay {
@@ -114,8 +105,8 @@ impl RasterOverlay {
         let address = request.resource().tile_data.as_ref().context("Missing raster tile coordinates")?;
         let tile = Tile {
             z: i32::from(address.z),
-            x: address.x,
-            y: address.y,
+            x: i32::try_from(address.x)?,
+            y: i32::try_from(address.y)?,
         };
         self.source.image_tile(tile, self.dpi)
     }
