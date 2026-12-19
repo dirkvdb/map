@@ -16,6 +16,8 @@ mod multiband_layer;
 mod pixel_info;
 mod raster_composite;
 mod raster_extrusion_animation;
+#[cfg(test)]
+mod raster_fixture;
 mod raster_layer;
 mod raster_panel;
 mod raster_playback;
@@ -31,8 +33,7 @@ mod vector_source;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use gdal::Metadata as _;
-use gdal::vector::LayerAccess as _;
+
 use gpui_kit::component::TitleBar;
 use gpui_kit::{App, AppContext, Bounds, QuitMode, Window, WindowBounds, WindowOptions, px, size};
 
@@ -150,19 +151,23 @@ fn directory_source_paths(directory: &Path) -> anyhow::Result<Vec<PathBuf>> {
 }
 
 fn is_source_dataset(path: &Path) -> bool {
-    // Probe metadata only: unsupported files and shapefile sidecars are not sources.
-    let Ok(dataset) = gdal::Dataset::open_ex(path, gdal::DatasetOptions::default()) else {
-        return false;
-    };
-    let driver = dataset.driver().short_name();
-    // GDAL also opens .dbf and .shx as their sibling shapefile dataset.
-    if driver == "ESRI Shapefile" && !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("shp")) {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dbf") || ext.eq_ignore_ascii_case("shx"))
+    {
         return false;
     }
-    dataset.raster_count() > 0
-        || dataset.metadata_domain("SUBDATASETS").is_some()
-        || driver == "CSV"
-        || dataset.layers().any(|layer| layer.defn().geom_fields().next().is_some())
+    let Some(filename) = path.to_str() else {
+        return false;
+    };
+    use terrio::{
+        formats::VectorDriver,
+        tiles::{TileArchive, TileFormat},
+    };
+    if matches!(VectorDriver::for_extension(filename), Some(VectorDriver::MBTiles | VectorDriver::PMTiles)) {
+        return TileArchive::open(filename).is_ok_and(|archive| matches!(archive.format(), TileFormat::Mvt | TileFormat::Png | TileFormat::Jpeg));
+    }
+    terrio::open_raster_lazy(filename).is_ok() || terrio::list_layers(filename).is_ok_and(|layers| !layers.is_empty())
 }
 
 fn create_main_window(startup: StartupInput, cx: &mut App) {
@@ -308,7 +313,8 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("raster.unusual");
         crate::raster_source::test_support::write_raster(&path, 4326, 1)?;
-        assert_eq!(command_line_paths([directory.path().to_path_buf()]), [path]);
+        assert_eq!(command_line_paths([directory.path().to_path_buf()]), std::slice::from_ref(&path));
+        assert_eq!(crate::raster_source::RasterSource::open(&path)?.len(), 1);
         Ok(())
     }
 
@@ -316,9 +322,9 @@ mod tests {
     fn command_line_directories_include_csv_sources_but_not_shapefile_sidecars() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let shapefile = directory.path().join("shape.shp");
-        let mut dataset = gdal::DriverManager::get_driver_by_name("ESRI Shapefile")?.create_vector_only(&shapefile)?;
-        dataset.create_layer(Default::default())?;
-        drop(dataset);
+        let mut layer = terrio::Layer::new("shape").with_epsg(4326).with_geom_type(terrio::GeometryType::Point);
+        layer.add_feature(Some(terrio::Geometry::point(4., 51.)), &[])?;
+        terrio::write_vector(&[layer], shapefile.to_str().unwrap(), &Default::default())?;
         let csv = directory.path().join("points.csv");
         std::fs::write(&csv, "lat,lon,value\n51,4,12\n")?;
         assert_eq!(command_line_paths([directory.path().to_path_buf()]), [csv, shapefile]);
@@ -341,7 +347,7 @@ mod tests {
             ("map::map_renderer", Level::Info),
             ("map::vector_load", Level::Info),
             ("geo", Level::Info),
-            ("geo::gdalinterop", Level::Info),
+            ("geo::raster", Level::Info),
             ("inf", Level::Warn),
             ("tiler::tileio", Level::Warn),
             ("mln_engine::render", Level::Warn),

@@ -287,44 +287,24 @@ fn opacity_is_clamped_without_altering_color_expression() {
 }
 
 #[test]
-fn schema_metadata_includes_only_scalar_numeric_types_without_features() -> Result<()> {
-    use gdal::vector::{LayerOptions, OGRFieldType};
-
-    let mut dataset = gdal::DriverManager::get_driver_by_name("Memory")?.create_vector_only("")?;
-    let layer = dataset.create_layer(LayerOptions::default())?;
-    layer.create_defn_fields(&[
-        ("integer", OGRFieldType::OFTInteger),
-        ("wide", OGRFieldType::OFTInteger64),
-        ("fraction", OGRFieldType::OFTReal),
-        ("string", OGRFieldType::OFTString),
-        ("list", OGRFieldType::OFTRealList),
-        ("date", OGRFieldType::OFTDate),
-    ])?;
+fn schema_metadata_includes_only_scalar_numeric_types_without_features() {
+    let fields = json!({"integer":"Integer", "wide":"Integer64", "fraction":"Real", "string":"String", "list":"RealList", "date":"Date"});
     assert_eq!(
-        schema_numeric_properties(layer.defn())
+        schema_numeric_properties(&fields)
             .iter()
             .map(|property| (property.name(), property.range()))
-            .collect::<Vec<_>>(),
-        [("integer", (0.0, 1.0)), ("wide", (0.0, 1.0)), ("fraction", (0.0, 1.0))]
+            .collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([("integer", (0.0, 1.0)), ("wide", (0.0, 1.0)), ("fraction", (0.0, 1.0))])
     );
-    Ok(())
 }
 
 #[test]
-fn schema_metadata_excludes_gdal_boolean_subtypes() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("boolean.geojson");
-    std::fs::write(
-        &path,
-        serde_json::to_vec(&json!({"type": "FeatureCollection", "features": features(&[json!({"active": true, "value": 2.5})])}))?,
-    )?;
-    let dataset = gdalio::dataset::open_read_only(&path)?;
-    let layer = dataset.layer(0)?;
+fn schema_metadata_excludes_boolean_fields() {
+    let fields = json!({"active":"Boolean","value":"Number"});
     assert_eq!(
-        schema_numeric_properties(layer.defn()).iter().map(NumericProperty::name).collect::<Vec<_>>(),
+        schema_numeric_properties(&fields).iter().map(NumericProperty::name).collect::<Vec<_>>(),
         ["value"]
     );
-    Ok(())
 }
 
 fn write_tiled_fixture(path: &Path, pmtiles: bool) -> Result<()> {
@@ -398,7 +378,6 @@ fn tiled_archives_use_schema_ranges_and_keep_their_tile_urls_after_styling() -> 
         write_tiled_fixture(&path, pmtiles)?;
         let source = VectorSource::open(&path)?.context("Expected tiled vector source")?.remove(0);
         assert_tiled_numeric_schema(&source);
-        // GDAL may also expose the MVT feature identifier as numeric `mvt_id`.
         let source = source.with_property("value")?;
         assert!(!source.points_or_lines_only());
         assert_eq!(source.property(), Some("value"));

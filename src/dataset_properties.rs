@@ -159,10 +159,11 @@ fn raster_format(format: tiler::LayerSourceType) -> &'static str {
         LayerSourceType::GeoPackage => "GeoPackage",
         LayerSourceType::Mbtiles => "MBTiles",
         LayerSourceType::ArcAscii => "Arc/Info ASCII grid",
-        LayerSourceType::GeoTiff => "GDAL raster",
+        LayerSourceType::GeoTiff => "GeoTIFF",
         LayerSourceType::CloudOptimizedGeoTiff => "Cloud-optimized GeoTIFF",
         LayerSourceType::Netcdf => "NetCDF",
         LayerSourceType::Unknown => "Unknown",
+        LayerSourceType::Vrt => "Virtual raster (VRT)",
     }
 }
 
@@ -197,7 +198,7 @@ mod tests {
         let sources = RasterSource::open(&path).unwrap();
         let properties = DatasetProperties::raster(&sources[1], Path::new("original.nc"), sources.len());
         assert_eq!(properties.extent, Some(sources[1].metadata().bounds));
-        let grid = properties.preview_grid.as_ref().expect("GDAL rasters retain their grid dimensions");
+        let grid = properties.preview_grid.as_ref().expect("GeoTIFFs retain their grid dimensions");
         let reference = sources[1].metadata().geo_reference.as_ref().unwrap();
         assert_eq!(
             grid.dimensions.as_ref(),

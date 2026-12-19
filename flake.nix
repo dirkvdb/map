@@ -20,7 +20,6 @@
   outputs =
     {
       nixpkgs,
-      pkgs-mod,
       infra-rs,
 
       flake-utils,
@@ -34,7 +33,6 @@
           inherit system;
           overlays = [
             rust-overlay.overlays.default
-            (pkgs-mod.lib.mkOverlay { static = true; })
           ];
         };
 
@@ -75,21 +73,13 @@
 
           nativeBuildInputs = [
             pkgs.pkg-config
-            # Required when proj-sys builds its bundled PROJ.
-            pkgs.cmake
-            (pkgs.lib.getBin pkgs.sqlite)
           ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.makeWrapper
             pkgs.imagemagick
           ];
-          buildInputs = [
-            pkgs.pkg-mod-gdal
-          ]
-          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxRuntimeDeps
+          buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxRuntimeDeps
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk_15 ];
-
-          dontUseCmakeConfigure = true;
 
           nativeCheckInputs = [ pkgs.cacert ];
           preCheck = ''

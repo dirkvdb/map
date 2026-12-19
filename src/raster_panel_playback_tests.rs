@@ -1,4 +1,3 @@
-use gdal::Metadata;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{TestAppContext, point, px, size};
 
@@ -38,38 +37,11 @@ fn cog_paths(directory: &tempfile::TempDir, counts: &[usize]) -> Vec<PathBuf> {
         .iter()
         .enumerate()
         .map(|(ix, &bands)| {
-            let input = directory.path().join(format!("input-{ix}.tif"));
             let output = directory.path().join(format!("playback-{ix}.tif"));
-            crate::raster_source::test_support::write_raster(&input, 3857, bands).unwrap();
-            write_aligned_cog(&input, &output).unwrap();
+            crate::raster_fixture::write_playback(&output, bands, |_| None).unwrap();
             output
         })
         .collect()
-}
-
-fn write_aligned_cog(input: &std::path::Path, output: &std::path::Path) -> anyhow::Result<()> {
-    let input = gdal::Dataset::open(input)?;
-    for nr in 1..=input.raster_count() {
-        input.rasterband(nr)?.set_description(&format!("Frame {nr}"))?;
-    }
-    let options = gdal::raster::RasterCreationOptions::from_iter([
-        "TILING_SCHEME=GoogleMapsCompatible",
-        "ZOOM_LEVEL=3",
-        "BLOCKSIZE=256",
-        "OVERVIEWS=NONE",
-        "COMPRESS=DEFLATE",
-        "INTERLEAVE=BAND",
-        "ADD_ALPHA=NO",
-    ]);
-    input.create_copy(&gdal::DriverManager::get_driver_by_name("COG")?, output, &options)?.close()?;
-    pad_cog_header(output)
-}
-
-fn pad_cog_header(path: &std::path::Path) -> anyhow::Result<()> {
-    // The native COG probe reads a full 16-KiB header even for tiny fixtures.
-    let file = std::fs::OpenOptions::new().write(true).open(path)?;
-    file.set_len(file.metadata()?.len().max(16 * 1024))?;
-    Ok(())
 }
 
 fn load(panel: &Entity<RasterPanel>, handle: PanelWindow, paths: Vec<PathBuf>, cx: &mut TestAppContext) {
@@ -180,8 +152,9 @@ fn assert_playback_visibility(panel: &Entity<RasterPanel>, handle: PanelWindow, 
 fn aligned_playback_fixture_opens_as_native_cog_with_all_band_descriptions() {
     let dir = tempfile::tempdir().unwrap();
     let path = cog_paths(&dir, &[3]).remove(0);
-    let dataset = gdal::Dataset::open(&path).unwrap();
-    assert_eq!(dataset.metadata_item("LAYOUT", "IMAGE_STRUCTURE").as_deref(), Some("COG"));
+    let filename = path.to_str().unwrap();
+    assert!(terrio::validate_cog(filename, false).unwrap().is_valid);
+    let dataset = terrio::open_raster_lazy(filename).unwrap();
     assert_eq!(dataset.metadata_item("INTERLEAVE", "IMAGE_STRUCTURE").as_deref(), Some("BAND"));
     let bands = RasterSource::open(&path).unwrap();
     assert_eq!(bands.len(), 3);
@@ -810,24 +783,8 @@ fn animated_layer_style_edits_do_not_change_other_datasets(cx: &mut TestAppConte
 }
 
 fn scaled_cog_path(directory: &tempfile::TempDir) -> PathBuf {
-    let input = directory.path().join("scaled-input.tif");
     let output = directory.path().join("scaled-playback.tif");
-    crate::raster_source::test_support::write_raster(&input, 3857, 3).unwrap();
-    let dataset = gdal::Dataset::open_ex(
-        &input,
-        gdal::DatasetOptions {
-            open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE | gdal::GdalOpenFlags::GDAL_OF_RASTER,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    for nr in 1..=3 {
-        let mut band = dataset.rasterband(nr).unwrap();
-        band.set_scale(nr as f64 * 0.5).unwrap();
-        band.set_offset(nr as f64 * 10.0).unwrap();
-    }
-    dataset.close().unwrap();
-    write_aligned_cog(&input, &output).unwrap();
+    crate::raster_fixture::write_playback(&output, 3, |band| Some((band as f64 * 0.5, band as f64 * 10.0))).unwrap();
     output
 }
 

@@ -984,8 +984,8 @@ impl MapView {
             }))
             // Pointer presence must survive scroll/keyboard hover suppression.
             .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
-            .on_hover(cx.listener(|view, hovered, _, cx| {
-                if !hovered {
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                if !*hovered {
                     view.pointer = None;
                     view.clear_vector_hover(cx);
                     view.pixel_info.update(cx, |info, cx| info.clear(cx));
@@ -1153,8 +1153,8 @@ impl MapView {
                     .w((window.viewport_size().width * 0.24).min(window.rem_size() * 16.0))
                     .flex_shrink_0()
                     .on_scroll(cx.listener(Self::scroll_background))
-                    .on_hover(cx.listener(|view, hovered, _, _| {
-                        if !hovered {
+                    .on_hover(cx.listener(|view, hovered: &bool, _, _| {
+                        if !*hovered {
                             view.background_scroll = 0.0;
                         }
                     }))
@@ -5191,17 +5191,8 @@ mod tests {
         let mut paths = Vec::new();
         for (name, west) in [("near", -10.0), ("far", 100.0)] {
             let path = directory.join(format!("{name}.tif"));
-            crate::raster_source::test_support::write_raster(&path, 4326, 2).unwrap();
-            let mut dataset = gdal::Dataset::open_ex(
-                &path,
-                gdal::DatasetOptions {
-                    open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE | gdal::GdalOpenFlags::GDAL_OF_RASTER,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            dataset.set_geo_transform(&[west, 20.0 / 64.0, 0.0, 10.0, 0.0, -20.0 / 64.0]).unwrap();
-            dataset.close().unwrap();
+            let dataset = crate::raster_fixture::geographic([west, -10.0, west + 20.0, 10.0], 2).unwrap();
+            crate::raster_fixture::write(&path, &dataset).unwrap();
             paths.push(path);
         }
 

@@ -31,7 +31,7 @@ def package_environment(config, environ, root):
     if platform.system() != "Linux":
         raise ValueError("Windows cross-compilation requires Linux")
     required = ("target", "cc", "cxx", "ar", "rc", "objdump", "magick", "toolPath",
-                "pkgConfigPath", "libraryPath", "gdal")
+                "pkgConfigPath", "libraryPath")
     missing = [key for key in required if not isinstance(config.get(key), str) or not config[key]]
     if missing:
         raise ValueError("Missing Windows package configuration: " + ", ".join(missing))
@@ -69,8 +69,6 @@ def package_environment(config, environ, root):
         f"PKG_CONFIG_SYSROOT_DIR_{TARGET_KEY}": "/",
         "PKG_CONFIG_ALLOW_CROSS": "1",
         "PKG_CONFIG_ALL_STATIC": "1",
-        "GDAL_HOME": config["gdal"],
-        "GDAL_STATIC": "1",
 
         "CARGO_TARGET_DIR": str(work / "target"),
         "RUSTC_WRAPPER": "",
@@ -92,8 +90,6 @@ def package_environment(config, environ, root):
 
 
 def check_build_inputs(config):
-    if not (Path(config["gdal"]) / "lib/libgdal.a").is_file():
-        raise ValueError("MinGW GDAL static archive is missing")
     for key in ("cc", "cxx", "ar", "rc", "objdump", "magick"):
         if not Path(config[key]).is_file():
             raise ValueError(f"MinGW tool is missing: {config[key]}")
@@ -120,11 +116,8 @@ def prepare_resources(config, env, root):
 def windows_build_command(resource):
     return [
         "cargo", "rustc", "--locked", "--release", "--bin", "map", "--target", TARGET,
-        # Keep later unqualified -lstdc++ requests from extracting DLL import
-        # thunks for symbols first referenced by GDAL and its native dependencies.
-        "--", "-l", "static:+whole-archive=stdc++", "-C", f"link-arg={resource}",
-        # Resolve HDF5's zlib dependency after its consumers.
-        "-C", "link-arg=-lz", "-C", "link-arg=-lkernel32", "-C", "link-arg=-lntdll",
+        "--", "-C", f"link-arg={resource}",
+        "-C", "link-arg=-lkernel32", "-C", "link-arg=-lntdll",
     ]
 
 
@@ -175,7 +168,7 @@ def main():
         command = windows_build_command(resource)
         print(shlex.join(command), flush=True)
         if args.check:
-            for name in (f"CC_{TARGET_KEY}", f"CXX_{TARGET_KEY}", "GDAL_HOME", "CARGO_TARGET_DIR"):
+            for name in (f"CC_{TARGET_KEY}", f"CXX_{TARGET_KEY}", "CARGO_TARGET_DIR"):
                 print(f"{name}={env[name]}")
             return
         subprocess.run(command, cwd=PROJECT_ROOT, env=env, check=True)

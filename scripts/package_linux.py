@@ -28,7 +28,7 @@ def validate_config(config):
     if platform.system() != "Linux" or host_arch not in ("x86_64", "aarch64"):
         raise ValueError("AppImage packaging requires x86_64 or aarch64 Linux")
     required = ("arch", "target", "hostCc", "cc", "cxx", "ar", "pkgConfigPath", "libraryPath",
-                "gdal", "glibc")
+                "glibc")
     missing = [key for key in required if not isinstance(config.get(key), str) or not config[key]]
     if missing:
         raise ValueError("Missing Linux package configuration: " + ", ".join(missing))
@@ -82,8 +82,6 @@ def package_environment(config, environ, root):
         "PKG_CONFIG_LIBDIR": config["pkgConfigPath"],
         "PKG_CONFIG_ALL_STATIC": "1",
         "PKG_CONFIG_ALLOW_CROSS": "1",
-        "GDAL_HOME": config["gdal"],
-        "GDAL_STATIC": "1",
 
         "CARGO_TARGET_DIR": str(work / "target"),
         # nixpkgs' Zig wrapper places its cache under TMPDIR, not XDG_CACHE_HOME.
@@ -108,8 +106,6 @@ def package_environment(config, environ, root):
 
 def prepare_build(env):
     Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
-    if not (Path(env["GDAL_HOME"]) / "lib/libgdal.a").is_file():
-        raise ValueError("Portable GDAL static archive is missing")
 
 
 def main():
@@ -121,7 +117,7 @@ def main():
         env = package_environment(config, os.environ, PROJECT_ROOT)
         prepare_build(env)
         if args.check:
-            for name in ("CC", "CXX", "GDAL_HOME", "CARGO_TARGET_DIR",
+            for name in ("CC", "CXX", "CARGO_TARGET_DIR",
                          "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
                 print(f"{name}={env[name]}")
             return

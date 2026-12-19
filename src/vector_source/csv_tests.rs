@@ -87,8 +87,8 @@ fn open_csv_reprojects_a_declared_crs_and_keeps_source_coordinate_properties() -
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("projected.csv");
     std::fs::write(&path, "lon,lat,name\n445277.96317309426,6621293.722740169,café\n")?;
-    let srs = gdal::spatial_ref::SpatialRef::from_epsg(3857)?;
-    std::fs::write(directory.path().join("projected.prj"), srs.to_wkt()?)?;
+    let srs = SpatialRef::from_epsg(3857)?;
+    std::fs::write(directory.path().join("projected.prj"), srs.to_wkt().context("Expected Mercator WKT")?)?;
     let sources = VectorSource::open(&path)?.context("Expected projected CSV")?;
     let feature = &sources[0].source_json()["data"]["features"][0];
     assert!((feature["geometry"]["coordinates"][0].as_f64().unwrap() - 4.0).abs() < 1e-9);
@@ -143,6 +143,23 @@ fn open_csv_with_only_headers_has_empty_finite_bounds() -> Result<()> {
     let sources = open_csv("name,longitude,latitude\n")?;
     assert_eq!(sources[0].bounds(), [0.0; 4]);
     assert_eq!(sources[0].source_json()["data"]["features"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn open_csv_keeps_declared_booleans_out_of_numeric_properties() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("flags.csv");
+    std::fs::write(&path, "lon,lat,flag\n4,51,1\n5,52,false\n6,53,\n")?;
+    std::fs::write(path.with_extension("csvt"), "Real,Real,Integer(Boolean)\n")?;
+    let sources = VectorSource::open(&path)?.context("Expected typed CSV vector data")?;
+    let source = &sources[0];
+    let data = source.source_json();
+    let features = data["data"]["features"].as_array().context("Expected features")?;
+    assert_eq!(features[0]["properties"]["flag"], true);
+    assert_eq!(features[1]["properties"]["flag"], false);
+    assert_eq!(features[2]["properties"].get("flag"), Some(&Value::Null));
+    assert!(!source.numeric_properties().iter().any(|property| property.name() == "flag"));
     Ok(())
 }
 

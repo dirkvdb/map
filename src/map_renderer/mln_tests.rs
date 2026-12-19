@@ -468,7 +468,7 @@ fn assert_pitched_extrusion(renderer: &MapRenderer, request: MapRequest, source:
 }
 
 fn write_color_mbtiles_fixture(path: &Path) -> Result<()> {
-    // Build the fixture directly so this test doesn't require the optional GDAL raster MBTiles driver.
+    // Build the fixture directly so this test doesn't require a raster MBTiles driver.
     let db = sqlite::Connection::new(path, sqlite::AccessMode::Create)?;
     db.execute_sql_statements(
         "CREATE TABLE metadata (name TEXT, value TEXT);
@@ -490,18 +490,10 @@ fn open_gray_fixture(path: &Path, range: (f32, f32)) -> Result<Arc<RasterSource>
 fn open_numeric_fixture(path: &Path, bands: &[[f32; 2]]) -> Result<Vec<Arc<RasterSource>>> {
     const SIDE: usize = 64;
     const EXTENT: f64 = 1_000_000.0;
-    let mut dataset = gdal::DriverManager::get_driver_by_name("GTiff")?.create_with_band_type::<f32, _>(path, SIDE, SIDE, bands.len())?;
-    let step = 2.0 * EXTENT / SIDE as f64;
     // Center at a Mercator tile intersection, with large constant interiors for color and silhouette checks.
-    dataset.set_geo_transform(&[-EXTENT, step, 0.0, EXTENT, 0.0, -step])?;
-    dataset.set_spatial_ref(&gdal::spatial_ref::SpatialRef::from_epsg(3857)?)?;
-    for (index, columns) in bands.iter().enumerate() {
-        let values = (0..SIDE * SIDE).map(|pixel| columns[usize::from(pixel % SIDE >= SIDE / 2)]).collect();
-        dataset
-            .rasterband(index + 1)?
-            .write((0, 0), (SIDE, SIDE), &mut gdal::raster::Buffer::new((SIDE, SIDE), values))?;
-    }
-    dataset.close()?;
+    let bounds = [-EXTENT, -EXTENT, EXTENT, EXTENT];
+    let dataset = crate::raster_fixture::square(SIDE, bands.len(), 3857, bounds, false, |band, x, _| bands[band - 1][usize::from(x >= SIDE / 2)])?;
+    crate::raster_fixture::write(path, &dataset)?;
     RasterSource::open(path)
 }
 

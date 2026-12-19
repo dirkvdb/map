@@ -18,36 +18,24 @@ fn quadrant_source(path: &Path) -> Result<Arc<RasterSource>> {
 }
 
 fn quadrant_sources(path: &Path, bands: usize) -> Result<Vec<Arc<RasterSource>>> {
-    let mut dataset = gdal::DriverManager::get_driver_by_name("GTiff")?.create_with_band_type::<f32, _>(path, 512, 512, bands)?;
-    let half_world = geo::constants::EARTH_CIRCUMFERENCE_M / 2.0;
-    dataset.set_geo_transform(&[-half_world, half_world / 256.0, 0.0, half_world, 0.0, -half_world / 256.0])?;
-    dataset.set_spatial_ref(&gdal::spatial_ref::SpatialRef::from_epsg(3857)?)?;
-    let values = (0..512 * 512)
-        .map(|ix| 50.0 + 50.0 * (ix % 512 / 256) as f32 + 100.0 * (ix / 512 / 256) as f32)
-        .collect();
-    let mut buffer = gdal::raster::Buffer::new((512, 512), values);
-    for band in 1..=bands {
-        dataset.rasterband(band)?.write((0, 0), (512, 512), &mut buffer)?;
-    }
-    dataset.close()?;
+    let half = geo::constants::EARTH_CIRCUMFERENCE_M / 2.0;
+    let dataset = crate::raster_fixture::square(512, bands, 3857, [-half, -half, half, half], false, |_, x, y| {
+        50.0 + 50.0 * (x / 256) as f32 + 100.0 * (y / 256) as f32
+    })?;
+    crate::raster_fixture::write(path, &dataset)?;
     RasterSource::open(path)
 }
 
 fn isolated_bar_source(path: &Path) -> Result<Arc<RasterSource>> {
-    // Reopen after replacing the quadrants so no source can cache the old pixels.
-    drop(quadrant_source(path)?);
-    let dataset = gdal::Dataset::open_ex(
-        path,
-        gdal::DatasetOptions {
-            open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE,
-            ..Default::default()
-        },
-    )?;
-    let mut band = dataset.rasterband(1)?;
-    band.fill(-9999.0, None)?;
-    band.set_no_data_value(Some(-9999.0))?;
-    band.write((252, 252), (8, 8), &mut gdal::raster::Buffer::new((8, 8), vec![1.0_f32; 64]))?;
-    dataset.close()?;
+    let half = geo::constants::EARTH_CIRCUMFERENCE_M / 2.0;
+    let dataset = crate::raster_fixture::square(512, 1, 3857, [-half, -half, half, half], true, |_, x, y| {
+        if (252..260).contains(&x) && (252..260).contains(&y) {
+            1.0
+        } else {
+            crate::raster_fixture::NODATA
+        }
+    })?;
+    crate::raster_fixture::write(path, &dataset)?;
     RasterSource::open(path)?.remove(0).restyled(inf::colormap::ColorMapPreset::Gray, (0.0, 1.0))
 }
 

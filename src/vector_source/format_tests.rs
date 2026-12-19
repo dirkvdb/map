@@ -1,8 +1,6 @@
 use super::*;
 
-use gdal::DriverManager;
-use gdal::spatial_ref::SpatialRef;
-use gdal::vector::{Feature, FieldDefn, Geometry, LayerOptions, OGRFieldType, OGRwkbGeometryType};
+use terrio::{FieldDef, FieldType, FieldValue, Geometry, GeometryType};
 
 struct ProjectedPoint {
     projected: [f64; 2],
@@ -12,7 +10,7 @@ struct ProjectedPoint {
     ratio: f64,
 }
 
-// Fixed coordinates keep the expected result independent of GDAL's transform API.
+// Fixed coordinates keep the expected result independent of Terrio's transform API.
 const MERCATOR_POINTS: [ProjectedPoint; 2] = [
     ProjectedPoint {
         projected: [445277.96317309426, 6621293.722740169],
@@ -38,54 +36,32 @@ const UTM_POINTS: [ProjectedPoint; 1] = [ProjectedPoint {
     ratio: 0.125,
 }];
 
-fn write_projected_points(dataset: &mut Dataset, name: &str, epsg: u32, options: &[&str], points: &[ProjectedPoint]) -> Result<()> {
-    let srs = SpatialRef::from_epsg(epsg)?;
-    let layer = dataset.create_layer(LayerOptions {
-        name,
-        srs: Some(&srs),
-        ty: OGRwkbGeometryType::wkbPoint,
-        options: Some(options),
-    })?;
-    add_projected_point_fields(&layer)?;
-    let defn = layer.defn();
-    let fields = [
-        defn.field_index("name")?,
-        defn.field_index("count")?,
-        defn.field_index("ratio")?,
-        defn.field_index("missing")?,
-    ];
-    for point in points {
-        write_projected_point(&layer, fields, point)?;
-    }
-    Ok(())
-}
-
-fn add_projected_point_fields(layer: &gdal::vector::Layer<'_>) -> Result<()> {
-    for (name, field_type, width, precision) in [
-        ("name", OGRFieldType::OFTString, 80, 0),
-        // DBF widths above 18 can be reopened as real rather than integer64.
-        ("count", OGRFieldType::OFTInteger64, 18, 0),
-        ("ratio", OGRFieldType::OFTReal, 18, 6),
-        ("missing", OGRFieldType::OFTReal, 18, 6),
+fn projected_points(name: &str, epsg: u32, points: &[ProjectedPoint]) -> Result<Layer> {
+    let mut layer = Layer::new(name).with_epsg(epsg).with_geom_type(GeometryType::Point);
+    for (name, ty, width, precision) in [
+        ("name", FieldType::Text, 80, 0),
+        ("count", FieldType::Integer, 18, 0),
+        ("ratio", FieldType::Float, 18, 6),
+        ("missing", FieldType::Float, 18, 6),
     ] {
-        let field = FieldDefn::new(name, field_type)?;
-        field.set_width(width);
-        field.set_precision(precision);
-        field.add_to_layer(layer)?;
+        let mut field = FieldDef::new(name, ty);
+        field.width = width;
+        field.precision = precision;
+        layer.add_field(field);
     }
-    Ok(())
-}
-
-fn write_projected_point(layer: &gdal::vector::Layer<'_>, fields: [usize; 4], point: &ProjectedPoint) -> Result<()> {
-    let mut feature = Feature::new(layer.defn())?;
-    let [x, y] = point.projected;
-    feature.set_geometry(Geometry::from_wkt(&format!("POINT ({x} {y})"))?)?;
-    feature.set_field_string(fields[0], point.name)?;
-    feature.set_field_integer64(fields[1], point.count)?;
-    feature.set_field_double(fields[2], point.ratio)?;
-    feature.set_field_null(fields[3])?;
-    feature.create(layer)?;
-    Ok(())
+    for point in points {
+        let [x, y] = point.projected;
+        layer.add_feature(
+            Some(Geometry::point(x, y)),
+            &[
+                ("name", FieldValue::Text(point.name.into())),
+                ("count", FieldValue::Integer(point.count)),
+                ("ratio", FieldValue::Float(point.ratio)),
+                ("missing", FieldValue::Null),
+            ],
+        )?;
+    }
+    Ok(layer)
 }
 
 fn assert_coordinate(actual: f64, expected: f64, context: &str) {
@@ -149,11 +125,13 @@ fn assert_projected_layers(sources: &[Arc<VectorSource>]) {
 fn open_projected_geopackage_preserves_every_layer_and_typed_attributes() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("projected.gpkg");
-    let mut dataset = DriverManager::get_driver_by_name("GPKG")?.create_vector_only(&path)?;
-    write_projected_points(&mut dataset, "mercator", 3857, &[], &MERCATOR_POINTS)?;
-    write_projected_points(&mut dataset, "utm", 32631, &[], &UTM_POINTS)?;
-    dataset.flush_cache()?;
-    drop(dataset);
+    write_layers(
+        &path,
+        &[
+            projected_points("mercator", 3857, &MERCATOR_POINTS)?,
+            projected_points("utm", 32631, &UTM_POINTS)?,
+        ],
+    )?;
 
     let sources = VectorSource::open(&path)?.context("Expected projected GeoPackage layers")?;
     assert_projected_layers(&sources);
@@ -161,14 +139,29 @@ fn open_projected_geopackage_preserves_every_layer_and_typed_attributes() -> Res
 }
 
 #[test]
+fn open_geocentric_geopackage_uses_all_three_ordinates_for_projection() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("geocentric.gpkg");
+    let mut layer = Layer::new("geocentric").with_epsg(4978).with_geom_type(GeometryType::Point);
+    // WGS84 XYZ for 45°N, 0°E at sea level. Treating Z as zero yields 0°N.
+    let geometry = Geometry::from_wkt("POINT Z (4517590.878848932 0 4487348.408865919)")?;
+    layer.add_feature(Some(geometry), &[])?;
+    write_layers(&path, &[layer])?;
+
+    let sources = VectorSource::open(&path)?.context("Expected a geocentric GeoPackage")?;
+    let [west, south, east, north] = sources[0].bounds();
+    assert_coordinate(west, 0.0, "west");
+    assert_coordinate(east, 0.0, "east");
+    assert_coordinate(south, 45.0, "south");
+    assert_coordinate(north, 45.0, "north");
+    Ok(())
+}
+
+#[test]
 fn open_projected_shapefile_reprojects_and_preserves_utf8_and_typed_attributes() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("mercator.shp");
-    let mut dataset = DriverManager::get_driver_by_name("ESRI Shapefile")?.create_vector_only(&path)?;
-    // A .cpg sidecar makes Unicode deterministic without changing global GDAL config.
-    write_projected_points(&mut dataset, "mercator", 3857, &["ENCODING=UTF-8"], &MERCATOR_POINTS)?;
-    dataset.flush_cache()?;
-    drop(dataset);
+    write_layers(&path, &[projected_points("mercator", 3857, &MERCATOR_POINTS)?])?;
 
     let sources = VectorSource::open(&path)?.context("Expected a projected shapefile")?;
     assert_eq!(sources.len(), 1);
@@ -182,15 +175,6 @@ fn gridded_netcdf_with_a_time_axis_is_left_to_the_raster_reader() -> Result<()> 
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("time.nc");
     crate::raster_source::test_support::write_netcdf(&path, true, false)?;
-    // GDAL's vector mode would otherwise expose the 1D time variable as points.
-    let vector = Dataset::open_ex(
-        &path,
-        gdal::DatasetOptions {
-            open_flags: gdal::GdalOpenFlags::GDAL_OF_VECTOR,
-            ..Default::default()
-        },
-    )?;
-    assert!(vector.layer_count() > 0);
     assert!(VectorSource::open(&path)?.is_none());
     Ok(())
 }
@@ -199,11 +183,9 @@ fn gridded_netcdf_with_a_time_axis_is_left_to_the_raster_reader() -> Result<()> 
 fn open_shapefile_directory_preserves_every_layer_with_its_own_projection() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("shapefiles");
-    let mut dataset = DriverManager::get_driver_by_name("ESRI Shapefile")?.create_vector_only(&path)?;
-    write_projected_points(&mut dataset, "mercator", 3857, &["ENCODING=UTF-8"], &MERCATOR_POINTS)?;
-    write_projected_points(&mut dataset, "utm", 32631, &["ENCODING=UTF-8"], &UTM_POINTS)?;
-    dataset.flush_cache()?;
-    drop(dataset);
+    std::fs::create_dir(&path)?;
+    write_layers(&path.join("mercator.shp"), &[projected_points("mercator", 3857, &MERCATOR_POINTS)?])?;
+    write_layers(&path.join("utm.shp"), &[projected_points("utm", 32631, &UTM_POINTS)?])?;
 
     let sources = VectorSource::open(&path)?.context("Expected layers from a shapefile directory")?;
     assert_projected_layers(&sources);

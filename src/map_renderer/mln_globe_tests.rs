@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
-use gdal::raster::Buffer;
 use gpui_kit::RenderImage;
 use inf::colormap::ColorMapPreset;
 use serde_json::json;
@@ -90,25 +89,17 @@ fn open_fixture(path: &Path, isolated_bar: bool) -> Result<Arc<RasterSource>> {
 }
 
 fn write_fixture(path: &Path, isolated_bar: bool) -> Result<()> {
-    crate::raster_source::test_support::write_raster(path, 4326, 1)?;
-    let mut dataset = gdal::Dataset::open_ex(
-        path,
-        gdal::DatasetOptions {
-            open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE,
-            ..Default::default()
-        },
-    )?;
-    let [west, south, east, north] = BOUNDS;
-    dataset.set_geo_transform(&[west, (east - west) / 64.0, 0.0, north, 0.0, (south - north) / 64.0])?;
-    let mut band = dataset.rasterband(1)?;
-    if isolated_bar {
-        // The small off-center patch makes radial height visible without covering the globe in bars.
-        band.fill(-9999.0, None)?;
-        band.write((44, 28), (4, 4), &mut Buffer::new((4, 4), vec![224.0_f32; 16]))?;
-    } else {
-        band.fill(SURFACE_VALUE, None)?;
-    }
-    dataset.close().context("Close test GeoTIFF")
+    let dataset = crate::raster_fixture::square(64, 1, 4326, BOUNDS, true, |_, x, y| {
+        if !isolated_bar {
+            SURFACE_VALUE as f32
+        } else if (44..48).contains(&x) && (28..32).contains(&y) {
+            // The off-center patch makes radial height visible without covering the globe in bars.
+            224.0
+        } else {
+            crate::raster_fixture::NODATA
+        }
+    })?;
+    crate::raster_fixture::write(path, &dataset)
 }
 
 fn request(lon: f64, lat: f64, zoom: f64, pitch: f64, bearing: f64) -> MapRequest {

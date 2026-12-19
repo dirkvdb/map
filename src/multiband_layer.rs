@@ -1179,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn validation_accepts_gdal_multiband_sources_but_rejects_mixed_paths_and_order() -> Result<()> {
+    fn validation_accepts_multiband_sources_but_rejects_mixed_paths_and_order() -> Result<()> {
         let (directory, bands) = tiles::cog_fixture(3)?;
         let (_other_directory, other) = tiles::cog_fixture(3)?;
         assert!(validate_bands(&bands).is_ok());

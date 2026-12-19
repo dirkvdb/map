@@ -1,54 +1,36 @@
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::marker::PhantomData;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, ensure};
-use gdal::Dataset;
-use gdal::vector::LayerAccess as _;
-use geo::vector::{VectorFileFormat, algo, gdalio};
 use inf::colormap::{ColorMapDirection, ColorMapPreset, ProcessedColorMap};
 use serde_json::{Value, json};
+use terrio::Layer;
+use terrio::crs::{SpatialRef, Transformer};
+use terrio::formats::{self, VectorDriver};
+use terrio::tiles::{ArchiveKind, TileArchive};
+
+mod csv;
 
 static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_STYLE_ID: AtomicU64 = AtomicU64::new(1);
-static NEXT_CONVERSION_ID: AtomicU64 = AtomicU64::new(1);
 const SOURCE_ID: &str = "local-vector";
 const PALETTE_STOPS: usize = 256;
-const OGR2OGR_ARROW_API: &CStr = c"OGR2OGR_USE_ARROW_API";
 
 /// Synchronous progress while loading a vector dataset.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VectorLoadProgress {
-    /// GDAL conversion fraction, aggregated equally across dataset layers.
+    /// Terrio conversion fraction, aggregated equally across dataset layers.
     Converting(f64),
     /// The current layer has finished translation and is being finalized,
     /// validated, and prepared. A later layer can resume `Converting`.
     Preparing,
 }
 
-struct ConversionProgress<'a> {
-    callback: &'a mut dyn FnMut(VectorLoadProgress),
-    per_feature: bool,
-}
-
-impl ConversionProgress<'_> {
-    fn report_translation(&mut self, fraction: f64, preparing: &mut bool) {
-        if self.per_feature && *preparing {
-            return;
-        }
-        (self.callback)(VectorLoadProgress::Converting(fraction));
-        if self.per_feature && fraction >= 1.0 {
-            *preparing = true;
-            // Emit inside GDAL's final callback, before the translator
-            // returns and any output finalization or extent scans run.
-            (self.callback)(VectorLoadProgress::Preparing);
-        }
-    }
+fn report(callback: &mut dyn FnMut(VectorLoadProgress), event: VectorLoadProgress) -> Result<()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(event))).map_err(|_| anyhow::anyhow!("Vector progress callback panicked"))
 }
 
 /// A top-level numeric attribute and its usable default coloring range.
@@ -123,184 +105,88 @@ enum VectorData {
 }
 
 impl VectorSource {
-    /// Probes GDAL's vector drivers through `geo`, without extension-based detection.
-    /// Returns one source per layer or `None` so the caller can try raster loading.
-    /// Archives remain tiled; GDAL reads their layer metadata and extents.
     #[cfg(test)]
     pub fn open(path: &Path) -> Result<Option<Vec<Arc<Self>>>> {
-        Self::open_with_optional_progress(path, None)
+        Self::open_with_load_progress(path, &mut |_| {})
     }
 
-    /// Opens a dataset with synchronous GDAL conversion progress, aggregated
-    /// equally across its layers. Fractions describe reprojection/conversion,
-    /// not subsequent validation or numeric-metadata preparation. Tiled archives
-    /// do not run conversion or invoke the callback.
     #[cfg(test)]
     pub fn open_with_progress(path: &Path, progress: &mut dyn FnMut(f64)) -> Result<Option<Vec<Arc<Self>>>> {
-        Self::open_with_optional_progress(
-            path,
-            Some(ConversionProgress {
-                callback: &mut |event| {
-                    if let VectorLoadProgress::Converting(fraction) = event {
-                        progress(fraction);
-                    }
-                },
-                per_feature: false,
-            }),
-        )
+        Self::open_with_load_progress(path, &mut |event| {
+            if let VectorLoadProgress::Converting(fraction) = event {
+                progress(fraction);
+            }
+        })
     }
 
-    /// Opens a dataset with conversion and preparation phases on the calling thread.
-    /// Materialized vectors start with `Converting(0.0)`. Conversion is aggregated
-    /// equally across layers; each layer switches to `Preparing` at GDAL completion,
-    /// before closing/reopening output, scanning bounds, or preparing Rust metadata.
-    /// Drivers without completion callbacks switch when translation returns.
-    /// Later layers resume `Converting`; tiled archives emit no events.
-    ///
-    /// Only this API disables GDAL's Arrow translation path, using a thread-local
-    /// override during translation to obtain per-feature progress. The previous
-    /// override is restored even on error or unwind; global configuration is untouched.
-    ///
-    /// # Errors
-    /// Returns an error if conversion, validation, or metadata preparation fails.
-    /// Returns `None` for inputs GDAL cannot open as a vector dataset.
+    /// After Terrio opens and reads the input, reports conversion equally across
+    /// layers and preparation before each layer's GeoJSON and metadata are finalized.
+    /// Tiled archives emit no events. Returns `None` for non-vector inputs.
     pub fn open_with_load_progress(path: &Path, progress: &mut dyn FnMut(VectorLoadProgress)) -> Result<Option<Vec<Arc<Self>>>> {
-        Self::open_with_optional_progress(
-            path,
-            Some(ConversionProgress {
-                callback: progress,
-                per_feature: true,
-            }),
-        )
+        let started = Instant::now();
+        let filename = path.to_str().context("Vector path is not UTF-8")?;
+        // Terrio's URL-oriented archive test treats a literal `#` as a fragment.
+        let archive_name = matches!(VectorDriver::for_extension(filename), Some(VectorDriver::MBTiles | VectorDriver::PMTiles));
+        if archive_name || formats::identify(filename).by_content.as_deref() == Some("PMTILES") {
+            let archive = TileArchive::open(filename)?;
+            if !archive.is_vector() {
+                return Ok(None);
+            }
+            return Self::tiled_sources(&archive, path).map(Some);
+        }
+        let layers = read_layers(path, filename)?;
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        Self::materialize(layers, progress, path, started).map(Some)
     }
 
-    fn open_with_optional_progress(path: &Path, mut progress: Option<ConversionProgress<'_>>) -> Result<Option<Vec<Arc<Self>>>> {
-        let load_started = Instant::now();
-        let opened = Instant::now();
-        let Ok(dataset) = gdalio::dataset::open_read_only(path) else {
-            return Ok(None);
-        };
-        log::info!(target: "map::vector_load", "path={path:?} stage=gdal-open elapsed={:?}", opened.elapsed());
-        let driver = dataset.driver().short_name();
-        if belongs_to_raster_reader(&dataset, &driver, path) {
-            return Ok(None);
-        }
-        let is_csv = driver == VectorFileFormat::Csv.gdal_driver_name();
-        let dataset = if is_csv { open_csv_dataset(path)? } else { dataset };
-        if [VectorFileFormat::PMTiles.gdal_driver_name(), VectorFileFormat::MBTiles.gdal_driver_name()].contains(&driver.as_str()) {
-            return Self::tiled_sources(&dataset, path, &driver).map(Some);
-        }
-
-        if let Some(progress) = progress.as_mut().filter(|progress| progress.per_feature) {
-            (progress.callback)(VectorLoadProgress::Converting(0.0));
-        }
-        let mut sources = Vec::new();
-        for index in 0..dataset.layer_count() {
-            let (source, feature_count) = Self::materialize_layer(&dataset, index, path, is_csv, &mut progress)?;
+    fn materialize(layers: Vec<InputLayer<'_>>, progress: &mut dyn FnMut(VectorLoadProgress), path: &Path, started: Instant) -> Result<Vec<Arc<Self>>> {
+        let count = layers.len() as f64;
+        let mut sources = Vec::with_capacity(layers.len());
+        for (index, mut input) in layers.into_iter().enumerate() {
+            let convert = |fraction| VectorLoadProgress::Converting((index as f64 + fraction) / count);
+            report(progress, convert(0.0))?;
+            if let InputFormat::Csv(path) = input.format {
+                csv::prepare(&mut input.layer, path)?;
+            }
+            input.convert(&mut |fraction| report(progress, convert(fraction)))?;
+            report(progress, VectorLoadProgress::Preparing)?;
+            let source = input.finish()?;
+            log::info!(target: "map::vector_load", "path={path:?} source={} layer={:?} stage=layer-prepared since_open={:?}", source.id(), source.name(), started.elapsed());
             sources.push(Arc::new(source));
-            let source = &sources[sources.len() - 1];
-            log::info!(target: "map::vector_load", "path={path:?} source={} layer={:?} stage=layer-prepared since_open={:?} features={feature_count}", source.id(), source.name(), load_started.elapsed());
         }
-        let closed = Instant::now();
-        dataset.close()?;
-        log::info!(target: "map::vector_load", "path={path:?} stage=close-input elapsed={:?} total_open={:?}", closed.elapsed(), load_started.elapsed());
-        Ok(Some(sources))
+        Ok(sources)
     }
 
-    fn tiled_sources(dataset: &Dataset, path: &Path, driver: &str) -> Result<Vec<Arc<Self>>> {
+    fn tiled_sources(archive: &TileArchive, path: &Path) -> Result<Vec<Arc<Self>>> {
         let absolute = path.canonicalize().with_context(|| format!("Could not resolve {}", path.display()))?;
         let file_url = url::Url::from_file_path(&absolute).map_err(|_| anyhow::anyhow!("Could not create a file URL for {}", absolute.display()))?;
-        let url = if driver == VectorFileFormat::PMTiles.gdal_driver_name() {
+        let url = if archive.kind() == ArchiveKind::PMTiles {
             format!("pmtiles://{file_url}")
         } else {
             // The MBTiles protocol takes an encoded absolute path, not a file URL.
             format!("mbtiles://{}", file_url.path())
         };
-        // Reading names uses GDAL's layer metadata, never feature iteration
-        // or extent/statistics calculation, which could scan the archive.
-        (0..dataset.layer_count())
-            .map(|index| {
-                let layer = dataset.layer(index)?;
+        let bounds = archive.bounds().unwrap_or_else(world_bounds);
+        let (layers, doc) = archive_metadata(archive)?;
+        let layers = layers.as_array().context("Missing vector layer metadata")?;
+        layers
+            .iter()
+            .map(|layer| {
+                let name = layer["id"].as_str().context("Missing tile layer id")?;
+                let geometry = layer["geometry_type"]
+                    .as_str()
+                    .or_else(|| doc["tilestats"]["layers"].as_array()?.iter().find(|item| item["layer"] == name)?["geometry"].as_str());
                 Ok(Arc::new(Self::new(
-                    layer.name(),
-                    bounds_array(gdalio::layer_bounds(&layer)?.unwrap_or_else(geo::LatLonBounds::world)),
+                    name.to_owned(),
+                    bounds,
                     VectorData::Tiled { url: url.clone() },
-                    schema_numeric_properties(layer.defn()),
-                    schema_points_or_lines_only(layer.defn()),
+                    schema_numeric_properties(&layer["fields"]),
+                    schema_points_or_lines_only(geometry),
                 )))
             })
             .collect()
-    }
-
-    fn materialize_layer(dataset: &Dataset, index: usize, path: &Path, is_csv: bool, progress: &mut Option<ConversionProgress<'_>>) -> Result<(Self, usize)> {
-        let mut layer = dataset.layer(index)?;
-        let name = layer.name();
-        ensure!(
-            layer.defn().geom_fields().count() <= 1,
-            "Layer {name:?} has multiple geometry fields; GeoJSON can only preserve one"
-        );
-        let csv_fields = if is_csv { Some(prepare_csv_layer(&mut layer, path)?) } else { None };
-        let assign_wgs84 = is_csv && layer.spatial_ref().is_none();
-        ensure!(
-            layer.defn().geom_fields().count() == 0 || layer.spatial_ref().is_some() || assign_wgs84,
-            "Layer {name:?} has no coordinate reference system"
-        );
-        let expected_count = layer.try_feature_count();
-        let (geojson, bounds) = translate_dataset_layer(dataset, &name, index, assign_wgs84, is_csv, progress)
-            .with_context(|| format!("Could not convert layer {name:?} in {} to WGS84 GeoJSON", path.display()))?;
-        Self::from_converted_geojson(name, geojson, bounds, expected_count, csv_fields.as_deref())
-    }
-
-    fn from_converted_geojson(
-        name: String,
-        mut geojson: String,
-        bounds: Option<geo::LatLonBounds>,
-        expected_count: Option<u64>,
-        csv_fields: Option<&[String]>,
-    ) -> Result<(Self, usize)> {
-        let parsed = Instant::now();
-        let mut data: Value = serde_json::from_str(&geojson).with_context(|| format!("Could not read converted layer {name:?}"))?;
-        log::info!(target: "map::vector_load", "layer={name:?} stage=rust-json-parse elapsed={:?} bytes={}", parsed.elapsed(), geojson.len());
-        let validated = Instant::now();
-        ensure!(data["type"] == "FeatureCollection", "GDAL did not produce a FeatureCollection for {name:?}");
-        let features = data["features"].as_array_mut().context("GeoJSON features must be an array")?;
-        if let Some(expected) = expected_count {
-            ensure!(
-                features.len() as u64 == expected,
-                "Layer {name:?}: expected {expected} features, converted {}",
-                features.len()
-            );
-        }
-        let properties_changed = match csv_fields {
-            Some(fields) => restore_csv_properties(features, fields, &name)?,
-            None => false,
-        };
-        let fallback = if features.is_empty() {
-            geo::LatLonBounds::from([0.0; 4])
-        } else {
-            geo::LatLonBounds::world()
-        };
-        let feature_count = features.len();
-        log::info!(target: "map::vector_load", "layer={name:?} stage=validate-features elapsed={:?} features={feature_count}", validated.elapsed());
-        let metadata_started = Instant::now();
-        let numeric_properties = geojson_numeric_properties(features);
-        let points_or_lines_only = geojson_points_or_lines_only(features);
-        log::info!(target: "map::vector_load", "layer={name:?} stage=numeric-and-geometry-metadata elapsed={:?} numeric_properties={}", metadata_started.elapsed(), numeric_properties.len());
-        // Retain GDAL's original text unless CSV null restoration changed it.
-        // The temporary JSON tree is only needed for validation and metadata.
-        if properties_changed {
-            let serialized = Instant::now();
-            geojson = serde_json::to_string(&data)?;
-            log::info!(target: "map::vector_load", "layer={name:?} stage=csv-json-reserialize elapsed={:?}", serialized.elapsed());
-        }
-        let released = Instant::now();
-        drop(data);
-        log::info!(target: "map::vector_load", "layer={name:?} stage=release-rust-json-tree elapsed={:?}", released.elapsed());
-        let bounds = bounds_array(bounds.unwrap_or(fallback));
-        Ok((
-            Self::new(name, bounds, VectorData::GeoJson(Arc::new(geojson)), numeric_properties, points_or_lines_only),
-            feature_count,
-        ))
     }
 
     fn new(name: String, bounds: [f64; 4], data: VectorData, numeric_properties: Vec<NumericProperty>, points_or_lines_only: bool) -> Self {
@@ -323,7 +209,7 @@ impl VectorSource {
     /// Retained point/line-only classification, computed once during loading.
     /// Materialized layers must be nonempty with valid, nonempty Point, MultiPoint,
     /// LineString or MultiLineString geometries. Tiled layers trust only declared
-    /// GDAL geometry metadata; unknown or mixed types are false, without scanning
+    /// Terrio geometry metadata; unknown or mixed types are false, without scanning
     /// features or tiles.
     pub fn points_or_lines_only(&self) -> bool {
         self.points_or_lines_only
@@ -416,13 +302,13 @@ impl VectorSource {
         self.id
     }
 
-    /// The original archive metadata or GDAL layer name.
+    /// The original archive metadata or Terrio layer name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
     /// WGS84 `[west, south, east, north]`, as expected by `MapCamera::fit_bounds`.
-    /// Bounds and reprojection come from GDAL through `geo`. When no fast extent
+    /// Bounds and reprojection come from Terrio. When no fast extent
     /// is available, use world bounds rather than scanning a tiled archive.
     pub fn bounds(&self) -> [f64; 4] {
         self.bounds
@@ -548,14 +434,26 @@ fn nonempty_all(value: &Value, valid: fn(&Value) -> bool) -> bool {
     value.as_array().is_some_and(|items| !items.is_empty() && items.iter().all(valid))
 }
 
-fn schema_points_or_lines_only(defn: &gdal::vector::Defn) -> bool {
-    use gdal::vector::{OGRwkbGeometryType, geometry_type_flatten};
+fn archive_metadata(archive: &TileArchive) -> Result<(Value, Value)> {
+    let metadata: BTreeMap<_, _> = archive.metadata().into_iter().collect();
+    let mut doc: Value = match metadata.get("json") {
+        Some(text) => serde_json::from_str(text)?,
+        None => json!({}),
+    };
+    let layers: Value = match metadata.get("vector_layers") {
+        Some(text) => serde_json::from_str(text)?,
+        None => doc.get_mut("vector_layers").map(Value::take).unwrap_or_default(),
+    };
+    if let Some(stats) = metadata.get("tilestats") {
+        doc["tilestats"] = serde_json::from_str(stats)?;
+    }
+    Ok((layers, doc))
+}
 
-    defn.geom_fields().count() == 1
-        && matches!(
-            geometry_type_flatten(defn.geometry_type()),
-            OGRwkbGeometryType::wkbPoint | OGRwkbGeometryType::wkbMultiPoint | OGRwkbGeometryType::wkbLineString | OGRwkbGeometryType::wkbMultiLineString
-        )
+fn schema_points_or_lines_only(geometry: Option<&str>) -> bool {
+    let Some(name) = geometry else { return false };
+    let base = name.trim_end_matches(['Z', 'M']).trim_end_matches("25D").trim_end();
+    matches!(base, "Point" | "MultiPoint" | "LineString" | "MultiLineString")
 }
 
 fn geojson_numeric_properties(features: &[Value]) -> Vec<NumericProperty> {
@@ -593,383 +491,204 @@ fn geojson_numeric_properties(features: &[Value]) -> Vec<NumericProperty> {
         .collect()
 }
 
-fn schema_numeric_properties(defn: &gdal::vector::Defn) -> Vec<NumericProperty> {
-    use gdal::vector::OGRFieldType;
-
-    defn.fields()
-        .enumerate()
-        .filter_map(|(ix, field)| {
-            if !matches!(
-                field.field_type(),
-                OGRFieldType::OFTInteger | OGRFieldType::OFTInteger64 | OGRFieldType::OFTReal
-            ) {
-                return None;
-            }
-            // gdal 0.19 does not expose field subtypes. Query only the schema: OGR
-            // represents booleans as integers with OSFTBoolean (1), not numeric data.
-            // SAFETY: ix comes from this live definition's field iterator. GDAL's
-            // field count and indices are c_int; both handles remain borrowed here.
-            let is_boolean = unsafe { OGR_Fld_GetSubType(OGR_FD_GetFieldDefn(defn.c_defn(), ix as c_int)) == 1 };
-            (!is_boolean).then(|| NumericProperty {
-                name: field.name(),
-                range: (0.0, 1.0),
-            })
+fn schema_numeric_properties(fields: &Value) -> Vec<NumericProperty> {
+    fields
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, ty)| matches!(ty.as_str(), Some("Number" | "Integer" | "Integer64" | "Real" | "Float" | "Double")))
+        .map(|(name, _)| NumericProperty {
+            name: name.clone(),
+            range: (0.0, 1.0),
         })
         .collect()
 }
 
-fn bounds_array(bounds: geo::LatLonBounds) -> [f64; 4] {
+fn world_bounds() -> [f64; 4] {
+    let bounds = geo::LatLonBounds::world();
     [bounds.west(), bounds.south(), bounds.east(), bounds.north()]
 }
 
-/// GDAL's netCDF driver exposes 1D variables, such as a grid's time axis, as
-/// point layers. Files with raster grids belong to the raster reader instead.
-/// Container drivers such as GeoPackage can open in vector mode even when the
-/// file only contains rasters, and GDAL's netCDF vector mode exposes 1-D
-/// coordinate variables (e.g. `time`) as point layers next to gridded data.
-/// Both cases must fall through to the raster reader.
-fn belongs_to_raster_reader(dataset: &Dataset, driver: &str, path: &Path) -> bool {
-    dataset.layer_count() == 0 || (driver == "netCDF" && contains_raster_grids(path))
+#[derive(Clone, Copy)]
+enum InputFormat<'a> {
+    Csv(&'a Path),
+    GeoJson(&'a Path),
+    Other,
 }
 
-fn contains_raster_grids(path: &Path) -> bool {
-    use gdal::Metadata as _;
-    let options = gdal::DatasetOptions {
-        open_flags: gdal::GdalOpenFlags::GDAL_OF_RASTER | gdal::GdalOpenFlags::GDAL_OF_READONLY,
-        ..Default::default()
-    };
-    Dataset::open_ex(path, options)
-        .is_ok_and(|dataset| dataset.raster_count() > 0 || dataset.metadata_domain("SUBDATASETS").is_some_and(|subdatasets| !subdatasets.is_empty()))
+struct InputLayer<'a> {
+    layer: Layer,
+    format: InputFormat<'a>,
 }
 
-fn open_csv_dataset(path: &Path) -> Result<Dataset> {
-    // Let GDAL parse quoting, delimiters and coordinate columns. Do not
-    // infer attribute types: identifiers such as "00123" must survive.
-    gdalio::dataset::open_read_only_with_options(
-        path,
-        Some(&[
-            "X_POSSIBLE_NAMES=lon,long,longitude",
-            "Y_POSSIBLE_NAMES=lat,latitude",
-            "KEEP_GEOM_COLUMNS=YES",
-            "AUTODETECT_TYPE=NO",
-        ]),
-    )
-    .with_context(|| format!("Could not open CSV coordinates in {}", path.display()))
+fn shapefiles(path: &Path) -> Result<Vec<InputLayer<'_>>> {
+    let mut paths = std::fs::read_dir(path)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.retain(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("shp")) && p.is_file());
+    paths.sort();
+    let mut layers = Vec::new();
+    for file in paths {
+        let dataset = terrio::open_vector(file.to_str().context("Invalid shapefile path")?, &Default::default())?;
+        layers.extend(dataset.layers.into_iter().map(InputLayer::new));
+    }
+    Ok(layers)
 }
 
-fn prepare_csv_layer(layer: &mut impl gdal::vector::LayerAccess, path: &Path) -> Result<Vec<String>> {
-    let name = layer.name();
-    let fields: Vec<String> = layer.defn().fields().map(|field| field.name()).collect();
-    let has_alias = |aliases: &[&str]| aliases.iter().any(|alias| fields.iter().any(|name| name.eq_ignore_ascii_case(alias)));
-    ensure!(
-        has_alias(&["lat", "latitude"]) && has_alias(&["lon", "long", "longitude"]) && layer.defn().geom_fields().count() == 1,
-        "CSV layer {name:?} requires latitude (lat or latitude) and longitude (lon, long or longitude) columns"
-    );
-    let projection = if path.is_dir() {
-        path.join(&name).with_extension("prj")
-    } else {
-        path.with_extension("prj")
-    };
-    ensure!(
-        layer.spatial_ref().is_some() || !projection.try_exists()?,
-        "CSV layer {name:?} has an invalid coordinate reference system in {}",
-        projection.display()
-    );
-    validate_csv_records(layer, &fields)?;
-    Ok(fields)
-}
-
-fn valid_csv_point(geometry: &Value) -> bool {
-    geometry["type"] == "Point"
-        && geometry["coordinates"].as_array().is_some_and(|coordinates| {
-            coordinates.len() >= 2
-                && coordinates[0]
-                    .as_f64()
-                    .zip(coordinates[1].as_f64())
-                    .is_some_and(|(lon, lat)| geo::Coordinate::latlon(lat, lon).is_valid() && (-180.0..=180.0).contains(&lon))
-        })
-}
-
-fn restore_csv_properties(features: &mut [Value], fields: &[String], name: &str) -> Result<bool> {
-    let mut changed = false;
-    for (record_ix, feature) in features.iter_mut().enumerate() {
-        ensure!(
-            valid_csv_point(&feature["geometry"]),
-            "CSV layer {name:?}, record {} has missing or invalid longitude/latitude coordinates",
-            record_ix + 1
-        );
-        // GDAL leaves empty typed CSV cells unset; retain their
-        // columns explicitly rather than dropping the properties.
-        let properties = feature["properties"].as_object_mut().context("CSV feature properties must be an object")?;
-        for field in fields {
-            if let serde_json::map::Entry::Vacant(entry) = properties.entry(field) {
-                entry.insert(Value::Null);
-                changed = true;
-            }
+fn read_layers<'a>(path: &'a Path, filename: &str) -> Result<Vec<InputLayer<'a>>> {
+    if path.is_dir() {
+        let layers = shapefiles(path)?;
+        if !layers.is_empty() {
+            return Ok(layers);
         }
     }
-    Ok(changed)
+    let options = terrio::VectorOpenOptions {
+        csv: csv::open_options(),
+        ..Default::default()
+    };
+    let dataset = match terrio::open_vector(filename, &options) {
+        Ok(dataset) => dataset,
+        Err(error) if VectorDriver::for_extension(filename) == Some(VectorDriver::CSV) => return Err(error.into()),
+        Err(error @ terrio::Error::Crs(_)) => return Err(error.into()),
+        Err(_) => return Ok(Vec::new()),
+    };
+    Ok(dataset_layers(dataset, path))
 }
 
-fn validate_csv_records(layer: &mut impl gdal::vector::LayerAccess, fields: &[String]) -> Result<()> {
-    let coordinate_field = |aliases: &[&str]| -> Result<usize> {
-        let matches: Vec<usize> = fields
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, name)| aliases.iter().any(|alias| name.eq_ignore_ascii_case(alias)).then_some(ix))
-            .collect();
-        ensure!(
-            matches.len() == 1,
-            "CSV coordinate columns are ambiguous; keep one latitude and one longitude column"
-        );
-        Ok(matches[0])
+fn dataset_layers(dataset: terrio::VectorDataset, path: &Path) -> Vec<InputLayer<'_>> {
+    let format = match dataset.driver {
+        VectorDriver::CSV => InputFormat::Csv(path),
+        VectorDriver::GeoJSON if dataset.layers.len() == 1 && path.is_file() => InputFormat::GeoJson(path),
+        _ => InputFormat::Other,
     };
-    let longitude = coordinate_field(&["lon", "long", "longitude"])?;
-    let latitude = coordinate_field(&["lat", "latitude"])?;
-    // SAFETY: Reset and inspect only this thread's GDAL error state. Check each
-    // record before another GDAL call can erase a lossy-conversion warning.
-    unsafe { CPLErrorReset() };
-    for (record_ix, feature) in layer.features().enumerate() {
-        // SAFETY: Reads only this thread's GDAL error state.
-        ensure!(
-            unsafe { CPLGetLastErrorType() } < 2,
-            "CSV record {} has invalid coordinates or properties: {}",
-            record_ix + 1,
-            geo::gdalinterop::last_error_message()
-        );
-        let coordinates = feature.field_as_double(longitude)?.zip(feature.field_as_double(latitude)?);
-        ensure!(
-            coordinates.is_some_and(|(lon, lat)| lon.is_finite() && lat.is_finite()),
-            "CSV record {} has missing or invalid coordinates",
-            record_ix + 1
-        );
-        ensure!(
-            feature.geometry_by_index(0).ok().is_some_and(|geometry| {
-                if geometry.geometry_name() != "POINT" || geometry.is_empty() {
-                    return false;
-                }
-                let (x, y, _) = geometry.get_point(0);
-                coordinates == Some((x, y))
-            }),
-            "CSV record {} has conflicting geometry or invalid coordinates; geometry must use the longitude/latitude columns",
-            record_ix + 1
-        );
+    dataset.layers.into_iter().map(|layer| InputLayer { layer, format }).collect()
+}
+
+fn original_features(path: &Path) -> Result<Option<Vec<Value>>> {
+    let bytes = std::fs::read(path)?;
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    // Terrio can also return a GeoJSON layer from a ZIP or container. The outer
+    // file in that case is not the document whose properties we want to retain.
+    if bytes.iter().copied().find(|byte| !byte.is_ascii_whitespace()) != Some(b'{') {
+        return Ok(None);
     }
-    // SAFETY: A failed read must not be mistaken for the end of the CSV.
-    ensure!(
-        unsafe { CPLGetLastErrorType() } < 2,
-        "Could not read CSV coordinates or properties: {}",
-        geo::gdalinterop::last_error_message()
-    );
+    let mut doc: Value = serde_json::from_slice(bytes)?;
+    Ok(match doc["type"].as_str() {
+        Some("FeatureCollection") => doc["features"].as_array_mut().map(std::mem::take),
+        Some("Feature") => Some(vec![doc]),
+        _ => None,
+    })
+}
+
+impl InputLayer<'_> {
+    fn new(layer: Layer) -> Self {
+        Self {
+            layer,
+            format: InputFormat::Other,
+        }
+    }
+
+    fn transformer(&self, src: &SpatialRef, dst: &SpatialRef) -> Result<Option<Transformer>> {
+        let spatial = self.layer.geom_type.is_some() || self.layer.features.iter().any(|f| f.geometry.is_some());
+        ensure!(!spatial || !src.is_unknown(), "Layer {:?} has no coordinate reference system", self.layer.name);
+        Ok((spatial && !src.same_as(dst)).then(|| Transformer::new(src, dst)).transpose()?)
+    }
+
+    fn convert(&mut self, progress: &mut dyn FnMut(f64) -> Result<()>) -> Result<()> {
+        let src = SpatialRef::from_layer(&self.layer);
+        let dst = SpatialRef::from_epsg(4326)?;
+        let transform = self.transformer(&src, &dst)?;
+        let geocentric = src.is_geocentric();
+        let count = self.layer.features.len();
+        for (i, feature) in self.layer.features.iter_mut().enumerate() {
+            if let Some(geometry) = &mut feature.geometry {
+                project(geometry, transform.as_ref(), geocentric)?;
+            }
+            progress((i + 1) as f64 / count as f64)?;
+        }
+        if count == 0 {
+            progress(1.0)?;
+        }
+        self.layer.extent = None;
+        dst.apply_to_layer(&mut self.layer);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<VectorSource> {
+        let bounds = match terrio::vector::layer_extent(&self.layer) {
+            Some((w, s, e, n)) => [w, s, e, n],
+            None if self.layer.is_empty() => [0.0; 4],
+            None => world_bounds(),
+        };
+        let mut text = terrio::vector::to_geojson_string(&self.layer);
+        let mut data: Value = serde_json::from_str(&text)?;
+        let features = data["features"].as_array_mut().context("Expected GeoJSON features")?;
+        let changed = self.prepare_features(features)?;
+        let numeric = geojson_numeric_properties(features);
+        let points_or_lines = geojson_points_or_lines_only(features);
+        if changed {
+            text = serde_json::to_string(&data)?;
+        }
+        Ok(VectorSource::new(
+            self.layer.name,
+            bounds,
+            VectorData::GeoJson(Arc::new(text)),
+            numeric,
+            points_or_lines,
+        ))
+    }
+
+    fn prepare_features(&self, features: &mut [Value]) -> Result<bool> {
+        ensure!(features.len() == self.layer.len(), "Lost features in {}", self.layer.name);
+        match self.format {
+            InputFormat::Csv(_) => csv::validate(features)?,
+            // Terrio normalizes fields to a common schema. Restore the original
+            // properties and IDs with their per-feature types and absent keys.
+            InputFormat::GeoJson(path) => {
+                if let Some(original) = original_features(path)? {
+                    restore_features(features, original)?;
+                    return Ok(true);
+                }
+            }
+            InputFormat::Other => (),
+        }
+        Ok(false)
+    }
+}
+
+fn restore_features(features: &mut [Value], original: Vec<Value>) -> Result<()> {
+    ensure!(original.len() == features.len(), "GeoJSON feature count changed");
+    for (feature, mut raw) in features.iter_mut().zip(original) {
+        feature["properties"] = raw["properties"].take();
+        if raw.get("id").is_some() {
+            feature["id"] = raw["id"].take();
+        }
+    }
     Ok(())
 }
 
-// geo owns translation and handle lifetimes. These thread-local error checks
-// additionally detect read failures when GDAL returns a non-null partial output.
-unsafe extern "C" {
-    fn OGR_FD_GetFieldDefn(definition: *mut c_void, index: c_int) -> *mut c_void;
-    fn OGR_Fld_GetSubType(field: *mut c_void) -> c_int;
-    fn CPLErrorReset();
-    fn CPLGetLastErrorType() -> c_int;
-    fn CPLGetThreadLocalConfigOption(key: *const c_char, default: *const c_char) -> *const c_char;
-    fn CPLSetThreadLocalConfigOption(key: *const c_char, value: *const c_char);
-}
-
-struct ScopedArrowApi {
-    previous: Option<CString>,
-    // Restoring another thread's TLS would leak the override on this thread.
-    _not_send: PhantomData<Rc<()>>,
-}
-
-impl ScopedArrowApi {
-    fn current() -> Option<CString> {
-        // SAFETY: The key is NUL-terminated. GDAL returns either null or a valid
-        // thread-local C string; copy it before the next configuration mutation.
-        let value = unsafe { CPLGetThreadLocalConfigOption(OGR2OGR_ARROW_API.as_ptr(), std::ptr::null()) };
-        if value.is_null() {
-            None
-        } else {
-            // SAFETY: The non-null GDAL string remains valid until TLS is mutated.
-            Some(unsafe { CStr::from_ptr(value) }.to_owned())
-        }
-    }
-
-    fn set(value: Option<&CStr>) -> Self {
-        let guard = Self {
-            previous: Self::current(),
-            _not_send: PhantomData,
-        };
-        // SAFETY: GDAL copies these C strings into the calling thread's config.
-        // A null value removes only the TLS entry, not global config or the env.
-        unsafe {
-            CPLSetThreadLocalConfigOption(OGR2OGR_ARROW_API.as_ptr(), value.map_or(std::ptr::null(), CStr::as_ptr));
-        }
-        guard
-    }
-}
-
-impl Drop for ScopedArrowApi {
-    fn drop(&mut self) {
-        // SAFETY: The saved value is owned, including a possible empty string.
-        // The !Send guard guarantees restoration occurs on the original thread.
-        unsafe {
-            CPLSetThreadLocalConfigOption(
-                OGR2OGR_ARROW_API.as_ptr(),
-                self.previous.as_ref().map_or(std::ptr::null(), |value| value.as_ptr()),
-            );
-        }
-    }
-}
-
-fn conversion_path() -> std::path::PathBuf {
-    let id = NEXT_CONVERSION_ID.fetch_add(1, Ordering::Relaxed);
-    format!("/vsimem/map-vector-{}-{id}.geojson", std::process::id()).into()
-}
-
-fn translate_dataset_layer(
-    dataset: &Dataset,
-    name: &str,
-    index: usize,
-    assign_wgs84: bool,
-    is_csv: bool,
-    progress: &mut Option<ConversionProgress<'_>>,
-) -> Result<(String, Option<geo::LatLonBounds>)> {
-    let layer_count = dataset.layer_count();
-    let per_feature = progress.as_ref().is_some_and(|progress| progress.per_feature);
-    if per_feature
-        && index > 0
-        && let Some(progress) = progress.as_mut()
-    {
-        (progress.callback)(VectorLoadProgress::Converting(index as f64 / layer_count as f64));
-    }
-    let report_progress = progress.is_some();
-    let mut layer_progress = |event| {
-        let event = match event {
-            VectorLoadProgress::Converting(fraction) if fraction.is_finite() => {
-                VectorLoadProgress::Converting((index as f64 + fraction.clamp(0.0, 1.0)) / layer_count as f64)
+fn project(geometry: &mut terrio::Geometry, transform: Option<&Transformer>, geocentric: bool) -> Result<()> {
+    terrio::vector::map_coords(geometry, &mut |coord| {
+        match transform {
+            Some(t) if geocentric => {
+                let (x, y, z) = t.transform_3d(coord.x, coord.y, coord.z.unwrap_or(0.0))?;
+                (coord.x, coord.y, coord.z) = (x, y, Some(z));
             }
-            VectorLoadProgress::Converting(_) => return,
-            VectorLoadProgress::Preparing => VectorLoadProgress::Preparing,
-        };
-        if let Some(progress) = progress.as_mut() {
-            (progress.callback)(event);
+            Some(t) => (coord.x, coord.y) = t.transform(coord.x, coord.y)?,
+            None => (),
         }
-    };
-    translate_layer(
-        dataset,
-        name,
-        &conversion_path(),
-        assign_wgs84,
-        is_csv,
-        report_progress.then_some(ConversionProgress {
-            callback: &mut layer_progress,
-            per_feature,
-        }),
-    )
+        if !coord.x.is_finite() || !coord.y.is_finite() || coord.z.is_some_and(|z| !z.is_finite()) {
+            return Err(terrio::Error::InvalidData("Invalid coordinates".into()));
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
-fn translate_layer(
-    dataset: &Dataset,
-    layer: &str,
-    output: &Path,
-    assign_wgs84: bool,
-    is_csv: bool,
-    progress: Option<ConversionProgress<'_>>,
-) -> Result<(String, Option<geo::LatLonBounds>)> {
-    // The GeoJSON driver requires a nonexistent destination. Let translation
-    // create it, and unlink only after all dataset handles close, even on error.
-    let _cleanup = gdal::vsi::MemFileRef::new(output);
-    let mut output_dataset = translate_geojson_dataset(dataset, layer, output, assign_wgs84, progress)?;
-    // CSV warnings include lossy field conversions, which must not silently
-    // discard properties. CE_Warning = 2, CE_Failure = 3, CE_Fatal = 4.
-    // SAFETY: Reads only this thread's GDAL error state.
-    ensure!(
-        unsafe { CPLGetLastErrorType() } < if is_csv { 2 } else { 3 },
-        "GDAL vector conversion failed: {}",
-        geo::gdalinterop::last_error_message()
-    );
-    let closed = Instant::now();
-    output_dataset.flush_cache()?;
-    // Closing completes the GeoJSON FeatureCollection before it is read.
-    output_dataset.close()?;
-    log::info!(target: "map::vector_load", "layer={layer:?} stage=finish-geojson elapsed={:?}", closed.elapsed());
-    read_converted_geojson(output, layer)
-}
-
-fn geojson_translation_arguments(layer: &str, assign_wgs84: bool) -> Vec<String> {
-    let mut arguments = vec![
-        "-f",
-        "GeoJSON",
-        "-t_srs",
-        // CRS84 is WGS84 with traditional GIS (longitude, latitude) axis order.
-        "OGC:CRS84",
-        "-lco",
-        "SIGNIFICANT_FIGURES=17",
-        "-lco",
-        "COORDINATE_PRECISION=17",
-        "-preserve_fid",
-        layer,
-    ];
-    if assign_wgs84 {
-        // CSV lat/lon headers establish WGS84 even without a CRS sidecar.
-        arguments.extend(["-s_srs", "OGC:CRS84"]);
-    }
-    arguments.into_iter().map(str::to_owned).collect()
-}
-
-fn translate_geojson_dataset(
-    dataset: &Dataset,
-    layer: &str,
-    output: &Path,
-    assign_wgs84: bool,
-    mut progress: Option<ConversionProgress<'_>>,
-) -> Result<Dataset> {
-    let arguments = geojson_translation_arguments(layer, assign_wgs84);
-    // SAFETY: Resets only this thread's GDAL error state. A read failure must not
-    // masquerade as end-of-layer even if GDAL returns a non-null output handle.
-    unsafe { CPLErrorReset() };
-    // Despite its name, geo's translator also accepts GDAL virtual paths.
-    let translated = Instant::now();
-    let per_feature = progress.as_ref().is_some_and(|progress| progress.per_feature);
-    let report_progress = progress.is_some();
-    let mut preparing = false;
-    let output_dataset = {
-        // Arrow can report only a terminal batch for small datasets. Preserve
-        // the default/opt-in Arrow path for legacy conversion diagnostics.
-        let _arrow_api = per_feature.then(|| ScopedArrowApi::set(Some(c"NO")));
-        let mut callback = |fraction| {
-            if let Some(progress) = progress.as_mut() {
-                progress.report_translation(fraction, &mut preparing);
-            }
-        };
-        algo::translate_ds_to_disk_with_progress(dataset, output, &arguments, report_progress.then_some(&mut callback as &mut dyn FnMut(f64)))?
-    };
-    // Some drivers disable progress when fast feature counts are unavailable.
-    if per_feature
-        && !preparing
-        && let Some(progress) = progress.as_mut()
-    {
-        (progress.callback)(VectorLoadProgress::Preparing);
-    }
-    log::info!(target: "map::vector_load", "layer={layer:?} stage=gdal-convert-reproject elapsed={:?}", translated.elapsed());
-    Ok(output_dataset)
-}
-
-fn read_converted_geojson(output: &Path, layer: &str) -> Result<(String, Option<geo::LatLonBounds>)> {
-    let reopened = Instant::now();
-    let converted = gdalio::dataset::open_read_only(output)?;
-    log::info!(target: "map::vector_load", "layer={layer:?} stage=gdal-reopen-geojson elapsed={:?}", reopened.elapsed());
-    let extent_started = Instant::now();
-    // Only materialized vectors take this scan path, never tiled archives.
-    let bounds = gdalio::layer_bounds_with_scan(&converted.layer(0)?).with_context(|| format!("Invalid converted coordinates in layer {layer:?}"))?;
-    log::info!(target: "map::vector_load", "layer={layer:?} stage=gdal-extent elapsed={:?}", extent_started.elapsed());
-    let closed = Instant::now();
-    converted.close()?;
-    log::info!(target: "map::vector_load", "layer={layer:?} stage=release-gdal-geojson elapsed={:?}", closed.elapsed());
-    let copied = Instant::now();
-    let geojson = String::from_utf8(gdal::vsi::get_vsi_mem_file_bytes_owned(output)?)?;
-    log::info!(target: "map::vector_load", "layer={layer:?} stage=copy-geojson-buffer elapsed={:?} bytes={}", copied.elapsed(), geojson.len());
-    Ok((geojson, bounds))
+#[cfg(test)]
+fn write_layers(path: &Path, layers: &[Layer]) -> Result<()> {
+    terrio::write_vector(layers, path.to_str().context("Expected UTF-8 test path")?, &Default::default())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1042,12 +761,13 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("vector # café.mbtiles");
         write_mbtiles(&path)?;
-        let sources = VectorSource::open(&path)?.context("Expected GDAL MBTiles driver to expose vector layers")?;
+        let sources = VectorSource::open_with_load_progress(&path, &mut |event| panic!("Unexpected archive progress: {event:?}"))?
+            .context("Expected Terrio MBTiles driver to expose vector layers")?;
         assert_eq!(sources.iter().map(|source| source.name()).collect::<Vec<_>>(), ["points", "polygons"]);
         assert_ne!(sources[0].id(), sources[1].id());
         assert_eq!(sources[0].source_json(), sources[1].source_json());
-        for source in sources {
-            assert_mbtiles_source(&source, &path)?;
+        for source in &sources {
+            assert_mbtiles_source(source, &path)?;
         }
         Ok(())
     }
@@ -1108,7 +828,8 @@ mod tests {
         // URL escaping matters for local paths containing URL delimiters or Unicode.
         let path = directory.path().join("vector # café.pmtiles");
         write_empty_pmtiles(&path)?;
-        let sources = VectorSource::open(&path)?.context("Expected PMTiles layers")?;
+        let sources =
+            VectorSource::open_with_load_progress(&path, &mut |event| panic!("Unexpected archive progress: {event:?}"))?.context("Expected PMTiles layers")?;
         assert_eq!(sources.iter().map(|source| source.name()).collect::<Vec<_>>(), ["points", "polygons"]);
         for source in sources {
             assert!(matches!(source.data, VectorData::Tiled { .. }));
@@ -1248,35 +969,14 @@ mod tests {
 
     #[test]
     fn translation_returns_owned_geojson_and_releases_memory_on_success_and_failure() -> Result<()> {
-        use gdal::spatial_ref::SpatialRef;
-        use gdal::vector::{Geometry, LayerOptions};
-
-        let mut dataset = gdalio::dataset::create_in_memory()?;
-        let srs = SpatialRef::from_epsg(4326)?;
-        let mut layer = dataset.create_layer(LayerOptions {
-            name: "points",
-            srs: Some(&srs),
-            ..Default::default()
-        })?;
-        layer.create_feature(Geometry::from_wkt("POINT (4 51)")?)?;
-        let output = conversion_path();
-        let (json, bounds) = translate_layer(&dataset, "points", &output, false, false, None)?;
-        assert_eq!(bounds.map(bounds_array), Some([4.0, 51.0, 4.0, 51.0]));
-        assert_eq!(
-            serde_json::from_str::<Value>(&json)?["features"][0]["geometry"]["coordinates"],
-            json!([4.0, 51.0])
-        );
-        assert!(
-            gdal::vsi::call_on_mem_file_bytes(&output, |_| ()).is_err(),
-            "Successful translation left a VSI buffer allocated"
-        );
-
-        let output = conversion_path();
-        assert!(translate_layer(&dataset, "missing-layer", &output, false, false, None).is_err());
-        assert!(
-            gdal::vsi::call_on_mem_file_bytes(&output, |_| ()).is_err(),
-            "Failed translation left a VSI buffer allocated"
-        );
+        let mut layer = point_layer("points")?;
+        let mut input = InputLayer::new(layer.clone());
+        input.convert(&mut |_| Ok(()))?;
+        let source = input.finish()?;
+        assert_eq!(source.bounds(), [4.0, 51.0, 4.0, 51.0]);
+        layer.crs = None;
+        assert!(InputLayer::new(layer).convert(&mut |_| Ok(())).is_err());
+        assert_eq!(source.source_json()["data"]["features"][0]["geometry"]["coordinates"], json!([4.0, 51.0]));
         Ok(())
     }
 
@@ -1285,14 +985,14 @@ mod tests {
         let threads: Vec<_> = (0..8)
             .map(|index| {
                 std::thread::spawn(move || -> Result<Arc<VectorSource>> {
-                    let path = conversion_path();
-                    let mut bytes = serde_json::to_vec(&json!({"type": "FeatureCollection", "features": [{
+                    let bytes = serde_json::to_vec(&json!({"type": "FeatureCollection", "features": [{
                         "type": "Feature", "geometry": {"type": "Point", "coordinates": [index, 51]},
                         "properties": {"value": index as f64 + 0.125, "name": format!("dataset-{index}")}
                     }]}))?;
-                    let _input = gdal::vsi::create_mem_file_from_ref(&path, &mut bytes)?;
-                    let source = VectorSource::open(&path)?.context("Expected in-memory GeoJSON")?.remove(0);
-                    Ok(source)
+                    let layer = terrio::memory::parse_geojson_layer(&bytes, "points")?;
+                    let mut input = InputLayer::new(layer);
+                    input.convert(&mut |_| Ok(()))?;
+                    Ok(Arc::new(input.finish()?))
                 })
             })
             .collect();
@@ -1360,8 +1060,7 @@ mod tests {
     fn open_rejects_raster_and_unknown_input() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("raster.tif");
-        let raster = gdal::DriverManager::get_driver_by_name("GTiff")?.create_with_band_type::<u8, _>(&path, 2, 2, 1)?;
-        drop(raster);
+        crate::raster_source::test_support::write_byte_raster(&path)?;
         assert!(VectorSource::open(&path)?.is_none());
         let unknown = directory.path().join("unknown.dat");
         std::fs::write(&unknown, "not a dataset")?;
@@ -1392,29 +1091,17 @@ mod tests {
         Ok(())
     }
 
-    fn write_point_layers(path: &Path) -> Result<()> {
-        use gdal::spatial_ref::SpatialRef;
-        use gdal::vector::{Geometry, LayerOptions};
-
-        let mut dataset = gdal::DriverManager::get_driver_by_name("GPKG")?.create_vector_only(path)?;
-        let srs = SpatialRef::from_epsg(u32::from(geo::crs::epsg::WGS84.code()))?;
-        for name in ["first", "second"] {
-            let mut layer = dataset.create_layer(LayerOptions {
-                name,
-                srs: Some(&srs),
-                ..Default::default()
-            })?;
-            layer.create_feature(Geometry::from_wkt("POINT (4 51)")?)?;
-        }
-        drop(dataset);
-        Ok(())
+    fn point_layer(name: &str) -> Result<Layer> {
+        let mut layer = Layer::new(name).with_epsg(4326).with_geom_type(terrio::GeometryType::Point);
+        layer.add_feature(Some(terrio::Geometry::point(4.0, 51.0)), &[])?;
+        Ok(layer)
     }
 
     #[test]
     fn open_loads_every_layer_with_distinct_identities() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("layers.gpkg");
-        write_point_layers(&path)?;
+        write_layers(&path, &[point_layer("first")?, point_layer("second")?])?;
         let sources = VectorSource::open(&path)?.context("Expected vector layers")?;
         assert_eq!(sources.iter().map(|source| source.name()).collect::<Vec<_>>(), ["first", "second"]);
         assert_ne!(sources[0].id(), sources[1].id());
@@ -1426,14 +1113,10 @@ mod tests {
 
     #[test]
     fn open_errors_for_spatial_layer_without_crs() -> Result<()> {
-        use gdal::vector::{Geometry, LayerOptions};
-
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("unreferenced.shp");
-        let mut dataset = gdal::DriverManager::get_driver_by_name("ESRI Shapefile")?.create_vector_only(&path)?;
-        let mut layer = dataset.create_layer(LayerOptions::default())?;
-        layer.create_feature(Geometry::from_wkt("POINT (4 51)")?)?;
-        drop(dataset);
+        write_layers(&path, &[point_layer("unreferenced")?])?;
+        std::fs::remove_file(path.with_extension("prj"))?;
         let error = VectorSource::open(&path).unwrap_err();
         assert!(error.to_string().contains("no coordinate reference system"), "{error:#}");
         Ok(())

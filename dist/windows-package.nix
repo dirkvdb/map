@@ -10,21 +10,8 @@ let
     (inputs.pkgs-mod.lib.mkBuildEnvMingwCross pkgs.stdenv.buildPlatform.system { }).pkgsMingw;
   compiler = targetPkgs.stdenv.cc;
   prefix = compiler.targetPrefix;
-  libraries = lib.closePropagation (
-    with targetPkgs;
-    [
-      pkg-mod-gdal
-      windows.pthreads
-    ]
-  );
+  libraries = lib.closePropagation [ targetPkgs.windows.pthreads ];
   libraryOutput = package: lib.getLib (package // { outputSpecified = false; });
-  # Retain curl's static dependency metadata when linking GDAL.
-  packagePkgConfig = pkgs.runCommand "map-windows-pkgconfig" { } ''
-    mkdir -p "$out/lib/pkgconfig"
-    cp ${lib.getDev targetPkgs.pkg-mod-gdal}/lib/pkgconfig/gdal.pc "$out/lib/pkgconfig/gdal.pc"
-    chmod u+w "$out/lib/pkgconfig/gdal.pc"
-    printf '\nRequires.private: libcurl\n' >> "$out/lib/pkgconfig/gdal.pc"
-  '';
   rustPkgs = pkgs.extend inputs.rust-overlay.overlays.default;
   rust = rustPkgs.rust-bin.stable.${rustVersion}.minimal.override {
     targets = [ "x86_64-pc-windows-gnu" ];
@@ -46,9 +33,7 @@ pkgs.writeText "map-windows-package.json" (
       compiler
       compiler.bintools
     ];
-    pkgConfigPath = lib.makeSearchPathOutput "dev" "lib/pkgconfig" ([ packagePkgConfig ] ++ libraries);
+    pkgConfigPath = lib.makeSearchPathOutput "dev" "lib/pkgconfig" libraries;
     libraryPath = lib.makeLibraryPath (map libraryOutput libraries);
-
-    gdal = "${targetPkgs.pkg-mod-gdal}";
   }
 )

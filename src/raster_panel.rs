@@ -1707,8 +1707,8 @@ impl RasterPanel {
             .flex_shrink_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(cx.listener(Self::scroll_bands))
-            .on_hover(cx.listener(|this, hovered, _, _| {
-                if !hovered {
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                if !*hovered {
                     this.band_scroll = 0.0;
                 }
             }))
@@ -1815,8 +1815,8 @@ impl RasterPanel {
                 div()
                     .id("raster-palette-scroll")
                     .on_scroll(cx.listener(Self::scroll_palette))
-                    .on_hover(cx.listener(|this, hovered, _, _| {
-                        if !hovered {
+                    .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                        if !*hovered {
                             this.palette_scroll = 0.0;
                         }
                     }))
@@ -2114,14 +2114,14 @@ fn load_path(request: DatasetRequest, index: usize, path_count: f64, progress: &
                 let bucket = (fraction.clamp(0.0, 1.0) * 4.0) as u8;
                 if progress_bucket != Some(bucket) {
                     progress_bucket = Some(bucket);
-                    log::info!(target: "map::vector_load", "path={path:?} stage=gdal-progress fraction={fraction:.3} since_path_open={:?}", opened.elapsed());
+                    log::info!(target: "map::vector_load", "path={path:?} stage=vector-progress fraction={fraction:.3} since_path_open={:?}", opened.elapsed());
                 }
                 LoadProgress::Converting((index as f64 + fraction.clamp(0.0, 1.0)) / path_count)
             }
             VectorLoadProgress::Converting(_) => return,
             VectorLoadProgress::Preparing => LoadProgress::Preparing,
         };
-        // Replace pending samples instead of blocking GDAL or queuing one
+        // Replace pending samples instead of blocking the reader or queuing one
         // UI event per feature. Percentages describe conversion only.
         let _ = progress.force_send(event);
     };
@@ -3451,29 +3451,15 @@ mod tests {
     }
 
     fn write_raster_with_coefficients(path: &std::path::Path, coefficients: Option<(f64, f64)>) {
-        crate::raster_source::test_support::write_raster(path, 4326, 1).unwrap();
+        let mut dataset = crate::raster_fixture::geographic([-10.0, -10.0, 10.0, 10.0], 1).unwrap();
         if let Some((scale, offset)) = coefficients {
-            let dataset = gdal::Dataset::open_ex(
-                path,
-                gdal::DatasetOptions {
-                    open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE | gdal::GdalOpenFlags::GDAL_OF_RASTER,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            let mut band = dataset.rasterband(1).unwrap();
-            band.set_scale(scale).unwrap();
-            band.set_offset(offset).unwrap();
-            dataset.close().unwrap();
-            if (scale, offset) == (1.0, 0.0) {
-                // GeoTIFF omits identity coefficients; PAM retains their explicit presence.
-                std::fs::write(
-                    path.with_extension("tif.aux.xml"),
-                    "<PAMDataset><PAMRasterBand band=\"1\"><Scale>1</Scale><Offset>0</Offset></PAMRasterBand></PAMDataset>",
-                )
-                .unwrap();
-            }
+            dataset.band_metadata = vec![terrio::BandMetadata {
+                scale: Some(scale),
+                offset: Some(offset),
+                ..Default::default()
+            }];
         }
+        crate::raster_fixture::write(path, &dataset).unwrap();
     }
 
     #[gpui_kit::test]

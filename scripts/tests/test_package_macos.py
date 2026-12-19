@@ -30,17 +30,9 @@ NATIVE_PATHS = (SDKROOT, DEVELOPER_DIR, CLANG, CLANGXX, LD)
 LINK_FLAG = f"-Clink-arg=-fuse-ld={LD}"
 RUST_VERSION = "rustc 1.90.0\nbinary: rustc\nhost: aarch64-apple-darwin\nrelease: 1.90.0\n"
 ENVIRONMENT = {
-    "MAP_PACKAGE_PKG_CONFIG_PATH": "/nix/store/png/lib/pkgconfig:/nix/store/gdal/lib/pkgconfig",
-    "MAP_PACKAGE_GDAL_HOME": "/nix/store/gdal",
-    "MAP_PACKAGE_LIBRARY_PATH": "/nix/store/png/lib:/nix/store/gdal/lib",
     "LIBRARY_PATH": "/old/lib",
     "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER": "/nix/store/clang/bin/clang",
     "CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER": "/old/x86-linker",
-    "PKG_CONFIG_PATH": "/old/pkgconfig",
-    "PKG_CONFIG_LIBDIR": "/old/libdir",
-    "PKG_CONFIG_ALL_STATIC": "0",
-    "GDAL_HOME": "/old/gdal",
-    "GDAL_STATIC": "0",
 
     "CARGO_TARGET_DIR": "/old/mise/build",
 
@@ -77,11 +69,6 @@ class PackageEnvironmentTests(unittest.TestCase):
             env = packaging.package_environment(original, ROOT)
         self.assertEqual(original, ENVIRONMENT)
         expected = {
-            "PKG_CONFIG_PATH": original["MAP_PACKAGE_PKG_CONFIG_PATH"],
-            "PKG_CONFIG_LIBDIR": original["MAP_PACKAGE_PKG_CONFIG_PATH"],
-            "PKG_CONFIG_ALL_STATIC": "1",
-            "GDAL_HOME": original["MAP_PACKAGE_GDAL_HOME"],
-            "GDAL_STATIC": "1",
 
             "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP": "none",
             "CARGO_TARGET_DIR": str(ROOT / "dist/build/devenv"),
@@ -94,7 +81,7 @@ class PackageEnvironmentTests(unittest.TestCase):
 
             "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER": CLANG,
 
-            "CARGO_ENCODED_RUSTFLAGS": "-Lnative=/nix/store/png/lib\x1f-Lnative=/nix/store/gdal/lib\x1f" + LINK_FLAG,
+            "CARGO_ENCODED_RUSTFLAGS": LINK_FLAG,
         }
         for name, value in expected.items():
             self.assertEqual(env[name], value, name)
@@ -132,11 +119,8 @@ class PackageEnvironmentTests(unittest.TestCase):
         self.assertEqual(env["CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP"], "none")
         self.assertEqual(env["CARGO_PROFILE_RELEASE_STRIP"], "symbols")
 
-    def test_only_requires_packaging_environment_paths(self):
-        env = {name: ENVIRONMENT[name] for name in (
-            "MAP_PACKAGE_PKG_CONFIG_PATH", "MAP_PACKAGE_GDAL_HOME", "MAP_PACKAGE_LIBRARY_PATH",
-
-        )}
+    def test_build_needs_no_packaging_environment_paths(self):
+        env = {}
         with patch.object(packaging.subprocess, "run", side_effect=[
             result(path) for path in (*NATIVE_PATHS, RUST_VERSION)
         ]):
@@ -194,11 +178,11 @@ class PackageEnvironmentTests(unittest.TestCase):
         env = self.configure(version=RUST_VERSION.replace("aarch64", "x86_64"))
         self.assertEqual(env["CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER"], CLANG)
 
-    def test_rustflags_are_parsed_and_encoded_with_native_searches(self):
+    def test_rustflags_are_parsed_and_encoded_with_native_linker(self):
         env = self.configure({"RUSTFLAGS": '-C opt-level=2 --cfg \'feature="with spaces"\''})
         self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), [
             "-C", "opt-level=2", "--cfg", 'feature="with spaces"',
-            "-Lnative=/nix/store/png/lib", "-Lnative=/nix/store/gdal/lib", LINK_FLAG,
+            LINK_FLAG,
         ])
         self.assertNotIn("RUSTFLAGS", env)
 
@@ -209,17 +193,9 @@ class PackageEnvironmentTests(unittest.TestCase):
                 prefix = encoded + "\x1f" if encoded else ""
                 self.assertEqual(
                     env["CARGO_ENCODED_RUSTFLAGS"],
-                    prefix + "-Lnative=/nix/store/png/lib\x1f-Lnative=/nix/store/gdal/lib\x1f" + LINK_FLAG,
+                    prefix + LINK_FLAG,
                 )
                 self.assertNotIn("RUSTFLAGS", env)
-
-    def test_library_paths_preserve_spaces_and_skip_empty_search_entries(self):
-        paths = "/tmp/My Libraries/lib::/nix/store/gdal/lib:"
-        env = self.configure({"MAP_PACKAGE_LIBRARY_PATH": paths})
-        self.assertNotIn("LIBRARY_PATH", env)
-        self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), [
-            "-Lnative=/tmp/My Libraries/lib", "-Lnative=/nix/store/gdal/lib", LINK_FLAG,
-        ])
 
     def test_c_flags_are_preserved_verbatim(self):
         for flags in (
@@ -251,21 +227,6 @@ class PackageEnvironmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "requires Darwin"):
                     packaging.package_environment(ENVIRONMENT, ROOT)
         run.assert_not_called()
-
-    def test_requires_nonempty_devenv_configuration(self):
-        for name in ("MAP_PACKAGE_PKG_CONFIG_PATH", "MAP_PACKAGE_GDAL_HOME", "MAP_PACKAGE_LIBRARY_PATH"):
-            for value in (None, "", " \t"):
-                env = ENVIRONMENT.copy()
-                if value is None:
-                    del env[name]
-                else:
-                    env[name] = value
-                with self.subTest(name=name, value=value):
-                    with patch.object(packaging.subprocess, "run") as run:
-                        with self.assertRaisesRegex(ValueError, name):
-                            packaging.package_environment(env, ROOT)
-                    run.assert_not_called()
-
 
     def test_invalid_native_paths_are_rejected(self):
         paths = NATIVE_PATHS
@@ -510,10 +471,9 @@ class CheckBundleTests(unittest.TestCase):
 
 
 class CheckEnvironmentTests(unittest.TestCase):
-    def test_reports_selected_environment_and_static_libraries(self):
+    def test_reports_selected_environment(self):
         env = {
             **ENVIRONMENT,
-            "PKG_CONFIG_LIBDIR": ENVIRONMENT["MAP_PACKAGE_PKG_CONFIG_PATH"],
             "SDKROOT": SDKROOT,
             "DEVELOPER_DIR": DEVELOPER_DIR,
             "CC": CLANG,
@@ -521,15 +481,12 @@ class CheckEnvironmentTests(unittest.TestCase):
             "CARGO_ENCODED_RUSTFLAGS": LINK_FLAG,
             "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER": CLANG,
         }
-        command = ["pkg-config", "--static", "--libs", "gdal"]
         output = io.StringIO()
-        with patch.object(packaging, "capture", return_value="-lgdal -lproj -lcurl") as capture:
-            with contextlib.redirect_stdout(output):
-                packaging.check_environment(env, ROOT)
-        capture.assert_called_once_with(command, env, ROOT)
+        with contextlib.redirect_stdout(output):
+            packaging.check_environment(env)
         lines = output.getvalue().splitlines()
         for name in (
-            "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "GDAL_HOME", "CARGO_TARGET_DIR",
+            "CARGO_TARGET_DIR",
             "SDKROOT", "CC", "CXX",
             "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER",
         ):
@@ -537,18 +494,6 @@ class CheckEnvironmentTests(unittest.TestCase):
         printed_names = {line.partition("=")[0] for line in lines}
         for name in ("OBJC", "OBJCXX", "CFLAGS", "CXXFLAGS", "LD", "LIBRARY_PATH"):
             self.assertNotIn(name, printed_names)
-        self.assertIn(" ".join(command) + ":", lines)
-        self.assertIn("-lgdal", output.getvalue())
-
-
-    def test_pkgconfig_failure_reports_missing_dependency(self):
-        with patch.object(packaging.subprocess, "run", return_value=result(
-            returncode=1, stderr="Package libjpeg was not found",
-        )):
-            with contextlib.redirect_stdout(io.StringIO()):
-                with self.assertRaisesRegex(RuntimeError, "pkg-config.*exit 1.*libjpeg was not found"):
-                    packaging.check_environment(ENVIRONMENT, ROOT)
-
 
     def test_capture_falls_back_to_stdout_or_no_diagnostics(self):
         for stdout, detail in (("failure on stdout", "failure on stdout"), ("", "no diagnostic output")):
@@ -671,7 +616,7 @@ class MainTests(unittest.TestCase):
         with patch.object(sys, "argv", ["package_macos.py", "--check"]):
             packaging.main()
         self.prepare.assert_called_once_with(packaging.os.environ, packaging.PROJECT_ROOT)
-        self.check.assert_called_once_with(self.env, packaging.PROJECT_ROOT)
+        self.check.assert_called_once_with(self.env)
         self.build.assert_not_called()
 
     def test_errors_exit_nonzero_with_packaging_context(self):
@@ -733,10 +678,6 @@ class NativeProcMacroTests(unittest.TestCase):
             root = Path(temporary)
             macro = root / "macro"
             macro.mkdir()
-            libraries = root / "lib"
-            libraries.mkdir()
-            pkgconfig = libraries / "pkgconfig"
-            pkgconfig.mkdir()
             (root / "Cargo.toml").write_text(
                 '[workspace]\nmembers = ["macro"]\n\n'
                 '[package]\nname = "macro-client"\nversion = "0.0.0"\nedition = "2021"\n\n'
@@ -758,9 +699,6 @@ class NativeProcMacroTests(unittest.TestCase):
             # This fixture has no native dependencies; no Nix realization or downloads are needed.
             inherited = dict(os.environ)
             inherited.update({
-                "MAP_PACKAGE_PKG_CONFIG_PATH": str(pkgconfig),
-                "MAP_PACKAGE_GDAL_HOME": str(root),
-                "MAP_PACKAGE_LIBRARY_PATH": str(libraries),
                 "OBJC": "/nonexistent/clang",
                 "OBJCXX": "/nonexistent/clang++",
                 "LD": "/nonexistent/ld",

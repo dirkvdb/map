@@ -2,7 +2,6 @@
 
 import json
 import os
-import shlex
 import struct
 import subprocess
 import sys
@@ -21,12 +20,11 @@ CONFIG = {
     "ar": "/mingw/bin/ar", "rc": "/mingw/bin/windres",
     "objdump": "/mingw/bin/objdump", "magick": "/tools/bin/magick",
     "toolPath": "/rust/bin:/mingw/bin",
-    "pkgConfigPath": "/mingw/gdal/lib/pkgconfig:/mingw/curl/lib/pkgconfig",
-    "libraryPath": "/mingw/gdal/lib:/mingw/curl/lib",
+    "pkgConfigPath": "/mingw/pthreads/lib/pkgconfig",
+    "libraryPath": "/mingw/pthreads/lib",
 
 
 
-    "gdal": "/mingw/gdal",
 }
 ROOT = Path("/tmp/Map Project")
 RESOURCES = ("010   Entry: ID: 0x000003, Value: 0x80000020\n018   Entry: ID: 0x00000e, Value: 0x80000040\n"
@@ -60,7 +58,6 @@ class PackageEnvironmentTests(unittest.TestCase):
             self.assertNotIn(name, env)
         self.assertEqual(env[f"PKG_CONFIG_LIBDIR_{packaging.TARGET_KEY}"], CONFIG["pkgConfigPath"])
         self.assertEqual(env["PKG_CONFIG_ALL_STATIC"], "1")
-        self.assertEqual(env["GDAL_STATIC"], "1")
         self.assertEqual(env["HOME"], inherited["HOME"])
 
 
@@ -97,7 +94,7 @@ class PackageEnvironmentTests(unittest.TestCase):
         self.assertIn("-Ctarget-feature=+crt-static", flags)
         self.assertIn("-Clink-arg=-static", flags)
         self.assertNotIn("-Clink-arg=-lmcfgthread", flags)
-        self.assertIn("-Lnative=/mingw/gdal/lib", flags)
+        self.assertIn("-Lnative=/mingw/pthreads/lib", flags)
         self.assertNotIn("RUSTFLAGS", env)
 
     def test_configuration_is_validated(self):
@@ -126,24 +123,18 @@ class BuildTests(unittest.TestCase):
         self.assertIn("rustc", command)
         target_index = command.index("--target")
         self.assertEqual(command[target_index:target_index + 2], ["--target", packaging.TARGET])
-        self.assertEqual(command[command.index("--") + 1:command.index("--") + 3],
-                         ["-l", "static:+whole-archive=stdc++"])
         self.assertIn(f"link-arg={resource}", command)
 
         self.assertNotIn("link-arg=-lmcfgthread", command)
         self.assertLess(command.index("link-arg=-lkernel32"), command.index("link-arg=-lntdll"))
-        self.assertIn("link-arg=-lz", command)
+        self.assertNotIn("link-arg=-lz", command)
         self.assertNotIn(str(resource), packaging.package_environment(CONFIG, {}, ROOT)["CARGO_ENCODED_RUSTFLAGS"])
         self.assertNotIn("--config", command)
 
-    def test_preflight_requires_static_gdal_and_tool_files(self):
+    def test_preflight_requires_tool_files(self):
         with tempfile.TemporaryDirectory(prefix="Map Project ") as directory:
             root = Path(directory)
-            config = {**CONFIG, "gdal": str(root / "gdal")}
-            with self.assertRaisesRegex(ValueError, "MinGW GDAL static archive is missing"):
-                packaging.check_build_inputs(config)
-            (root / "gdal/lib").mkdir(parents=True)
-            (root / "gdal/lib/libgdal.a").touch()
+            config = CONFIG.copy()
             for name in ("cc", "cxx", "ar", "rc", "objdump", "magick"):
                 config[name] = str(root / name)
                 with self.assertRaisesRegex(ValueError, f"MinGW tool is missing: .*{name}"):
@@ -239,18 +230,8 @@ class BuildTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("MAP_RUN_NATIVE_TESTS") == "1", "requires Nix/MinGW native tools")
 class NativeIconTests(unittest.TestCase):
-    def test_proj_metadata_matches_static_mingw_archives(self):
+    def test_mingw_includes_static_pthread_archive(self):
         config = packaging.load_config(packaging.PROJECT_ROOT, packaging.tool_environment(os.environ))
-        env = packaging.package_environment(config, os.environ, packaging.PROJECT_ROOT)
-        env.update({"PKG_CONFIG_PATH": config["pkgConfigPath"],
-                    "PKG_CONFIG_LIBDIR": config["pkgConfigPath"]})
-        result = subprocess.run(["pkg-config", "--static", "--libs", "proj"],
-                                env=env, check=True, capture_output=True, text=True)
-        flags = shlex.split(result.stdout)
-        self.assertIn("-lproj", flags)
-        self.assertIn("-lstdc++", flags)
-        self.assertNotIn("-lproj_9", flags)
-        self.assertFalse(any(flag.startswith("-l/") for flag in flags), flags)
         self.assertTrue(any((Path(path) / "libpthread.a").is_file()
                             for path in config["libraryPath"].split(":")))
 

@@ -1,15 +1,23 @@
-use std::collections::HashSet;
+mod netcdf;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, ensure};
-use gdal::Metadata as _;
 use geo::{AnyDenseArray, Array, RasterScale, Tile};
 use inf::Legend;
 use inf::colormap::{ColorMap, ColorMapDirection, ColorMapPreset, ProcessedColorMap};
 use raster_tile::RasterTileIO;
 use serde_json::{Value, json};
+use terrio::{
+    BandMetadata, LazyRaster,
+    crs::SpatialRef,
+    formats::RasterDriver,
+    ops::{
+        data_type_name,
+        vrt::{VrtCopyBand, VrtCopySpec},
+    },
+};
 use tiler::tileproviderfactory::TileProviderOptions;
 use tiler::{DynamicTileProvider, LayerMetadata, LayerSourceType, TileFormat, TileProvider, TileRequest, WarpingTileProvider};
 
@@ -259,7 +267,7 @@ impl RasterSource {
         )
     }
 
-    /// Whether GDAL declares scale or offset, including explicit identity values.
+    /// Whether the raster declares scale or offset, including explicit identity values.
     pub fn has_scale_metadata(&self) -> bool {
         self.diff.is_none() && self.metadata.scale.is_some()
     }
@@ -379,7 +387,7 @@ impl RasterSource {
     }
 
     /// Reads a contiguous 1-based, half-open band window of this source's file.
-    /// Native COGs read band ranges in bounded batches; other GDAL sources read
+    /// Native COGs read band ranges in bounded batches; other raster sources read
     /// each band through the single-band tile path. Empty coverage retains its
     /// band slot; numeric values remain raw. Cooperatively cancels obsolete
     /// windows between I/O and decode work.
@@ -496,56 +504,125 @@ struct RasterMetadata {
 }
 
 fn raster_metadata(path: &Path, options: &TileProviderOptions, epsg: Option<u32>) -> Result<RasterMetadata> {
-    // Probing must not prevent formats handled by native readers (such as
-    // raster MBTiles) from opening without their optional GDAL driver.
-    let dataset = gdal::Dataset::open(path);
-    if dataset.as_ref().is_ok_and(|dataset| dataset.driver().short_name() == "netCDF") {
-        let (metadata, directory) = netcdf_metadata(path, options, epsg)?;
-        return Ok(RasterMetadata {
-            layers: metadata,
-            source_files: Some(directory),
-        });
+    let name = path_str(path)?;
+    let native = || provider_metadata(path, options).map(|layers| RasterMetadata { layers, source_files: None });
+    match RasterDriver::for_extension(name) {
+        Some(RasterDriver::NetCDF) => return netcdf::metadata(path, options, epsg),
+        // Do not assemble the archive into a raster. The MBTiles provider reads tiles directly.
+        Some(RasterDriver::MBTiles) => return native(),
+        _ => {}
     }
-    if let Ok(dataset) = dataset
-        && dataset.raster_count() > 0
-        && dataset.spatial_ref().is_err()
+    let dataset = LazyRaster::open(name);
+    if dataset.as_ref().is_ok_and(|raster| raster.driver() == RasterDriver::NetCDF) {
+        return netcdf::metadata(path, options, epsg);
+    }
+    if let Ok(dataset) = &dataset
+        && dataset.band_count() > 0
+        && dataset.crs().is_unknown()
     {
-        return raster_metadata_with_epsg(path, options, epsg.context(MissingProjection)?);
+        let crs = SpatialRef::from_epsg(epsg.context(MissingProjection)?)?;
+        return raster_metadata_via_vrt(path, options, dataset, &crs);
     }
-    let metadata = provider_metadata(path, options)?;
-    Ok(RasterMetadata {
-        layers: metadata,
-        source_files: None,
-    })
+    native().or_else(|error| fallback_raster_metadata(path, options, &dataset.map_err(|_| error)?))
 }
 
-fn raster_metadata_with_epsg(path: &Path, options: &TileProviderOptions, epsg: u32) -> Result<RasterMetadata> {
-    let directory = Arc::new(tempfile::tempdir().context("Could not create raster projection directory")?);
+fn fallback_raster_metadata(path: &Path, options: &TileProviderOptions, raster: &LazyRaster) -> Result<RasterMetadata> {
+    // Route Terrio-readable inputs that the tiler cannot open directly through a VRT.
+    let mut metadata = raster_metadata_via_vrt(path, options, raster, &raster.crs())?;
+    let format = match raster.driver() {
+        RasterDriver::AAIGrid => LayerSourceType::ArcAscii,
+        RasterDriver::GPKG => LayerSourceType::GeoPackage,
+        RasterDriver::GTiff => LayerSourceType::GeoTiff,
+        _ => LayerSourceType::Vrt,
+    };
+    for layer in &mut metadata.layers {
+        layer.source_format = format;
+    }
+    Ok(metadata)
+}
+
+fn raster_metadata_via_vrt(path: &Path, options: &TileProviderOptions, raster: &LazyRaster, crs: &SpatialRef) -> Result<RasterMetadata> {
+    let directory = Arc::new(tempfile::tempdir().context("Could not create a temporary raster directory")?);
     let output = directory
         .path()
         .join(path.file_name().context("Raster has no file name")?)
         .with_extension("vrt");
-    create_projected_vrt(path, &output, epsg)?;
+    let absolute = path.canonicalize()?;
+    let source = path_str(&absolute)?;
+    ensure!(!raster.is_complex(), "Complex raster bands are not supported");
+    ensure!(
+        raster.geotransform_present(),
+        "An EPSG code alone cannot locate a raster without a geotransform"
+    );
+    let bands = raster.band_metadata();
+    write_vrt(source, raster, &output, crs, raster.geo_transform(), bands)?;
+    let mut layers = WarpingTileProvider::new(&output, options)?.layers();
+    restore_band_metadata(&mut layers, bands);
     Ok(RasterMetadata {
-        layers: WarpingTileProvider::new(&output, options)?.layers(),
+        layers,
         source_files: Some(directory),
     })
 }
 
-fn create_projected_vrt(path: &Path, output: &Path, epsg: u32) -> Result<()> {
-    // Keep lazy source references and all bands/metadata; no raster pixels are copied.
-    // An absolute source keeps those references valid in the temporary directory.
-    let dataset = gdal::Dataset::open(path.canonicalize()?)?;
-    let mut vrt = dataset.create_copy(&gdal::DriverManager::get_driver_by_name("VRT")?, output, &Default::default())?;
-    let mut reference = gdal::spatial_ref::SpatialRef::from_epsg(epsg)?;
-    reference.set_axis_mapping_strategy(gdal::spatial_ref::AxisMappingStrategy::TraditionalGisOrder);
-    vrt.set_spatial_ref(&reference)?;
-    Ok(vrt.close()?)
+fn path_str(path: &Path) -> Result<&str> {
+    path.to_str().context("Raster path is not UTF-8")
+}
+
+// Serialize a reference, not a copy of the raster's pixels. Source names are absolute
+// so the descriptor can live in a temporary directory.
+fn write_vrt(source: &str, raster: &LazyRaster, output: &Path, crs: &SpatialRef, gt: [f64; 6], band_info: &[BandMetadata]) -> Result<()> {
+    let block_size = raster.block_size().unwrap_or((raster.width(), 1));
+    let bands = (1..=raster.band_count())
+        .map(|band| {
+            let info = band_info.get(band - 1).cloned().unwrap_or_default();
+            VrtCopyBand {
+                data_type: data_type_name(raster.band_data_type(band)).into(),
+                block_size,
+                description: info.description,
+                nodata: raster.band_nodata(band),
+                unit: info.unit,
+                offset: info.offset,
+                scale: info.scale,
+                color_interp: info.color_interp,
+                color_table: raster.band_color_table(band).to_vec(),
+                metadata: info.items,
+                metadata_domains: vrt_metadata_domains(raster, Some(band - 1)),
+            }
+        })
+        .collect();
+    let spec = VrtCopySpec {
+        source: source.to_owned(),
+        source_base_dir: None,
+        width: raster.width(),
+        height: raster.height(),
+        srs: crs.authority_code().or_else(|| crs.to_wkt()),
+        geo_transform: Some(gt),
+        metadata: raster.metadata(),
+        metadata_domains: vrt_metadata_domains(raster, None),
+        gcps: vec![],
+        gcp_srs: None,
+        bands,
+        has_mask: raster.has_mask(),
+        mask_block_size: block_size,
+    };
+    std::fs::write(output, spec.to_xml(None)?)?;
+    Ok(())
+}
+
+type VrtMetadataDomains = Vec<(String, Vec<(String, String)>)>;
+
+fn vrt_metadata_domains(raster: &LazyRaster, band: Option<usize>) -> VrtMetadataDomains {
+    raster
+        .metadata_domains()
+        .iter()
+        .filter(|(index, _, _)| *index == band)
+        .map(|(_, name, items)| (name.clone(), items.clone()))
+        .collect()
 }
 
 fn provider_metadata(path: &Path, options: &TileProviderOptions) -> Result<Vec<LayerMetadata>> {
     // The optimized COG reader only accepts web-tile-aligned COGs. Other
-    // COGs and GDAL formats (including VRT/ASCII) use on-demand warping.
+    // COGs and raster formats use on-demand warping.
     DynamicTileProvider::new(options.clone())
         .add_file(path)
         .or_else(|_| WarpingTileProvider::new(path, options).map(|provider| provider.layers()))
@@ -554,7 +631,7 @@ fn provider_metadata(path: &Path, options: &TileProviderOptions) -> Result<Vec<L
 
 fn prepare_raster_metadata(metadata: &mut LayerMetadata) -> Result<()> {
     if metadata.source_format == LayerSourceType::Unknown {
-        // VRT and other GDAL-only drivers use the generic warping provider.
+        // VRT and other Terrio-only drivers use the generic warping provider.
         metadata.source_format = LayerSourceType::GeoTiff;
     }
     ensure!(
@@ -562,7 +639,7 @@ fn prepare_raster_metadata(metadata: &mut LayerMetadata) -> Result<()> {
         "The raster has invalid geographic bounds"
     );
     if metadata.source_format != LayerSourceType::CloudOptimizedGeoTiff && metadata.band_nr.is_some() {
-        // GDAL can synthesize tiles below the stored overview levels.
+        // Terrio can synthesize tiles below the stored overview levels.
         metadata.min_zoom = 0;
         metadata.max_zoom = metadata.max_zoom.max(0);
     }
@@ -579,23 +656,32 @@ fn refresh_dataset_metadata(metadata: &mut [LayerMetadata]) -> Result<()> {
     // Opening a many-band TIFF or VRT reparses metadata for every band. Reuse
     // the dataset for adjacent bands, without retaining all NetCDF grid handles.
     for layers in metadata.chunk_by_mut(|left, right| left.path == right.path) {
-        if layers.iter().all(|layer| layer.band_nr.is_none()) {
-            continue;
+        if layers.iter().any(|layer| layer.band_nr.is_some()) {
+            refresh_file_metadata(layers)?;
         }
-        let dataset = gdal::Dataset::open(&layers[0].path)?;
-        for layer in layers.iter_mut() {
-            let is_time_series = matches!((layer.source_format, dataset.raster_count()), (LayerSourceType::Netcdf, 2..));
-            refresh_band_metadata(layer, &dataset, !is_time_series)?;
+    }
+    Ok(())
+}
+
+fn refresh_file_metadata(layers: &mut [LayerMetadata]) -> Result<()> {
+    let path = path_str(&layers[0].path)?;
+    let mut dataset = LazyRaster::open(path)?;
+    restore_band_metadata(layers, dataset.band_metadata());
+    let is_time_series = layers[0].source_format == LayerSourceType::Netcdf && layers.len() > 1;
+    if is_time_series {
+        return refresh_time_series_ranges(layers, &mut dataset);
+    }
+    for layer in layers {
+        if let Some(band) = layer.band_nr {
+            refresh_band_statistics(layer, &mut dataset, band)?;
         }
-        refresh_time_series_ranges(layers, &dataset)?;
     }
     Ok(())
 }
 
 // All layers belong to the same adjacent-path chunk and share this dataset.
-fn refresh_time_series_ranges(layers: &mut [LayerMetadata], dataset: &gdal::Dataset) -> Result<()> {
-    let mut layers: Vec<_> = layers.iter_mut().filter(|layer| layer.source_format == LayerSourceType::Netcdf).collect();
-    if layers.len() < 2 || layers.iter().all(|layer| has_statistics(layer)) {
+fn refresh_time_series_ranges(layers: &mut [LayerMetadata], dataset: &mut LazyRaster) -> Result<()> {
+    if layers.iter().all(has_statistics) {
         return Ok(());
     }
     // Opening must not scan every hour in a year. Keep cached per-band ranges;
@@ -603,7 +689,10 @@ fn refresh_time_series_ranges(layers: &mut [LayerMetadata], dataset: &gdal::Data
     let samples = layers.len().min(MAX_RANGE_SAMPLE_BANDS);
     for sample in 0..samples {
         let index = sample * (layers.len() - 1) / (samples - 1);
-        refresh_band_metadata(layers[index], dataset, true)?;
+        let layer = &mut layers[index];
+        if let Some(band) = layer.band_nr {
+            refresh_band_statistics(layer, dataset, band)?;
+        }
     }
     let range = layers
         .iter()
@@ -612,7 +701,7 @@ fn refresh_time_series_ranges(layers: &mut [LayerMetadata], dataset: &gdal::Data
             (min.min(layer.min_value), max.max(layer.max_value))
         });
     let range = display_range(range.0, range.1);
-    for layer in &mut layers {
+    for layer in layers {
         if !has_statistics(layer) {
             (layer.min_value, layer.max_value) = range;
         }
@@ -624,27 +713,30 @@ fn has_statistics(metadata: &LayerMetadata) -> bool {
     metadata.min_value.is_finite() && metadata.max_value.is_finite() && metadata.min_value <= metadata.max_value
 }
 
-fn refresh_band_metadata(metadata: &mut LayerMetadata, dataset: &gdal::Dataset, force_statistics: bool) -> Result<()> {
-    let Some(band_nr) = metadata.band_nr else { return Ok(()) };
-    let band = dataset.rasterband(band_nr)?;
-    metadata.description = band.description()?.trim().to_owned();
-    metadata.scale = match (band.scale(), band.offset()) {
-        (None, None) => None,
-        (scale, offset) => Some(RasterScale {
-            scale: scale.unwrap_or(1.0),
-            offset: offset.unwrap_or(0.0),
-        }),
-    };
-    match band.get_statistics(force_statistics, true) {
-        Ok(Some(stats)) => {
-            metadata.min_value = stats.min as f32;
-            metadata.max_value = stats.max as f32;
+fn restore_band_metadata(layers: &mut [LayerMetadata], bands: &[BandMetadata]) {
+    for layer in layers {
+        let Some(info) = layer.band_nr.and_then(|band| bands.get(band - 1)) else {
+            continue;
+        };
+        if let Some(description) = &info.description {
+            layer.description = description.trim().to_owned();
         }
-        // NetCDF model outputs can include entirely uninitialized slices.
-        // GDAL reports these as a statistics error, not as absent statistics.
-        Err(gdal::errors::GdalError::CplError { msg, .. }) if msg.ends_with("no valid pixels found in sampling.") => {}
-        Err(error) => return Err(error.into()),
-        Ok(None) => {}
+        // VRT and TIFF serializers may omit explicit identity coefficients.
+        // Keep an earlier source declaration when the temporary reader has none.
+        if layer.scale.is_none() && (info.scale.is_some() || info.offset.is_some()) {
+            layer.scale = Some(RasterScale {
+                scale: info.scale.unwrap_or(1.),
+                offset: info.offset.unwrap_or(0.),
+            });
+        }
+    }
+}
+
+fn refresh_band_statistics(metadata: &mut LayerMetadata, dataset: &mut LazyRaster, band: usize) -> Result<()> {
+    if !has_statistics(metadata)
+        && let Some((min, max)) = dataset.approx_min_max(band)?
+    {
+        (metadata.min_value, metadata.max_value) = (min as f32, max as f32);
     }
     Ok(())
 }
@@ -672,7 +764,7 @@ fn read_decoded_tile(metadata: &LayerMetadata, tile: Tile, dpi: u8) -> Result<Op
     NumericTile::decode(&raw.data).map(Some)
 }
 
-fn read_numeric_tile(metadata: &LayerMetadata, request: &TileRequest) -> tiler::Result<tiler::TileData> {
+pub(crate) fn read_numeric_tile(metadata: &LayerMetadata, request: &TileRequest) -> tiler::Result<tiler::TileData> {
     let warp = || {
         let mut metadata = metadata.clone();
         metadata.min_zoom = 0;
@@ -686,467 +778,6 @@ fn read_numeric_tile(metadata: &LayerMetadata, request: &TileRequest) -> tiler::
     } else {
         DynamicTileProvider::get_tile_for_layer(metadata, request).or_else(|_| warp())
     }
-}
-
-/// GDAL exposes spatial NetCDF variables as subdatasets and flattens extra
-/// dimensions into bands. VRTs retain that mapping without copying grid data.
-fn netcdf_metadata(path: &Path, options: &TileProviderOptions, epsg: Option<u32>) -> Result<(Vec<LayerMetadata>, Arc<tempfile::TempDir>)> {
-    // VRTs live in a different directory; their sources must be absolute paths.
-    let absolute = path.canonicalize()?;
-    let dataset = gdal::Dataset::open(&absolute)?;
-    let grids = netcdf_subdatasets(&dataset, &absolute);
-    let directory = Arc::new(tempfile::tempdir().context("Could not create NetCDF raster directory")?);
-    let name = path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy();
-    let mut metadata = Vec::new();
-    let mut errors = Vec::new();
-    let mut auxiliary_variables = HashSet::new();
-    let candidates = netcdf_candidates(grids, &mut auxiliary_variables, &mut errors);
-    for candidate in candidates {
-        if netcdf_is_auxiliary(&candidate, &auxiliary_variables)? {
-            continue;
-        }
-        let output = directory.path().join(format!("grid-{}.vrt", candidate.index));
-        match netcdf_grid_metadata(&candidate.dataset, &absolute, &output, &name, options, epsg) {
-            Ok(layers) => metadata.extend(layers),
-            Err(error) if error.is::<MissingProjection>() => return Err(error),
-            Err(error) => {
-                log::warn!("Skipping NetCDF variable {}: {error:#}", candidate.source);
-                errors.push(format!("{}: {error:#}", candidate.source));
-            }
-        }
-    }
-    ensure!(
-        !metadata.is_empty(),
-        "No georeferenced 2D grids found in {}: {}",
-        path.display(),
-        errors.join("; ")
-    );
-    Ok((metadata, directory))
-}
-
-struct NetcdfCandidate {
-    index: usize,
-    source: String,
-    dataset: gdal::Dataset,
-    variable: String,
-}
-
-fn netcdf_subdatasets(dataset: &gdal::Dataset, absolute: &Path) -> Vec<(usize, String)> {
-    let mut grids = dataset
-        .metadata_domain("SUBDATASETS")
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|entry| {
-            let (key, value) = entry.split_once('=')?;
-            let index = key.strip_prefix("SUBDATASET_")?.strip_suffix("_NAME")?.parse::<usize>().ok()?;
-            Some((index, value.to_owned()))
-        })
-        .collect::<Vec<_>>();
-    grids.sort_by_key(|(index, _)| *index);
-    if grids.is_empty() {
-        grids.push((0, absolute.to_string_lossy().into_owned()));
-    }
-    grids
-}
-
-fn netcdf_candidates(grids: Vec<(usize, String)>, auxiliary_variables: &mut HashSet<String>, errors: &mut Vec<String>) -> Vec<NetcdfCandidate> {
-    let mut candidates = Vec::new();
-    for (index, grid) in grids {
-        match open_netcdf_grid(&grid).and_then(|dataset| {
-            let variable = netcdf_variable_name(&dataset)?;
-            Ok((dataset, variable))
-        }) {
-            Ok((dataset, variable)) => {
-                netcdf_collect_auxiliary_variables(&dataset, &variable, auxiliary_variables);
-                candidates.push(NetcdfCandidate {
-                    index,
-                    source: grid,
-                    dataset,
-                    variable,
-                });
-            }
-            Err(error) => errors.push(format!("{grid}: {error:#}")),
-        }
-    }
-    candidates
-}
-
-fn netcdf_collect_auxiliary_variables(dataset: &gdal::Dataset, variable: &str, auxiliary_variables: &mut HashSet<String>) {
-    // In multi-variable files, CF relationships are exposed on the
-    // subdatasets, not necessarily on the container's metadata.
-    for entry in dataset.metadata_domain("").unwrap_or_default() {
-        if let Some((key, value)) = entry.split_once('=')
-            && key
-                .rsplit_once('#')
-                .is_some_and(|(_, attribute)| matches!(attribute, "coordinates" | "bounds" | "climatology"))
-        {
-            auxiliary_variables.extend(value.split_whitespace().map(|reference| netcdf_reference(variable, reference)));
-        }
-    }
-}
-
-fn netcdf_is_auxiliary(candidate: &NetcdfCandidate, auxiliary_variables: &HashSet<String>) -> gdal::errors::Result<bool> {
-    let band = candidate.dataset.rasterband(1)?;
-    Ok(netcdf_named_coordinate(&candidate.variable, &band)
-        || auxiliary_variables.contains(candidate.variable.trim_start_matches('/'))
-        || band.metadata_item("standard_name", "").is_some_and(|name| {
-            matches!(
-                name.as_str(),
-                "latitude" | "longitude" | "projection_x_coordinate" | "projection_y_coordinate" | "time"
-            )
-        })
-        || band
-            .metadata_item("axis", "")
-            .is_some_and(|axis| matches!(axis.as_str(), "X" | "Y" | "Z" | "T")))
-}
-
-fn netcdf_named_coordinate(variable: &str, band: &gdal::raster::RasterBand<'_>) -> bool {
-    let name = variable.rsplit('/').next().unwrap_or(variable).to_ascii_lowercase();
-    let units = band.metadata_item("units", "").unwrap_or_default().to_ascii_lowercase();
-    matches!(
-        (name.as_str(), units.as_str()),
-        ("x" | "y", "m" | "meter" | "meters") | ("lat" | "lon", "degrees")
-    )
-}
-
-fn open_netcdf_grid(grid: &str) -> gdal::errors::Result<gdal::Dataset> {
-    let dataset = gdal::Dataset::open(grid)?;
-    if dataset.geo_transform().is_err() {
-        // Some producers omit CF axis attributes on otherwise valid X/Y
-        // coordinates. Let GDAL derive the transform and matching row order
-        // from those coordinates instead of assuming the attribute's order.
-        if let Ok(coordinates) = gdal::Dataset::open_ex(
-            grid,
-            gdal::DatasetOptions {
-                open_options: Some(&["IGNORE_XY_AXIS_NAME_CHECKS=YES"]),
-                ..Default::default()
-            },
-        ) && coordinates.geo_transform().is_ok()
-        {
-            return Ok(coordinates);
-        }
-    }
-    Ok(dataset)
-}
-
-fn netcdf_grid_metadata(
-    dataset: &gdal::Dataset,
-    source: &Path,
-    output: &Path,
-    file_name: &str,
-    options: &TileProviderOptions,
-    epsg: Option<u32>,
-) -> Result<Vec<LayerMetadata>> {
-    ensure!(dataset.raster_count() > 0, "No raster bands found");
-    let first_band = dataset.rasterband(1)?;
-    let mut vrt = dataset.create_copy(&gdal::DriverManager::get_driver_by_name("VRT")?, output, &Default::default())?;
-    netcdf_georeference_vrt(dataset, &first_band, &mut vrt, source, output, epsg)?;
-    vrt.close()?;
-    let raster = netcdf_warped_vrt(output)?;
-    let mut metadata = WarpingTileProvider::new(&raster, options)?.layers();
-    netcdf_label_layers(dataset, file_name, &mut metadata)?;
-    Ok(metadata)
-}
-
-fn netcdf_warped_vrt(source: &Path) -> Result<std::path::PathBuf> {
-    let dataset = gdal::Dataset::open(source)?;
-    if dataset.geo_transform().is_ok() {
-        return Ok(source.to_path_buf());
-    }
-    let output = source.with_extension("warped.vrt");
-    let arguments = ["-of", "VRT", "-geoloc", "-r", "near"].map(str::to_owned);
-    geo::raster::algo::gdal::warp_to_disk_cli(&dataset, &output, &arguments, &Vec::new(), None)?;
-    Ok(output)
-}
-
-fn netcdf_georeference_vrt(
-    dataset: &gdal::Dataset,
-    first_band: &gdal::raster::RasterBand<'_>,
-    vrt: &mut gdal::Dataset,
-    source: &Path,
-    output: &Path,
-    epsg: Option<u32>,
-) -> Result<()> {
-    if dataset.geo_transform().is_err() {
-        netcdf_locate_grid(dataset, first_band, vrt, source, output, epsg)?;
-    }
-    if dataset.spatial_ref().is_err() {
-        vrt.set_spatial_ref(&netcdf_spatial_ref(vrt, epsg)?)?;
-    }
-    Ok(())
-}
-
-fn netcdf_locate_grid(
-    dataset: &gdal::Dataset,
-    first_band: &gdal::raster::RasterBand<'_>,
-    vrt: &mut gdal::Dataset,
-    source: &Path,
-    output: &Path,
-    epsg: Option<u32>,
-) -> Result<()> {
-    if first_band.metadata_item("GeoTransform", "").is_some() {
-        netcdf_native_sources(dataset, vrt, source, output)?;
-        vrt.set_geo_transform(&netcdf_explicit_transform(first_band)?)?;
-    } else if dataset.metadata_item("X_BAND", "GEOLOCATION").is_none() {
-        // Preserve GDAL-discovered geolocation as-is. Only adapt producers
-        // whose coordinate relationships GDAL cannot discover itself.
-        netcdf_native_sources(dataset, vrt, source, output)?;
-        netcdf_geolocation(source, dataset, vrt, output, epsg)?;
-    }
-    Ok(())
-}
-
-fn netcdf_spatial_ref(dataset: &gdal::Dataset, epsg: Option<u32>) -> Result<gdal::spatial_ref::SpatialRef> {
-    let crs = dataset
-        .metadata_item("SRS", "GEOLOCATION")
-        .or_else(|| dataset.metadata_item("NC_GLOBAL#crs", ""))
-        .or_else(|| dataset.metadata_item("NC_GLOBAL#EPSG", "").map(|code| format!("EPSG:{}", code.trim())))
-        .or_else(|| epsg.map(|code| format!("EPSG:{code}")))
-        .context(MissingProjection)?;
-    // Raster transforms use X/Y, even for authority CRSs with reversed axes.
-    let mut reference = gdal::spatial_ref::SpatialRef::from_definition(&crs)?;
-    reference.set_axis_mapping_strategy(gdal::spatial_ref::AxisMappingStrategy::TraditionalGisOrder);
-    Ok(reference)
-}
-
-fn netcdf_coordinate_pair(source: &Path) -> Result<(String, String)> {
-    let container = gdal::Dataset::open(source)?;
-    let variables = netcdf_subdatasets(&container, source)
-        .into_iter()
-        .filter_map(|(_, name)| name.rsplit_once(':').map(|(_, variable)| variable.to_owned()))
-        .collect::<Vec<_>>();
-    let x = netcdf_unique_coordinate(&variables, "x")?;
-    let y = netcdf_unique_coordinate(&variables, "y")?;
-    ensure!(
-        x.rsplit_once('/').map(|(group, _)| group) == y.rsplit_once('/').map(|(group, _)| group),
-        "NetCDF X and Y coordinates must belong to the same group"
-    );
-    Ok((x.to_owned(), y.to_owned()))
-}
-
-fn netcdf_geolocation(source: &Path, dataset: &gdal::Dataset, vrt: &mut gdal::Dataset, output: &Path, epsg: Option<u32>) -> Result<()> {
-    let (x, y) = netcdf_coordinate_pair(source)?;
-    let reference = dataset.spatial_ref().or_else(|_| netcdf_spatial_ref(dataset, epsg))?;
-    let srs = reference.to_wkt()?;
-    let x = netcdf_geolocation_source(source, dataset, &x, &output.with_extension("X.vrt"))?;
-    let y = netcdf_geolocation_source(source, dataset, &y, &output.with_extension("Y.vrt"))?;
-    for (key, value) in [
-        ("SRS", srs.as_str()),
-        ("X_DATASET", x.as_str()),
-        ("Y_DATASET", y.as_str()),
-        ("X_BAND", "1"),
-        ("Y_BAND", "1"),
-        ("PIXEL_OFFSET", "0"),
-        ("LINE_OFFSET", "0"),
-        ("PIXEL_STEP", "1"),
-        ("LINE_STEP", "1"),
-        ("GEOREFERENCING_CONVENTION", "PIXEL_CENTER"),
-    ] {
-        vrt.set_metadata_item(key, value, "GEOLOCATION")?;
-    }
-    Ok(())
-}
-
-// The classic NetCDF reader may reverse rows. Use the same native-array VRT
-// sources for data and coordinates so GDAL's geolocation transformer sees
-// matching pixels without changing the original file.
-fn netcdf_geolocation_source(source: &Path, target: &gdal::Dataset, variable: &str, output: &Path) -> Result<String> {
-    let dataset = gdal::Dataset::open(format!("NETCDF:\"{}\":{variable}", source.display()))?;
-    let (_, sizes) = netcdf_native_dimensions(source, &dataset)?;
-    ensure!(
-        sizes.len() == 2 && dataset.raster_size() == target.raster_size(),
-        "NetCDF coordinate {variable} must match the grid's two spatial axes"
-    );
-    let mut vrt = dataset.create_copy(&gdal::DriverManager::get_driver_by_name("VRT")?, output, &Default::default())?;
-    netcdf_native_sources(&dataset, &mut vrt, source, output)?;
-    vrt.close()?;
-    Ok(output.to_str().context("NetCDF coordinate path is not valid UTF-8")?.to_owned())
-}
-
-fn netcdf_unique_coordinate<'a>(variables: &'a [String], axis: &str) -> Result<&'a str> {
-    let mut matches = variables
-        .iter()
-        .filter(|variable| variable.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case(axis)));
-    let coordinate = matches.next().with_context(|| {
-        format!("No affine transform or GeoTransform attribute, and no 2D {axis} coordinate variable; an EPSG code alone cannot locate this grid")
-    })?;
-    ensure!(matches.next().is_none(), "Ambiguous NetCDF {axis} coordinate variables");
-    Ok(coordinate)
-}
-
-fn netcdf_explicit_transform(band: &gdal::raster::RasterBand<'_>) -> Result<[f64; 6]> {
-    let attribute = band
-        .metadata_item("GeoTransform", "")
-        .context("No affine transform or GeoTransform attribute")?;
-    let values = attribute
-        .split_whitespace()
-        .map(str::parse::<f64>)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let transform: [f64; 6] = values.try_into().map_err(|_| anyhow::anyhow!("GeoTransform must contain six numbers"))?;
-    ensure!(
-        transform.iter().all(|value| value.is_finite()) && (transform[1] * transform[5] - transform[2] * transform[4]) != 0.0,
-        "GeoTransform must be finite and invertible"
-    );
-    Ok(transform)
-}
-
-fn netcdf_label_layers(dataset: &gdal::Dataset, file_name: &str, metadata: &mut [LayerMetadata]) -> Result<()> {
-    let variable = netcdf_variable_name(dataset)?;
-    for meta in metadata {
-        let band_nr = meta.band_nr.context("NetCDF raster has no band number")?;
-        let band = dataset.rasterband(band_nr)?;
-        let mut dimensions = band
-            .metadata_domain("")
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|entry| entry.strip_prefix("NETCDF_DIM_").map(str::to_owned))
-            .collect::<Vec<_>>();
-        dimensions.sort();
-        meta.name = format!("{file_name} - {variable}");
-        if !dimensions.is_empty() {
-            meta.name.push_str(&format!(" [{}]", dimensions.join(", ")));
-        } else if dataset.raster_count() > 1 {
-            meta.name.push_str(&format!(" - Band {band_nr}"));
-        }
-        meta.source_format = LayerSourceType::Netcdf;
-    }
-    Ok(())
-}
-
-fn netcdf_native_sources(dataset: &gdal::Dataset, vrt: &mut gdal::Dataset, source: &Path, output: &Path) -> Result<()> {
-    let (variable, sizes) = netcdf_native_dimensions(source, dataset)?;
-    netcdf_validate_native_dimensions(dataset, &sizes)?;
-    let native = netcdf_native_vrt(dataset, source, output, &variable, &sizes)?;
-    std::fs::write(&native.path, native.xml)?;
-    for (index, source_xml) in native.sources.iter().enumerate() {
-        vrt.rasterband(index + 1)?.set_metadata_item("source_0", source_xml, "vrt_sources")?;
-    }
-    Ok(())
-}
-
-fn netcdf_native_dimensions(source: &Path, dataset: &gdal::Dataset) -> Result<(String, Vec<usize>)> {
-    let multidimensional = gdal::Dataset::open_ex(
-        source,
-        gdal::DatasetOptions {
-            open_flags: gdal::GdalOpenFlags::GDAL_OF_MULTIDIM_RASTER,
-            allowed_drivers: Some(&["netCDF"]),
-            ..Default::default()
-        },
-    )?;
-    let mut group = multidimensional.root_group()?;
-    let variable = netcdf_variable_name(dataset)?;
-    let (groups, name) = variable.rsplit_once('/').unwrap_or(("", &variable));
-    for name in groups.split('/').filter(|name| !name.is_empty()) {
-        group = group.open_group(name, Default::default())?;
-    }
-    let array = group.open_md_array(name, Default::default())?;
-    let dimensions = array.dimensions()?;
-    let sizes = dimensions.iter().map(|dimension| dimension.size()).collect();
-    Ok((variable, sizes))
-}
-
-fn netcdf_validate_native_dimensions(dataset: &gdal::Dataset, sizes: &[usize]) -> Result<()> {
-    ensure!(sizes.len() >= 2, "NetCDF variable has fewer than two dimensions");
-    let extra = sizes.len() - 2;
-    ensure!(
-        dataset.raster_size() == (sizes[extra + 1], sizes[extra]) && dataset.raster_count() == sizes[..extra].iter().product::<usize>(),
-        "NetCDF native dimensions do not match its raster bands"
-    );
-    Ok(())
-}
-
-struct NetcdfNativeVrt {
-    path: std::path::PathBuf,
-    xml: String,
-    sources: Vec<String>,
-}
-
-fn netcdf_native_vrt(dataset: &gdal::Dataset, source: &Path, output: &Path, variable: &str, sizes: &[usize]) -> Result<NetcdfNativeVrt> {
-    let filename = escape_xml(source.to_str().context("NetCDF path is not valid UTF-8")?);
-    let array_name = escape_xml(&format!("/{}", variable.trim_start_matches('/')));
-    let native_path = output.with_extension("native.vrt");
-    let native_filename = escape_xml(native_path.to_str().context("NetCDF VRT path is not valid UTF-8")?);
-    let (width, height) = dataset.raster_size();
-    let mut native_xml = format!("<VRTDataset rasterXSize=\"{width}\" rasterYSize=\"{height}\">");
-    let mut sources = Vec::new();
-    for band_nr in 1..=dataset.raster_count() {
-        let data_type = dataset.rasterband(band_nr)?.band_type().name();
-        native_xml.push_str(&netcdf_native_band_xml(&filename, &array_name, sizes, band_nr, &data_type));
-        sources.push(format!(
-            "<ComplexSource><SourceFilename relativeToVRT=\"0\">{native_filename}</SourceFilename>\
-             <SourceBand>{band_nr}</SourceBand><UseMaskBand>true</UseMaskBand></ComplexSource>"
-        ));
-    }
-    native_xml.push_str("</VRTDataset>");
-    Ok(NetcdfNativeVrt {
-        path: native_path,
-        xml: native_xml,
-        sources,
-    })
-}
-
-fn netcdf_native_band_xml(filename: &str, array_name: &str, sizes: &[usize], band_nr: usize, data_type: &str) -> String {
-    let mut index = band_nr - 1;
-    let mut view = vec![":".to_owned(); sizes.len()];
-    for dimension in (0..sizes.len() - 2).rev() {
-        view[dimension] = (index % sizes[dimension]).to_string();
-        index /= sizes[dimension];
-    }
-    let view = view.join(",");
-    let array_source = |mask: &str| {
-        format!(
-            "<ArraySource><DerivedArray><SingleSourceArray>\
-             <SourceFilename relativeToVRT=\"0\">{filename}</SourceFilename><SourceArray>{array_name}</SourceArray>\
-             </SingleSourceArray>{mask}<Step><View expr=\"[{view}]\"/></Step></DerivedArray></ArraySource>"
-        )
-    };
-    // Native reads bypass the classic driver's CF validity checks. Apply
-    // GetMask before slicing so its attributes still describe the raw array.
-    format!(
-        "<VRTRasterBand dataType=\"{data_type}\" band=\"{band_nr}\">{}\
-         <MaskBand><VRTRasterBand dataType=\"Byte\">{}</VRTRasterBand></MaskBand></VRTRasterBand>",
-        array_source(""),
-        array_source("<Step><GetMask/></Step>")
-    )
-}
-
-fn netcdf_variable_name(dataset: &gdal::Dataset) -> gdal::errors::Result<String> {
-    let description = dataset.description()?;
-    if let Some((_, variable)) = description.strip_prefix("NETCDF:").and_then(|description| description.rsplit_once(':')) {
-        return Ok(variable.trim_matches('"').to_owned());
-    }
-    let variable = dataset.rasterband(1)?.metadata_item("NETCDF_VARNAME", "").unwrap_or_default();
-    // A single-variable container has no subdataset description. Its dataset
-    // attribute keys retain the group path that NETCDF_VARNAME omits.
-    Ok(dataset
-        .metadata_domain("")
-        .unwrap_or_default()
-        .into_iter()
-        .find_map(|entry| {
-            let (key, _) = entry.split_once('=')?;
-            let (name, _) = key.rsplit_once('#')?;
-            (name.rsplit('/').next() == Some(variable.as_str())).then(|| name.to_owned())
-        })
-        .unwrap_or(variable))
-}
-
-fn netcdf_reference(variable: &str, reference: &str) -> String {
-    if !reference.starts_with('/')
-        && let Some((group, _)) = variable.rsplit_once('/')
-    {
-        format!("{group}/{reference}").trim_start_matches('/').to_owned()
-    } else {
-        reference.trim_start_matches('/').to_owned()
-    }
-}
-
-fn escape_xml(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
 }
 
 fn scaled_range(metadata: &LayerMetadata, RasterScale { scale, offset }: RasterScale) -> (f32, f32) {
@@ -1183,6 +814,7 @@ mod loading_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_support::{raster, write_aligned_cog, write_netcdf_native_fixture};
 
     const TILE_TEMPLATE: &str = "map-raster://1/{z}/{x}/{y}.png";
 
@@ -1221,7 +853,7 @@ mod tests {
         let started = std::time::Instant::now();
         let sources = RasterSource::open(&path)?;
         eprintln!("Opened {} raster bands in {:?}", sources.len(), started.elapsed());
-        assert_eq!(sources.len(), gdal::Dataset::open(&path)?.raster_count());
+        assert_eq!(sources.len(), raster(&path)?.band_count());
         Ok(())
     }
 
@@ -1234,12 +866,13 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(crate::vector_source::VectorSource::open(&path)?.is_none());
         print_netcdf_coordinates(&path)?;
-        let dataset = gdal::Dataset::open(&path)?;
+        let dataset = raster(&path)?;
         eprintln!(
-            "Raster size={:?}, bands={}, subdatasets={:?}",
-            dataset.raster_size(),
-            dataset.raster_count(),
-            dataset.metadata_domain("SUBDATASETS")
+            "Raster size={}x{}, bands={}, subdatasets={}",
+            dataset.width(),
+            dataset.height(),
+            dataset.band_count(),
+            dataset.subdatasets().len()
         );
         let sources = RasterSource::open_with_epsg(&path, epsg)?;
         eprintln!("Opened {} NetCDF raster layers in {:?}", sources.len(), started.elapsed());
@@ -1258,44 +891,30 @@ mod tests {
     }
 
     fn print_netcdf_coordinates(path: &Path) -> Result<()> {
-        let multidimensional = gdal::Dataset::open_ex(
-            path,
-            gdal::DatasetOptions {
-                open_flags: gdal::GdalOpenFlags::GDAL_OF_MULTIDIM_RASTER,
-                ..Default::default()
-            },
-        )?;
-        let group = multidimensional.root_group()?;
-        for name in group.array_names(Default::default()) {
-            let array = group.open_md_array(&name, Default::default())?;
-            let dimensions = array.dimensions()?;
-            if dimensions.len() == 1 && dimensions[0].size() > 1 && array.datatype().class().is_numeric() {
-                print_netcdf_coordinate_endpoints(&name, &array, dimensions[0].size())?;
+        let dataset = terrio::multidim::open(path_str(path)?)?;
+        for array in dataset.root.arrays_recursive() {
+            if let [size] = array.shape().as_slice()
+                && *size > 1
+            {
+                let values = array.read()?.data()?;
+                eprintln!("Coordinate {}: first={}, last={}", array.info.path, values.get_f64(0), values.get_f64(size - 1));
             }
         }
         Ok(())
     }
 
-    fn print_netcdf_coordinate_endpoints(name: &str, array: &gdal::raster::MDArray<'_>, size: usize) -> Result<()> {
-        let first = array.read_as::<f64>(vec![0], vec![1])?[0];
-        let last = array.read_as::<f64>(vec![size as u64 - 1], vec![1])?[0];
-        eprintln!("Coordinate {name}: first={first}, last={last}");
-        Ok(())
-    }
-
     #[test]
     fn netcdf_coordinate_references_resolve_relative_to_their_variable_group() {
-        assert_eq!(netcdf_reference("/grid", "latitude"), "latitude");
-        assert_eq!(netcdf_reference("/group/grid", "latitude"), "group/latitude");
-        assert_eq!(netcdf_reference("/group/grid", "/latitude"), "latitude");
+        assert_eq!(netcdf::reference("/grid", "latitude"), "latitude");
+        assert_eq!(netcdf::reference("/group/grid", "latitude"), "group/latitude");
+        assert_eq!(netcdf::reference("/group/grid", "/latitude"), "latitude");
     }
 
     #[test]
     fn netcdf_rejects_grids_without_georeferencing_instead_of_guessing_an_extent() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("unreferenced.nc");
-        let dataset = gdal::DriverManager::get_driver_by_name("netCDF")?.create_with_band_type::<f32, _>(&path, 4, 4, 1)?;
-        dataset.close()?;
+        test_support::unreferenced(&path)?;
         let error = RasterSource::open(&path).err().context("An unreferenced grid should be rejected")?;
         assert!(format!("{error:#}").contains("No georeferenced 2D grids"));
         Ok(())
@@ -1307,17 +926,10 @@ mod tests {
         let path = dir.path().join("variables.nc");
         super::test_support::write_netcdf(&path, false, false)?;
         assert!(crate::vector_source::VectorSource::open(&path)?.is_none());
-        let subdatasets = gdal::Dataset::open(&path)?
-            .metadata_domain("SUBDATASETS")
-            .context("Missing NetCDF subdatasets")?;
-        assert!(
-            subdatasets.iter().any(|entry| entry.ends_with(":lat")),
-            "Fixture must contain a 2D latitude coordinate array"
-        );
-        assert!(
-            subdatasets.iter().any(|entry| entry.ends_with(":lon")),
-            "Fixture must contain a 2D longitude coordinate array"
-        );
+        let dataset = terrio::multidim::open(path_str(&path)?)?;
+        for name in ["lat", "lon"] {
+            assert_eq!(dataset.array(name)?.shape(), [64, 64]);
+        }
         let sources = RasterSource::open(&path)?;
         assert_eq!(sources.len(), 2);
         assert_eq!(sources[0].metadata().name, "variables - Band1");
@@ -1360,21 +972,21 @@ mod tests {
     }
 
     #[test]
-    fn netcdf_uses_explicit_transform_and_crs_attributes_when_gdal_cannot_find_georeferencing() -> Result<()> {
+    fn netcdf_uses_explicit_transform_and_crs_attributes_without_cf_georeferencing() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("metadata & transform.nc");
         super::test_support::write_netcdf(&path, true, true)?;
-        let original = gdal::Dataset::open(&path)?;
-        assert!(original.geo_transform().is_err());
+        let original = std::fs::read(&path)?;
+        assert!(!raster(&path)?.geotransform_present());
         let source = RasterSource::open(&path)?.remove(0);
         assert_eq!(source.metadata().epsg, Some(geo::crs::epsg::WGS84_WEB_MERCATOR));
         assert_eq!(
-            read_raster_values(&source.metadata().path, 1, (0, 0), (1, 1))?.data(),
+            read_raster_values(&source.metadata().path, 1, (0, 0), (1, 1))?,
             &[10.0],
             "Northern rows must remain north"
         );
         assert_eq!(
-            read_raster_values(&source.metadata().path, 1, (0, 63), (1, 1))?.data(),
+            read_raster_values(&source.metadata().path, 1, (0, 63), (1, 1))?,
             &[11.0],
             "Southern rows must remain south"
         );
@@ -1382,7 +994,7 @@ mod tests {
             .numeric_tile(Tile { z: 3, x: 3, y: 3 }, 1)?
             .context("Missing georeferenced NetCDF tile")?;
         assert!(tile.values.contains(&10.0));
-        assert!(gdal::Dataset::open(&path)?.geo_transform().is_err(), "The original file must not be modified");
+        assert_eq!(std::fs::read(&path)?, original);
         Ok(())
     }
 
@@ -1390,32 +1002,36 @@ mod tests {
     fn netcdf_grouped_native_fallback_resolves_container_and_subdataset_paths() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("grouped.nc");
-        write_netcdf_native_fixture(&path, true, "", None)?;
-        let dataset = gdal::Dataset::open(&path)?;
-        assert!(dataset.geo_transform().is_err());
-        assert_eq!(netcdf_variable_name(&dataset)?, "/forecast/day/WBGT");
+        write_netcdf_native_fixture(&path, true, json!({}), None)?;
+        let dataset = terrio::multidim::open(path_str(&path)?)?;
+        assert!(!raster(&path)?.geotransform_present());
+        let selected = dataset.array("/forecast/day/WBGT")?;
         let sources = RasterSource::open(&path)?;
         assert_eq!(sources.len(), 2);
         assert_grouped_netcdf_values(&sources)?;
-        let selected = gdal::Dataset::open(format!("NETCDF:\"{}\":/forecast/day/WBGT", path.display()))?;
         let output = dir.path().join("selected.vrt");
-        let metadata = netcdf_grid_metadata(&selected, &path, &output, "grouped", &TileProviderOptions::default(), None)?;
+        let grid = netcdf::Grid {
+            dataset: &dataset,
+            path: &path,
+            options: &TileProviderOptions::default(),
+            epsg: None,
+        };
+        let metadata = grid.layers(&selected, &output)?;
         assert_eq!(metadata.len(), 2);
         assert!(metadata[0].name.starts_with("grouped - /forecast/day/WBGT"));
-        assert_eq!(read_raster_values(&output, 2, (0, 0), (1, 2))?.data(), &[20.0, 21.0]);
+        assert_eq!(read_raster_values(&output, 2, (0, 0), (1, 2))?, &[20.0, 21.0]);
         Ok(())
     }
 
-    fn read_raster_values(path: &Path, band: usize, origin: (isize, isize), size: (usize, usize)) -> Result<gdal::raster::Buffer<f32>> {
-        let dataset = gdal::Dataset::open(path)?;
-        Ok(dataset.rasterband(band)?.read_as::<f32>(origin, size, size, None)?)
+    fn read_raster_values(path: &Path, band: usize, origin: (usize, usize), size: (usize, usize)) -> Result<Vec<f32>> {
+        test_support::values(&mut raster(path)?, band, origin, size)
     }
 
     fn assert_grouped_netcdf_values(sources: &[Arc<RasterSource>]) -> Result<()> {
         for (index, source) in sources.iter().enumerate() {
             let values = read_raster_values(&source.metadata().path, index + 1, (0, 0), (4, 2))?;
             let value = (index + 1) as f32 * 10.0;
-            assert_eq!(values.data(), &[value, -1.0, 1000.0, -9999.0, value + 1.0, 0.0, 100.0, value + 2.0]);
+            assert_eq!(values.as_slice(), &[value, -1.0, 1000.0, -9999.0, value + 1.0, 0.0, 100.0, value + 2.0]);
         }
         Ok(())
     }
@@ -1426,17 +1042,7 @@ mod tests {
         for (index, (scale, offset)) in [(1e-46, 0.0), (f64::MAX, 0.0), (1.0, f64::MAX)].into_iter().enumerate() {
             let path = dir.path().join(format!("invalid-scale-{index}.tif"));
             super::test_support::write_raster(&path, 4326, 1)?;
-            let dataset = gdal::Dataset::open_ex(
-                &path,
-                gdal::DatasetOptions {
-                    open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE | gdal::GdalOpenFlags::GDAL_OF_RASTER,
-                    ..Default::default()
-                },
-            )?;
-            let mut band = dataset.rasterband(1)?;
-            band.set_scale(scale)?;
-            band.set_offset(offset)?;
-            dataset.close()?;
+            set_band_scales(&path, &[(scale, offset)])?;
             let error = RasterSource::open(&path)
                 .err()
                 .context("Unrepresentable scaling must not silently render incorrectly")?;
@@ -1589,20 +1195,16 @@ mod tests {
     }
 
     fn set_band_scales(path: &Path, coefficients: &[(f64, f64)]) -> Result<()> {
-        let dataset = gdal::Dataset::open_ex(
-            path,
-            gdal::DatasetOptions {
-                open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE | gdal::GdalOpenFlags::GDAL_OF_RASTER,
+        let mut dataset = test_support::test_dataset(4326, coefficients.len())?;
+        dataset.band_metadata = coefficients
+            .iter()
+            .map(|&(scale, offset)| terrio::BandMetadata {
+                scale: Some(scale),
+                offset: Some(offset),
                 ..Default::default()
-            },
-        )?;
-        for (index, (scale, offset)) in coefficients.iter().copied().enumerate() {
-            let mut band = dataset.rasterband(index + 1)?;
-            band.set_scale(scale)?;
-            band.set_offset(offset)?;
-        }
-        dataset.close()?;
-        Ok(())
+            })
+            .collect();
+        test_support::save(path, &dataset)
     }
 
     fn assert_scaled_source(original: &RasterSource, source: &RasterSource, RasterScale { scale, offset }: RasterScale) -> Result<()> {
@@ -1629,25 +1231,20 @@ mod tests {
 
     #[test]
     fn netcdf_native_fallback_masks_cf_validity_and_keeps_raw_values_for_shader_unscaling() -> Result<()> {
-        for validity in [
-            "<Attribute name=\"valid_range\"><DataType>Float32</DataType><Value>0</Value><Value>100</Value></Attribute>",
-            "<Attribute name=\"valid_min\"><DataType>Float32</DataType><Value>0</Value></Attribute>\
-             <Attribute name=\"valid_max\"><DataType>Float32</DataType><Value>100</Value></Attribute>",
-        ] {
+        for validity in [json!({"valid_range":[0.,100.]}), json!({"valid_min":0.,"valid_max":100.})] {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("validity & raw.nc");
             write_netcdf_native_fixture(&path, false, validity, None)?;
             let sources = RasterSource::open(&path)?;
             assert_eq!(sources.len(), 2);
             for (index, source) in sources.iter().enumerate() {
-                let vrt = gdal::Dataset::open(&source.metadata().path)?;
-                let band = vrt.rasterband(index + 1)?;
-                assert_eq!(band.no_data_value(), Some(-9999.0));
-                assert_eq!(band.scale(), Some(0.5));
-                assert_eq!(band.offset(), Some(-7.0));
+                let mut vrt = raster(&source.metadata().path)?;
+                assert_eq!(vrt.band_nodata(index + 1), Some(-9999.));
+                assert_eq!(vrt.band_metadata()[index].scale, Some(0.5));
+                assert_eq!(vrt.band_metadata()[index].offset, Some(-7.));
                 let value = (index + 1) as f32 * 10.0;
                 assert_eq!(
-                    band.read_as::<f32>((0, 0), (4, 2), (4, 2), None)?.data(),
+                    test_support::values(&mut vrt, index + 1, (0, 0), (4, 2))?,
                     &[value, -9999.0, -9999.0, -9999.0, value + 1.0, 0.0, 100.0, value + 2.0]
                 );
                 assert_eq!(source.metadata().scale, Some(RasterScale { scale: 0.5, offset: -7.0 }));
@@ -1662,11 +1259,8 @@ mod tests {
         for (coordinates, expected) in [([500_000.0, -500_000.0], [10.0, 11.0]), ([-500_000.0, 500_000.0], [11.0, 10.0])] {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("orientation.nc");
-            write_netcdf_native_fixture(&path, false, "", Some(coordinates))?;
-            assert!(
-                gdal::Dataset::open(&path)?.geo_transform().is_err(),
-                "Fixture must reproduce unrecognized coordinate axes"
-            );
+            write_netcdf_native_fixture(&path, false, json!({}), Some(coordinates))?;
+            assert!(!raster(&path)?.geotransform_present(), "Fixture must reproduce unrecognized coordinate axes");
             let sources = RasterSource::open(&path)?;
             assert_eq!(sources.len(), 2);
             assert_netcdf_orientation(&sources, expected)?;
@@ -1676,65 +1270,15 @@ mod tests {
 
     fn assert_netcdf_orientation(sources: &[Arc<RasterSource>], expected: [f32; 2]) -> Result<()> {
         for (index, source) in sources.iter().enumerate() {
-            let vrt = gdal::Dataset::open(&source.metadata().path)?;
-            assert_eq!(vrt.geo_transform()?, [-1_000_000.0, 500_000.0, 0.0, 1_000_000.0, 0.0, -1_000_000.0]);
-            let values = vrt.rasterband(index + 1)?.read_as::<f32>((0, 0), (1, 2), (1, 2), None)?;
+            let mut vrt = raster(&source.metadata().path)?;
+            assert_eq!(vrt.geo_transform(), [-1_000_000., 500_000., 0., 1_000_000., 0., -1_000_000.]);
+            let values = test_support::values(&mut vrt, index + 1, (0, 0), (1, 2))?;
             assert_eq!(
-                values.data(),
+                values.as_slice(),
                 &expected.map(|value| value + index as f32 * 10.0),
                 "Coordinates must determine north/south ordering"
             );
         }
-        Ok(())
-    }
-
-    // Multidimensional VRT input lets GDAL create grouped NetCDF fixtures through
-    // its safe CreateCopy API, without a netCDF dependency or raw native calls.
-    fn write_netcdf_native_fixture(path: &Path, grouped: bool, validity: &str, y_coordinates: Option<[f64; 2]>) -> Result<()> {
-        let coordinates = y_coordinates.map_or_else(String::new, |[first, last]| {
-            format!(
-                "<Array name=\"x\"><DataType>Float64</DataType><DimensionRef ref=\"x\"/>\
-                 <InlineValues>-750000 -250000 250000 750000</InlineValues></Array>\
-                 <Array name=\"y\"><DataType>Float64</DataType><DimensionRef ref=\"y\"/>\
-                 <InlineValues>{first} {last}</InlineValues></Array>"
-            )
-        });
-        let grid = format!(
-            "<Dimension name=\"time\" size=\"2\"/><Dimension name=\"y\" size=\"2\"/><Dimension name=\"x\" size=\"4\"/>{coordinates}\
-             <Array name=\"WBGT\"><DataType>Float32</DataType>\
-             <DimensionRef ref=\"time\"/><DimensionRef ref=\"y\"/><DimensionRef ref=\"x\"/>\
-             <Attribute name=\"GeoTransform\"><DataType>String</DataType>\
-             <Value>-1000000 500000 0 1000000 0 -1000000</Value></Attribute>{validity}\
-             <NoDataValue>-9999</NoDataValue><Scale>0.5</Scale><Offset>-7</Offset>\
-             <InlineValues>10 -1 1000 -9999 11 0 100 12 20 -1 1000 -9999 21 0 100 22</InlineValues></Array>"
-        );
-        let grid = if grouped {
-            format!("<Group name=\"forecast\"><Group name=\"day\">{grid}</Group></Group>")
-        } else {
-            grid
-        };
-        let fixture = path.with_extension("fixture.vrt");
-        std::fs::write(
-            &fixture,
-            format!(
-                "<VRTDataset><Group name=\"/\"><Attribute name=\"crs\"><DataType>String</DataType>\
-                 <Value>EPSG:3857</Value></Attribute>{grid}</Group></VRTDataset>"
-            ),
-        )?;
-        let dataset = gdal::Dataset::open_ex(
-            &fixture,
-            gdal::DatasetOptions {
-                open_flags: gdal::GdalOpenFlags::GDAL_OF_MULTIDIM_RASTER,
-                ..Default::default()
-            },
-        )?;
-        dataset
-            .create_copy(
-                &gdal::DriverManager::get_driver_by_name("netCDF")?,
-                path,
-                &gdal::raster::RasterCreationOptions::from_iter(["FORMAT=NC4"]),
-            )?
-            .close()?;
         Ok(())
     }
 
@@ -1799,12 +1343,10 @@ mod tests {
     }
 
     fn write_zero_raster_without_nodata(path: &Path) -> Result<()> {
-        let mut dataset = gdal::DriverManager::get_driver_by_name("GTiff")?.create_with_band_type::<f32, _>(path, 64, 64, 1)?;
-        dataset.set_geo_transform(&[-1_000_000.0, 31_250.0, 0.0, 1_000_000.0, 0.0, -31_250.0])?;
-        dataset.set_spatial_ref(&gdal::spatial_ref::SpatialRef::from_epsg(3857)?)?;
-        dataset.rasterband(1)?.fill(0.0, None)?;
-        dataset.flush_cache()?;
-        Ok(())
+        let mut dataset = test_support::test_dataset(3857, 1)?;
+        dataset.has_nodata = false;
+        dataset.raster.data = terrio::raster::RasterData::F32(vec![0.; 4096]);
+        test_support::save(path, &dataset)
     }
 
     #[test]
@@ -2065,8 +1607,6 @@ mod tests {
     }
 
     fn write_red_image_mbtiles(path: &Path) -> Result<()> {
-        // Build MBTiles directly: the static GDAL build need not enable its
-        // optional MBTiles driver for the SQLite tile provider to work.
         let db = sqlite::Connection::new(path, sqlite::AccessMode::Create)?;
         db.execute_sql_statements(
             "CREATE TABLE metadata (name TEXT, value TEXT);
@@ -2107,15 +1647,9 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("input.tif");
         super::test_support::write_raster(&path, 3857, 1)?;
-        let mut input = gdal::Dataset::open_ex(
-            &path,
-            gdal::DatasetOptions {
-                open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE,
-                ..Default::default()
-            },
-        )?;
-        input.set_metadata_item("data_bounds", "[-5,1,-1,5]", "")?;
-        input.close()?;
+        let mut input = test_support::test_dataset(3857, 1)?;
+        input.raster.metadata.push(("data_bounds".into(), "[-5,1,-1,5]".into()));
+        test_support::save(&path, &input)?;
         let cog_path = directory.path().join("aligned-cog.tif");
         write_aligned_cog(&path, &cog_path)?;
         let source = RasterSource::open(&cog_path)?.remove(0);
@@ -2145,218 +1679,7 @@ mod tests {
         assert_eq!(source.viewport_bounds(), source.metadata().bounds);
         Ok(())
     }
-
-    fn write_aligned_cog(path: &Path, cog_path: &Path) -> Result<()> {
-        let input = gdal::Dataset::open(path)?;
-        let options = gdal::raster::RasterCreationOptions::from_iter([
-            "TILING_SCHEME=GoogleMapsCompatible",
-            "ZOOM_LEVEL=3",
-            "BLOCKSIZE=256",
-            "OVERVIEWS=NONE",
-            "COMPRESS=DEFLATE",
-            "ADD_ALPHA=NO",
-        ]);
-        let cog = input.create_copy(&gdal::DriverManager::get_driver_by_name("COG")?, cog_path, &options)?;
-        drop(cog);
-        // The tiler's COG probe reads a full 16-KiB header. Keep this tiny,
-        // highly compressible fixture large enough to exercise that path.
-        let file = std::fs::OpenOptions::new().write(true).open(cog_path)?;
-        file.set_len(file.metadata()?.len().max(16 * 1024))?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-
-    pub fn write_netcdf_coordinate_grids(path: &Path, epsg: Option<u32>) -> Result<()> {
-        let crs = epsg.map_or_else(String::new, |code| {
-            format!("<Attribute name=\"EPSG\"><DataType>Int32</DataType><Value>{code}</Value></Attribute>")
-        });
-        let mut arrays = String::new();
-        for (name, units, values) in [
-            ("X", "m", "339699 339899 340099 340299 339699 339899 340099 340299 339699 339899 340099 340299"),
-            (
-                "Y",
-                "m",
-                "6166080 6166080 6166080 6166080 6166280 6166280 6166280 6166280 6166480 6166480 6166480 6166480",
-            ),
-            ("LAT", "Degrees", "55 55 55 55 56 56 56 56 57 57 57 57"),
-            ("LON", "Degrees", "12 13 14 15 12 13 14 15 12 13 14 15"),
-        ] {
-            arrays.push_str(&format!(
-                "<Array name=\"{name}\"><DataType>Float32</DataType><DimensionRef ref=\"/nx\"/><DimensionRef ref=\"/ny\"/>\
-                 <Attribute name=\"units\"><DataType>String</DataType><Value>{units}</Value></Attribute>\
-                 <InlineValues>{values}</InlineValues></Array>"
-            ));
-        }
-        let fixture = path.with_extension("fixture.vrt");
-        std::fs::write(
-            &fixture,
-            format!(
-                "<VRTDataset><Group name=\"/\">{crs}<Dimension name=\"nx\" size=\"3\"/><Dimension name=\"ny\" size=\"4\"/>\
-             <Dimension name=\"nt\" size=\"1\"/><Dimension name=\"nz\" size=\"2\"/>\
-             <Group name=\"Parameters\">{arrays}</Group><Group name=\"Surface\"><Array name=\"T2M\">\
-             <DataType>Float32</DataType><DimensionRef ref=\"/nt\"/><DimensionRef ref=\"/nx\"/><DimensionRef ref=\"/ny\"/>\
-             <InlineValues>10 11 12 13 14 15 16 17 18 19 20 21</InlineValues></Array></Group>\
-             <Group name=\"Atmosphere\"><Array name=\"PT\"><DataType>Float32</DataType>\
-             <DimensionRef ref=\"/nz\"/><DimensionRef ref=\"/nt\"/><DimensionRef ref=\"/nx\"/><DimensionRef ref=\"/ny\"/>\
-             <NoDataValue>-9999</NoDataValue><InlineValues>30 31 32 33 34 35 36 37 38 39 40 41 \
-             -9999 -9999 -9999 -9999 -9999 -9999 -9999 -9999 -9999 -9999 -9999 -9999</InlineValues>\
-             </Array></Group></Group></VRTDataset>"
-            ),
-        )?;
-        let dataset = gdal::Dataset::open_ex(
-            &fixture,
-            gdal::DatasetOptions {
-                open_flags: gdal::GdalOpenFlags::GDAL_OF_MULTIDIM_RASTER,
-                ..Default::default()
-            },
-        )?;
-        dataset
-            .create_copy(
-                &gdal::DriverManager::get_driver_by_name("netCDF")?,
-                path,
-                &gdal::raster::RasterCreationOptions::from_iter(["FORMAT=NC4"]),
-            )?
-            .close()?;
-        Ok(())
-    }
-
-    pub fn write_netcdf(path: &Path, time_dimension: bool, metadata_only_transform: bool) -> Result<()> {
-        let mut dataset = gdal::DriverManager::get_driver_by_name("MEM")?.create_with_band_type::<f32, _>("", 64, 64, 2)?;
-        configure_netcdf_fixture(&mut dataset, time_dimension, metadata_only_transform)?;
-        for band_nr in 1..=2 {
-            write_netcdf_band(&dataset, band_nr, time_dimension, metadata_only_transform)?;
-        }
-        dataset
-            .create_copy(
-                &gdal::DriverManager::get_driver_by_name("netCDF")?,
-                path,
-                &gdal::raster::RasterCreationOptions::from_iter(["FORMAT=NC", "WRITE_BOTTOMUP=NO", "WRITE_LONLAT=YES"]),
-            )?
-            .close()?;
-        Ok(())
-    }
-
-    fn configure_netcdf_fixture(dataset: &mut gdal::Dataset, time_dimension: bool, metadata_only_transform: bool) -> Result<()> {
-        if metadata_only_transform {
-            dataset.set_metadata_item("NC_GLOBAL#crs", "EPSG:3857", "")?;
-        } else {
-            dataset.set_geo_transform(&[-1_000_000.0, 31_250.0, 0.0, 1_000_000.0, 0.0, -31_250.0])?;
-            dataset.set_spatial_ref(&gdal::spatial_ref::SpatialRef::from_epsg(3857)?)?;
-        }
-        if time_dimension {
-            for (name, value) in [
-                ("NETCDF_DIM_EXTRA", "{time}"),
-                ("NETCDF_DIM_time_DEF", "{2,6}"),
-                ("NETCDF_DIM_time_VALUES", "{0,1}"),
-                ("time#units", "hours since 2024-06-20 00:00:00"),
-            ] {
-                dataset.set_metadata_item(name, value, "")?;
-            }
-        }
-        Ok(())
-    }
-
-    fn write_netcdf_band(dataset: &gdal::Dataset, band_nr: usize, time_dimension: bool, metadata_only_transform: bool) -> Result<()> {
-        let mut band = dataset.rasterband(band_nr)?;
-        band.set_no_data_value(Some(-9999.0))?;
-        if time_dimension {
-            band.set_metadata_item("NETCDF_VARNAME", "WBGT", "")?;
-            band.set_metadata_item("NETCDF_DIM_time", &(band_nr - 1).to_string(), "")?;
-        }
-        if metadata_only_transform {
-            band.set_metadata_item("GeoTransform", "-1000000 31250 0 1000000 0 -31250", "")?;
-        }
-        let values = (0..4096).map(|index| band_nr as f32 * 10.0 + if index / 64 < 32 { 0.0 } else { 1.0 }).collect();
-        band.write((0, 0), (64, 64), &mut gdal::raster::Buffer::new((64, 64), values))?;
-        Ok(())
-    }
-
-    pub fn write_byte_raster(path: &Path) -> Result<()> {
-        let mut dataset = gdal::DriverManager::get_driver_by_name("GTiff")?.create_with_band_type::<u8, _>(path, 256, 256, 1)?;
-        let extent = 20_037_508.342_789_244;
-        dataset.set_geo_transform(&[-extent, extent / 128.0, 0.0, extent, 0.0, -extent / 128.0])?;
-        dataset.set_spatial_ref(&gdal::spatial_ref::SpatialRef::from_epsg(3857)?)?;
-        let mut band = dataset.rasterband(1)?;
-        band.set_no_data_value(Some(255.0))?;
-        let values = (0..256 * 256).map(|ix| (ix % 256) as u8).collect();
-        band.write((0, 0), (256, 256), &mut gdal::raster::Buffer::new((256, 256), values))?;
-        dataset.flush_cache()?;
-        Ok(())
-    }
-
-    pub fn write_raster(path: &Path, epsg: u32, bands: usize) -> Result<()> {
-        let mut dataset = create_test_raster("GTiff", path, epsg, bands)?;
-        dataset.flush_cache()?;
-        Ok(())
-    }
-
-    pub fn cog_fixture(bands: usize) -> Result<(tempfile::TempDir, Vec<Arc<RasterSource>>)> {
-        let directory = tempfile::tempdir()?;
-        let input_path = directory.path().join("input.tif");
-        write_raster(&input_path, 3857, bands)?;
-        let path = directory.path().join("playback.tif");
-        write_test_cog(&input_path, &path)?;
-        let sources = RasterSource::open(&path)?;
-        ensure!(sources.len() == bands, "COG fixture did not preserve band count");
-        Ok((directory, sources))
-    }
-
-    fn write_test_cog(input_path: &Path, path: &Path) -> Result<()> {
-        let input = gdal::Dataset::open(input_path)?;
-        let options = gdal::raster::RasterCreationOptions::from_iter([
-            "TILING_SCHEME=GoogleMapsCompatible",
-            "ZOOM_LEVEL=3",
-            "BLOCKSIZE=256",
-            "OVERVIEWS=NONE",
-            "COMPRESS=DEFLATE",
-            "INTERLEAVE=BAND",
-            "ADD_ALPHA=NO",
-        ]);
-        input.create_copy(&gdal::DriverManager::get_driver_by_name("COG")?, path, &options)?.close()?;
-        // The native COG probe reads a complete 16-KiB header even for tiny fixtures.
-        let file = std::fs::OpenOptions::new().write(true).open(path)?;
-        file.set_len(file.metadata()?.len().max(16 * 1024))?;
-        let metadata = geo::geotiff::GeoTiffMetadata::from_file(path)?;
-        geo::cog::WebTilesReader::new(metadata).context("COG fixture is not readable by the native tile reader")?;
-        Ok(())
-    }
-
-    fn create_test_raster(driver: &str, path: &Path, epsg: u32, bands: usize) -> Result<gdal::Dataset> {
-        let mut dataset = gdal::DriverManager::get_driver_by_name(driver)?.create_with_band_type::<f32, _>(path, 64, 64, bands)?;
-        let extent = if matches!(epsg, 0 | 4326) { 10.0 } else { 1_000_000.0 };
-        dataset.set_geo_transform(&[-extent, extent / 32.0, 0.0, extent, 0.0, -extent / 32.0])?;
-        if epsg != 0 {
-            dataset.set_spatial_ref(&gdal::spatial_ref::SpatialRef::from_epsg(epsg)?)?;
-        }
-        for band_nr in 1..=bands {
-            write_raster_band(&dataset, band_nr)?;
-        }
-        Ok(dataset)
-    }
-
-    fn write_raster_band(dataset: &gdal::Dataset, band_nr: usize) -> Result<()> {
-        let mut band = dataset.rasterband(band_nr)?;
-        band.set_no_data_value(Some(-9999.0))?;
-        let values = (0..4096)
-            .map(|ix| if ix % 64 < 8 { -9999.0 } else { (ix % 64 + ix / 64 + band_nr * 10) as f32 })
-            .collect();
-        band.write((0, 0), (64, 64), &mut gdal::raster::Buffer::new((64, 64), values))?;
-        Ok(())
-    }
-
-    /// Writes `write_raster` data as one NetCDF variable per band. Its bands
-    /// span several grid paths, so the panel keeps per-band static rendering
-    /// instead of offering playback.
-    pub fn write_multivariable_netcdf(path: &Path, epsg: u32, bands: usize) -> Result<()> {
-        let dataset = create_test_raster("MEM", Path::new(""), epsg, bands)?;
-        let options = gdal::raster::RasterCreationOptions::from_iter(["FORMAT=NC", "WRITE_BOTTOMUP=NO"]);
-        dataset
-            .create_copy(&gdal::DriverManager::get_driver_by_name("netCDF")?, path, &options)?
-            .close()?;
-        Ok(())
-    }
-}
+pub(crate) mod test_support;

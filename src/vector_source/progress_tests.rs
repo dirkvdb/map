@@ -1,40 +1,25 @@
 use super::*;
 
-use gdal::spatial_ref::SpatialRef;
-use gdal::vector::{Feature, FieldDefn, Geometry, LayerOptions, OGRFieldType};
+use terrio::{FieldDef, FieldType, FieldValue, Geometry, GeometryType};
 
 fn write_projected_gpkg(path: &Path, names: &[&str]) -> Result<()> {
-    let mut dataset = gdal::DriverManager::get_driver_by_name("GPKG")?.create_vector_only(path)?;
-    let srs = SpatialRef::from_epsg(3857)?;
-    for name in names {
-        let layer = dataset.create_layer(LayerOptions {
-            name,
-            srs: Some(&srs),
-            ..Default::default()
-        })?;
-        add_progress_fields(&layer)?;
-        write_progress_features(&layer)?;
+    let mut layers = Vec::new();
+    for &name in names {
+        let mut layer = Layer::new(name).with_epsg(3857).with_geom_type(GeometryType::Point);
+        layer.add_field(FieldDef::new("ratio", FieldType::Float));
+        layer.add_field(FieldDef::new("code", FieldType::Text));
+        for index in 0..128 {
+            layer.add_feature(
+                Some(Geometry::point(445277.96317309426, 6621293.722740169)),
+                &[
+                    ("ratio", FieldValue::Float(f64::from(index) + 0.125)),
+                    ("code", FieldValue::Text("00123".into())),
+                ],
+            )?;
+        }
+        layers.push(layer);
     }
-    dataset.close()?;
-    Ok(())
-}
-
-fn add_progress_fields(layer: &gdal::vector::Layer<'_>) -> Result<()> {
-    FieldDefn::new("ratio", OGRFieldType::OFTReal)?.add_to_layer(layer)?;
-    FieldDefn::new("code", OGRFieldType::OFTString)?.add_to_layer(layer)?;
-    Ok(())
-}
-
-fn write_progress_features(layer: &gdal::vector::Layer<'_>) -> Result<()> {
-    // Intentionally much smaller than a single default GDAL Arrow batch.
-    for index in 0..128 {
-        let mut feature = Feature::new(layer.defn())?;
-        feature.set_geometry(Geometry::from_wkt("POINT (445277.96317309426 6621293.722740169)")?)?;
-        feature.set_field_double(0, index as f64 + 0.125)?;
-        feature.set_field_string(1, "00123")?;
-        feature.create(layer)?;
-    }
-    Ok(())
+    write_layers(path, &layers)
 }
 
 #[test]
@@ -42,9 +27,6 @@ fn progress_reports_real_conversion_and_stays_monotonic_across_layers() -> Resul
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("projected.gpkg");
     write_projected_gpkg(&path, &["first", "second"])?;
-    // Legacy progress deliberately honors caller configuration. Request the
-    // per-feature path explicitly instead of assuming Arrow emits small batches.
-    let _arrow_api = ScopedArrowApi::set(Some(c"NO"));
     let mut samples = Vec::new();
     let sources = VectorSource::open_with_progress(&path, &mut |fraction| samples.push(fraction))?.context("Expected vector layers")?;
     assert!(samples.iter().all(|fraction| fraction.is_finite() && (0.0..=1.0).contains(fraction)));
@@ -70,16 +52,12 @@ fn progress_reports_real_conversion_and_stays_monotonic_across_layers() -> Resul
 }
 
 #[test]
-fn load_progress_reports_intermediate_conversion_for_a_single_arrow_sized_layer() -> Result<()> {
+fn load_progress_reports_intermediate_conversion_for_a_single_small_layer() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("single-batch.gpkg");
     write_projected_gpkg(&path, &["points"])?;
-    let _arrow_api = ScopedArrowApi::set(Some(c"YES"));
     let mut events = Vec::new();
     VectorSource::open_with_load_progress(&path, &mut |event| {
-        if matches!(event, VectorLoadProgress::Converting(fraction) if fraction > 0.0) || event == VectorLoadProgress::Preparing {
-            assert_eq!(ScopedArrowApi::current().as_deref(), Some(c"NO"));
-        }
         events.push(event);
     })?
     .context("Expected vector layer")?;
@@ -96,7 +74,6 @@ fn load_progress_reports_intermediate_conversion_for_a_single_arrow_sized_layer(
         &[VectorLoadProgress::Converting(1.0), VectorLoadProgress::Preparing]
     );
     assert_eq!(events.iter().filter(|event| **event == VectorLoadProgress::Preparing).count(), 1);
-    assert_eq!(ScopedArrowApi::current().as_deref(), Some(c"YES"));
     Ok(())
 }
 
@@ -138,36 +115,14 @@ fn load_progress_prepares_each_layer_before_resuming_aggregate_conversion() -> R
 }
 
 #[test]
-fn preparing_is_reported_before_geojson_is_closed_and_finalized() -> Result<()> {
+fn preparing_precedes_final_coordinate_validation() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("preparation.gpkg");
-    write_projected_gpkg(&path, &["points"])?;
-    let dataset = gdalio::dataset::open_read_only(&path)?;
-    let output = conversion_path();
-    let mut complete_at_preparing = None;
-    let (geojson, _) = translate_layer(
-        &dataset,
-        "points",
-        &output,
-        false,
-        false,
-        Some(ConversionProgress {
-            callback: &mut |event| {
-                if event == VectorLoadProgress::Preparing {
-                    complete_at_preparing = Some(gdal::vsi::call_on_mem_file_bytes(&output, |bytes| {
-                        serde_json::from_slice::<Value>(bytes).is_ok()
-                    }));
-                }
-            },
-            per_feature: true,
-        }),
-    )?;
-    assert!(
-        !complete_at_preparing.context("Missing preparation event")??,
-        "Output was already finalized at Preparing"
-    );
-    assert_eq!(serde_json::from_str::<Value>(&geojson)?["features"].as_array().unwrap().len(), 128);
-    assert!(gdal::vsi::call_on_mem_file_bytes(&output, |_| ()).is_err(), "Output buffer was not released");
+    let path = directory.path().join("bad.csv");
+    std::fs::write(&path, "lon,lat\n4,91\n")?;
+    let mut events = Vec::new();
+    let error = VectorSource::open_with_load_progress(&path, &mut |event| events.push(event)).unwrap_err();
+    assert!(error.to_string().contains("coordinates"));
+    assert_eq!(events.last(), Some(&VectorLoadProgress::Preparing));
     Ok(())
 }
 
@@ -176,7 +131,6 @@ fn load_progress_preserves_normal_output_properties_and_reprojected_crs() -> Res
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("properties.gpkg");
     write_projected_gpkg(&path, &["points"])?;
-    let _arrow_api = ScopedArrowApi::set(Some(c"YES"));
     let normal = VectorSource::open(&path)?.context("Expected normal vector source")?;
     let phased = VectorSource::open_with_load_progress(&path, &mut |_| {})?.context("Expected phased vector source")?;
     assert_eq!(normal.len(), phased.len());
@@ -198,60 +152,51 @@ fn load_progress_preserves_normal_output_properties_and_reprojected_crs() -> Res
 }
 
 #[test]
-fn load_progress_restores_absent_empty_and_existing_thread_local_values() -> Result<()> {
+fn nested_loads_keep_callbacks_independent() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("restore.gpkg");
+    let path = directory.path().join("nested.gpkg");
     write_projected_gpkg(&path, &["points"])?;
-    for previous in [None, Some(c""), Some(c"YES"), Some(c"NO"), Some(c"caller-value")] {
-        let _restore = ScopedArrowApi::set(previous);
-        assert_eq!(ScopedArrowApi::current().as_deref(), previous);
-        VectorSource::open_with_load_progress(&path, &mut |_| {})?.context("Expected vector source")?;
-        assert_eq!(ScopedArrowApi::current().as_deref(), previous);
-    }
+    let mut outer = Vec::new();
+    let mut inner = Vec::new();
+    VectorSource::open_with_load_progress(&path, &mut |event| {
+        outer.push(event);
+        if outer.len() == 2 {
+            VectorSource::open_with_load_progress(&path, &mut |e| inner.push(e)).unwrap().unwrap();
+        }
+    })?
+    .context("Expected layer")?;
+    assert_eq!(outer, inner);
+    assert_eq!(outer.last(), Some(&VectorLoadProgress::Preparing));
     Ok(())
 }
 
 #[test]
-fn conversion_failure_restores_thread_local_values() -> Result<()> {
-    let dataset = gdalio::dataset::create_in_memory()?;
-    for previous in [None, Some(c""), Some(c"YES")] {
-        let _restore = ScopedArrowApi::set(previous);
-        let output = conversion_path();
-        assert!(
-            translate_layer(
-                &dataset,
-                "missing-layer",
-                &output,
-                false,
-                false,
-                Some(ConversionProgress {
-                    callback: &mut |_| {},
-                    per_feature: true,
-                }),
-            )
-            .is_err()
-        );
-        assert_eq!(ScopedArrowApi::current().as_deref(), previous);
-        assert!(gdal::vsi::call_on_mem_file_bytes(&output, |_| ()).is_err());
-    }
+fn conversion_failure_does_not_affect_a_subsequent_load() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("points.csv");
+    std::fs::write(&path, "lon,lat\ninvalid,51\n")?;
+    assert!(VectorSource::open_with_load_progress(&path, &mut |_| {}).is_err());
+    std::fs::write(&path, "lon,lat\n4,51\n")?;
+    let mut events = Vec::new();
+    VectorSource::open_with_load_progress(&path, &mut |event| events.push(event))?.context("Expected layer")?;
+    assert_eq!(events.first(), Some(&VectorLoadProgress::Converting(0.0)));
+    assert_eq!(events.last(), Some(&VectorLoadProgress::Preparing));
     Ok(())
 }
 
 #[test]
-fn callback_panics_restore_thread_local_values_without_unwinding_through_gdal() -> Result<()> {
+fn callback_panics_become_errors_and_leave_the_next_load_unaffected() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("callback-panic.gpkg");
     write_projected_gpkg(&path, &["points"])?;
-    for previous in [None, Some(c""), Some(c"YES")] {
-        let _restore = ScopedArrowApi::set(previous);
-        for panic_on_preparing in [false, true] {
-            assert_callback_panic(&path, panic_on_preparing, previous);
-        }
+    for panic_on_preparing in [false, true] {
+        assert_callback_panic(&path, panic_on_preparing);
+        VectorSource::open(&path)?.context("Expected layer after callback panic")?;
     }
     Ok(())
 }
 
-fn assert_callback_panic(path: &Path, panic_on_preparing: bool, previous: Option<&CStr>) {
+fn assert_callback_panic(path: &Path, panic_on_preparing: bool) {
     let mut panics = 0;
     let error = VectorSource::open_with_load_progress(path, &mut |event| {
         let should_panic = match event {
@@ -263,42 +208,24 @@ fn assert_callback_panic(path: &Path, panic_on_preparing: bool, previous: Option
             panic!("Callback panic during {event:?}");
         }
     })
-    .expect_err("GDAL callback panics must become errors");
+    .expect_err("Progress callback panics must become errors");
     assert!(format!("{error:#}").contains("progress callback panicked"));
     assert_eq!(panics, 1);
-    assert_eq!(ScopedArrowApi::current().as_deref(), previous);
 }
 
 #[test]
-fn arrow_override_restores_thread_local_values_on_rust_unwind() {
-    for previous in [None, Some(c""), Some(c"YES")] {
-        let _restore = ScopedArrowApi::set(previous);
-        let result = std::panic::catch_unwind(|| {
-            let _conversion = ScopedArrowApi::set(Some(c"NO"));
-            assert_eq!(ScopedArrowApi::current().as_deref(), Some(c"NO"));
-            panic!("Rust unwind while the override is active");
-        });
-        assert!(result.is_err());
-        assert_eq!(ScopedArrowApi::current().as_deref(), previous);
-    }
-}
-
-#[test]
-fn legacy_progress_keeps_the_callers_arrow_configuration() -> Result<()> {
+fn legacy_progress_only_reports_conversion_on_the_calling_thread() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("legacy-arrow.gpkg");
+    let path = directory.path().join("legacy.gpkg");
     write_projected_gpkg(&path, &["points"])?;
-    for previous in [None, Some(c""), Some(c"YES"), Some(c"NO")] {
-        let _restore = ScopedArrowApi::set(previous);
-        let mut samples = Vec::new();
-        VectorSource::open_with_progress(&path, &mut |fraction| {
-            assert_eq!(ScopedArrowApi::current().as_deref(), previous);
-            samples.push(fraction);
-        })?
-        .context("Expected vector source")?;
-        assert_eq!(samples.last(), Some(&1.0));
-        assert_eq!(ScopedArrowApi::current().as_deref(), previous);
-    }
+    let caller = std::thread::current().id();
+    let mut samples = Vec::new();
+    VectorSource::open_with_progress(&path, &mut |fraction| {
+        assert_eq!(std::thread::current().id(), caller);
+        samples.push(fraction);
+    })?
+    .context("Expected layer")?;
+    assert_eq!(samples.last(), Some(&1.0));
     Ok(())
 }
 

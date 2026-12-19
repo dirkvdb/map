@@ -1,7 +1,5 @@
 use super::*;
 
-use gdal::vector::{Geometry, LayerOptions, OGRwkbGeometryType, geometry_type_set_modifier};
-
 fn features(geometries: &[Value]) -> Vec<Value> {
     geometries
         .iter()
@@ -110,55 +108,37 @@ fn open_retains_materialized_geometry_classification() -> Result<()> {
 }
 
 #[test]
-fn tiled_schema_points_or_lines_only_flattens_z_m_and_rejects_unknown_or_nonpoints_without_features() -> Result<()> {
+fn tiled_schema_points_or_lines_only_flattens_z_m_and_rejects_unknown_or_nonpoints_without_features() {
     for (base, expected) in [
-        (OGRwkbGeometryType::wkbPoint, true),
-        (OGRwkbGeometryType::wkbMultiPoint, true),
-        (OGRwkbGeometryType::wkbUnknown, false),
-        (OGRwkbGeometryType::wkbNone, false),
-        (OGRwkbGeometryType::wkbLineString, true),
-        (OGRwkbGeometryType::wkbMultiLineString, true),
-        (OGRwkbGeometryType::wkbPolygon, false),
-        (OGRwkbGeometryType::wkbMultiPolygon, false),
-        (OGRwkbGeometryType::wkbGeometryCollection, false),
+        ("Point", true),
+        ("MultiPoint", true),
+        ("Unknown", false),
+        ("None", false),
+        ("LineString", true),
+        ("MultiLineString", true),
+        ("Polygon", false),
+        ("MultiPolygon", false),
+        ("GeometryCollection", false),
     ] {
-        for (z, m) in [(false, false), (true, false), (false, true), (true, true)] {
-            let ty = geometry_type_set_modifier(base, z, m);
-            let mut dataset = gdal::DriverManager::get_driver_by_name("Memory")?.create_vector_only("")?;
-            let layer = dataset.create_layer(LayerOptions { ty, ..Default::default() })?;
-            assert_eq!(schema_points_or_lines_only(layer.defn()), expected, "geometry type={ty}, Z={z}, M={m}");
+        for suffix in ["", " Z", " M", " ZM"] {
+            let ty = format!("{base}{suffix}");
+            assert_eq!(schema_points_or_lines_only(Some(&ty)), expected, "geometry type={ty}");
         }
     }
-    Ok(())
 }
 
 #[test]
-fn tiled_schema_points_or_lines_only_accepts_legacy_25d_point_types() -> Result<()> {
-    for ty in [
-        OGRwkbGeometryType::wkbPoint25D,
-        OGRwkbGeometryType::wkbMultiPoint25D,
-        OGRwkbGeometryType::wkbLineString25D,
-        OGRwkbGeometryType::wkbMultiLineString25D,
-    ] {
-        let mut dataset = gdal::DriverManager::get_driver_by_name("Memory")?.create_vector_only("")?;
-        let layer = dataset.create_layer(LayerOptions { ty, ..Default::default() })?;
-        assert!(schema_points_or_lines_only(layer.defn()), "geometry type={ty}");
+fn tiled_schema_points_or_lines_only_accepts_legacy_25d_point_types() {
+    for ty in ["Point25D", "MultiPoint25D", "LineString25D", "MultiLineString25D"] {
+        assert!(schema_points_or_lines_only(Some(ty)), "geometry type={ty}");
     }
-    Ok(())
 }
 
 #[test]
-fn tiled_schema_points_or_lines_only_keeps_unknown_false_for_point_and_mixed_contents() -> Result<()> {
-    let mut dataset = gdal::DriverManager::get_driver_by_name("Memory")?.create_vector_only("")?;
-    let mut layer = dataset.create_layer(LayerOptions {
-        ty: OGRwkbGeometryType::wkbUnknown,
-        ..Default::default()
-    })?;
-    layer.create_feature(Geometry::from_wkt("POINT (4 51)")?)?;
-    assert!(!schema_points_or_lines_only(layer.defn()));
-    layer.create_feature(Geometry::from_wkt("LINESTRING (4 51, 5 52)")?)?;
-    assert!(!schema_points_or_lines_only(layer.defn()));
-    Ok(())
+fn tiled_schema_points_or_lines_only_keeps_unknown_false_for_point_and_mixed_contents() {
+    assert!(!schema_points_or_lines_only(None));
+    assert!(!schema_points_or_lines_only(Some("Mixed")));
+    assert!(!schema_points_or_lines_only(Some("Point,LineString")));
 }
 
 #[test]

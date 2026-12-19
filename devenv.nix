@@ -16,16 +16,9 @@ let
       -L${lib.getLib pkgs.llvmPackages.libcxx}/lib \
       -Wl,-rpath,${lib.getLib pkgs.llvmPackages.libcxx}/lib
   '';
-  packageLibraries = lib.closePropagation [ pkgs.pkg-mod-gdal ];
 in
 {
   cachix.pull = [ "geo-overlay" ];
-
-  overlays = [
-    (inputs.pkgs-mod.lib.mkOverlay {
-      static = true;
-    })
-  ];
 
   languages.rust = {
     enable = true;
@@ -52,10 +45,6 @@ in
 
       python3
       uv
-      pkg-mod-gdal
-      # proj-sys builds a newer bundled PROJ when pkg-config's PROJ is too old.
-      cmake
-      (lib.getBin sqlite)
     ]
     ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
       fontconfig
@@ -75,13 +64,6 @@ in
   // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
     # cc-rs uses macosx where Nix expects darwin for the same native target.
     NIX_CC_WRAPPER_SUPPRESS_TARGET_WARNING = "1";
-    MAP_PACKAGE_PKG_CONFIG_PATH = lib.makeSearchPathOutput "dev" "lib/pkgconfig" packageLibraries;
-    MAP_PACKAGE_GDAL_HOME = "${pkgs.pkg-mod-gdal}";
-    # getLib otherwise preserves an explicitly selected -dev output. Reselect
-    # lib (or out for packages without a lib output) for propagated dependencies.
-    MAP_PACKAGE_LIBRARY_PATH = lib.makeLibraryPath (
-      map (package: package // { outputSpecified = false; }) packageLibraries
-    );
   }
   // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
     MAP_PACKAGE_HOST_LINKER = "${linuxHostLinker}";
@@ -128,7 +110,7 @@ in
   enterShell =
     lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
       # mln-rs-style links Apple's libicucore, which the Nix macOS SDK lacks.
-      # Keep the Nix compiler and geospatial libraries, but add Apple's link SDK.
+      # Keep the Nix compiler, but add Apple's link SDK.
       if [ ! -e "$SDKROOT/usr/lib/libicucore.tbd" ] &&
         map_link_sdk=$(env -u DEVELOPER_DIR -u SDKROOT /usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null) &&
         [ -f "$map_link_sdk/usr/lib/libicucore.tbd" ]; then

@@ -21,7 +21,6 @@ run args='':
 set shell := ["pwsh", "-NoLogo", "-NoProfile", "-Command"]
 
 
-# Use devenv's static geospatial libraries.
 [macos]
 dmg:
     devenv shell -- python3 scripts/package_macos.py

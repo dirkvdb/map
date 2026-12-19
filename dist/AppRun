@@ -18,7 +18,7 @@ if [ -z "${CURL_CA_BUNDLE:-${SSL_CERT_FILE:-}}" ]; then
         fi
     done
 fi
-# libcurl uses OpenSSL's defaults; retain CURL_CA_BUNDLE compatibility for GDAL.
+# Honor an explicit CURL_CA_BUNDLE for compatibility.
 export SSL_CERT_FILE="${CURL_CA_BUNDLE:-${SSL_CERT_FILE:-$appdir/usr/share/map/certs/ca-bundle.crt}}"
 
 exec "$appdir/usr/bin/map" "$@"

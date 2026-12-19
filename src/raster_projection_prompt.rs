@@ -11,6 +11,7 @@ use gpui_kit::{
     App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
     Subscription, TestSupportExt, WeakEntity, Window, div,
 };
+use terrio::crs::{CrsKind, lookup_crs};
 
 use super::RasterPanel;
 
@@ -152,11 +153,11 @@ fn parse_epsg(value: &str) -> Result<u32, &'static str> {
         .ok()
         .filter(|&code| code > 0)
         .ok_or("Enter a positive EPSG code, such as 4326.")?;
-    let reference = gdal::spatial_ref::SpatialRef::from_epsg(code).map_err(|_| "Unknown EPSG code. Check the code and try again.")?;
-    if !reference.is_geographic() && !reference.is_projected() {
-        return Err("Use a geographic or projected EPSG code.");
+    let reference = lookup_crs("EPSG", code).ok_or("Unknown EPSG code. Check the code and try again.")?;
+    match reference.kind {
+        CrsKind::Geographic2D | CrsKind::Geographic3D | CrsKind::Projected => Ok(code),
+        _ => Err("Use a geographic or projected EPSG code."),
     }
-    Ok(code)
 }
 
 #[cfg(test)]

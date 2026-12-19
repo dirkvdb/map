@@ -1,6 +1,6 @@
 # Map
 
-A GPUI desktop geospatial viewer with a vector basemap rendered by `mln-rs` (MapLibre in Rust).
+A GPUI desktop geospatial viewer with a vector basemap rendered by `mln-rs` (MapLibre in Rust). Map uses [Terrio](https://github.com/opengeos/terrio) for raster and vector data rather than GDAL.
 
 - Open raster or vector files as command-line arguments, with the file picker, or by dropping them onto the map; press `?` for keyboard shortcuts.
 - Command-line arguments can also be directories, mixed with files. Each directory adds its supported raster and vector files in filename order as selectable source datasets. Subdirectories, unsupported files, and sidecars are skipped; directory scanning is non-recursive.
@@ -22,7 +22,7 @@ cargo run --locked --release --bin map -- path/to/data.tif
 cargo run --locked --release --bin map -- diff after.tif before.tif
 ```
 
-The development shell includes the host `sqlite3` executable needed if `proj-sys` builds its bundled PROJ 9.9. Use the checked-in lockfile and upgrade `gpui-kit`, `gpui-fps`, and the GPUI Fast fork together: the releases share exact GPUI Pre support-crate versions.
+Use the checked-in lockfile and upgrade `gpui-kit`, `gpui-fps`, and the GPUI Fast fork together: the releases share exact GPUI Pre support-crate versions.
 
 Palette and range edits reuse cached raw GPU tiles without regenerating PNGs. Tile boundary debugging is available for numeric raster tiles only.
 

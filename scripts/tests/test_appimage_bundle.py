@@ -39,7 +39,7 @@ def elf_info(**updates):
 
 class AppRunTests(unittest.TestCase):
     KEYS = ("APPDIR", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "LD_LIBRARY_PATH", "PATH",
-            "XDG_DATA_DIRS", "XKB_CONFIG_ROOT", "XLOCALEDIR", "GDAL_DATA", "GDAL_DRIVER_PATH")
+            "XDG_DATA_DIRS", "XKB_CONFIG_ROOT", "XLOCALEDIR")
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="map appimage tests ")
@@ -84,8 +84,7 @@ class AppRunTests(unittest.TestCase):
                             ("XLOCALEDIR", "usr/share/X11/locale")):
             self.assertEqual(values[key], str(self.appdir / suffix))
         self.assertEqual(values["PATH"], os.environ.get("PATH", os.defpath))
-        for key in ("APPDIR", "CURL_CA_BUNDLE", "LD_LIBRARY_PATH", "XDG_DATA_DIRS",
-                    "GDAL_DATA", "GDAL_DRIVER_PATH"):
+        for key in ("APPDIR", "CURL_CA_BUNDLE", "LD_LIBRARY_PATH", "XDG_DATA_DIRS"):
             with self.subTest(key=key):
                 self.assertEqual(values[key], "")
 
@@ -124,8 +123,7 @@ class AppRunTests(unittest.TestCase):
 
     def test_leaves_unrelated_environment_unchanged(self):
         overrides = {"APPDIR": "/caller/appdir", "LD_LIBRARY_PATH": "/extra libs",
-                     "XDG_DATA_DIRS": "/custom data", "GDAL_DATA": "/caller/gdal-data",
-                     "GDAL_DRIVER_PATH": "/caller/plugins"}
+                     "XDG_DATA_DIRS": "/custom data"}
         values = self.launch(overrides)
         for key, value in overrides.items():
             with self.subTest(key=key):
@@ -390,7 +388,6 @@ class PackagingTests(unittest.TestCase):
         for destination in ("usr/share/X11/xkb/data", "usr/share/X11/locale/data",
                             "usr/share/map/certs/ca-bundle.crt"):
             self.assertTrue((appdir / destination).is_file())
-        self.assertFalse((appdir / "usr/share/gdal").exists())
         collector, collector_env, timeout = next(call for call in calls if call[0][0] == tools["linuxdeploy"])
         self.assertEqual(collector_env["LD_LIBRARY_PATH"],
                          "/portable target/lib:/portable/lib:/native/lib")

@@ -1,6 +1,5 @@
 //! Headless UI integration tests for the panel -> view -> playback feedback seam.
 
-use gdal::Metadata as _;
 use gpui_kit::component::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, InputEvent, TestAppContext, point, px, size};
@@ -99,32 +98,8 @@ impl Harness {
 }
 
 fn write_cog(directory: &std::path::Path, ix: usize) -> PathBuf {
-    let input = directory.join(format!("input-{ix}.tif"));
     let output = directory.join(format!("playback-{ix}.tif"));
-    crate::raster_source::test_support::write_raster(&input, 3857, 5).unwrap();
-    let dataset = gdal::Dataset::open(input).unwrap();
-    for band in 1..=5 {
-        let mut raster_band = dataset.rasterband(band).unwrap();
-        raster_band.set_description(&format!("Frame {band}")).unwrap();
-        raster_band.set_scale(band as f64 * 0.5).unwrap();
-        raster_band.set_offset(band as f64 * -3.0).unwrap();
-    }
-    let options = gdal::raster::RasterCreationOptions::from_iter([
-        "TILING_SCHEME=GoogleMapsCompatible",
-        "ZOOM_LEVEL=3",
-        "BLOCKSIZE=256",
-        "OVERVIEWS=NONE",
-        "COMPRESS=DEFLATE",
-        "INTERLEAVE=BAND",
-        "ADD_ALPHA=NO",
-    ]);
-    dataset
-        .create_copy(&gdal::DriverManager::get_driver_by_name("COG").unwrap(), &output, &options)
-        .unwrap()
-        .close()
-        .unwrap();
-    let file = std::fs::OpenOptions::new().write(true).open(&output).unwrap();
-    file.set_len(file.metadata().unwrap().len().max(16 * 1024)).unwrap();
+    crate::raster_fixture::write_playback(&output, 5, |band| Some((band as f64 * 0.5, band as f64 * -3.0))).unwrap();
     assert!(RasterSource::open(&output).unwrap()[0].metadata().source_format == tiler::LayerSourceType::CloudOptimizedGeoTiff);
     output
 }
@@ -553,7 +528,13 @@ fn hover_uses_shared_unscaling_and_the_accepted_band_without_restyling_sources(c
 fn hover_value(harness: &Harness, cx: &mut TestAppContext) -> f64 {
     cx.update_window(harness.window, |_, window, cx| {
         window.render_frame(cx);
-        window.find("pixel-info").label().unwrap().split_whitespace().nth(4).unwrap().parse().unwrap()
+        let pixel_info = window.find("pixel-info");
+        let label = pixel_info.label().unwrap();
+        label
+            .split_whitespace()
+            .nth(4)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("Expected a numeric hover value, got {label:?}"))
     })
     .unwrap()
 }

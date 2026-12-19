@@ -56,21 +56,8 @@ impl Fixture {
 }
 
 fn write_fixture(path: &Path, bounds: [f64; 4], band_count: usize) -> Result<()> {
-    crate::raster_source::test_support::write_raster(path, 4326, band_count)?;
-    let mut dataset = gdal::Dataset::open_ex(
-        path,
-        gdal::DatasetOptions {
-            open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE,
-            ..Default::default()
-        },
-    )?;
-    let [west, south, east, north] = bounds;
-    dataset.set_geo_transform(&[west, (east - west) / 64.0, 0.0, north, 0.0, (south - north) / 64.0])?;
-    for band in 1..=band_count {
-        dataset.rasterband(band)?.fill(128.0 + 96.0 * (band - 1) as f64, None)?;
-    }
-    dataset.close()?;
-    Ok(())
+    let dataset = crate::raster_fixture::square(64, band_count, 4326, bounds, true, |band, _, _| 128.0 + 96.0 * (band - 1) as f32)?;
+    crate::raster_fixture::write(path, &dataset)
 }
 
 fn request(longitude: f64, latitude: f64, zoom: f64, pitch: f64, bearing: f64) -> MapRequest {

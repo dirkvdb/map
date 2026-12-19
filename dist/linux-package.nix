@@ -21,28 +21,18 @@ let
     .${arch};
   ui = import ./linux-ui.nix { inherit inputs pkgs lib; };
   targetPkgs = ui.uiPkgs;
-  geoLibraries = lib.closePropagation [ targetPkgs.pkg-mod-gdal ];
   # Zig outputs use SONAMEs without Nix RUNPATHs, so these dependencies are not
   # automatically retained by the Nix reference closure.
-  uiLibraries =
+  libraries =
     builtins.attrValues ui.libraries
     ++ (with targetPkgs; [
       libffi
       libxau
       libxdmcp
     ]);
-  libraries = geoLibraries ++ uiLibraries;
   libraryPath = lib.makeLibraryPath (
     map (package: package // { outputSpecified = false; }) libraries
   );
-  # GDAL's flattened curl flags omit Brotli's search directory, so retain
-  # curl's own static dependency metadata.
-  packagePkgConfig = pkgs.runCommand "map-release-pkgconfig" { } ''
-    mkdir -p "$out/lib/pkgconfig"
-    cp ${lib.getDev targetPkgs.pkg-mod-gdal}/lib/pkgconfig/gdal.pc "$out/lib/pkgconfig/gdal.pc"
-    chmod u+w "$out/lib/pkgconfig/gdal.pc"
-    printf '\nRequires.private: libcurl\n' >> "$out/lib/pkgconfig/gdal.pc"
-  '';
   compiler = targetPkgs.stdenv.cc;
   prefix = compiler.targetPrefix;
   # rustc passes this erratum workaround to AArch64 linkers, but Zig's driver
@@ -90,12 +80,11 @@ pkgs.writeText "map-linux-package.json" (
     # GPUI's unused font-kit backend still probes fontconfig at build time. Its
     # native metadata is sufficient; the ELF guard rejects any runtime leakage.
     pkgConfigPath = lib.makeSearchPathOutput "dev" "lib/pkgconfig" (
-      [ packagePkgConfig ] ++ libraries ++ lib.closePropagation [ pkgs.fontconfig ]
+      libraries ++ lib.closePropagation [ pkgs.fontconfig ]
     );
     inherit libraryPath;
     includePaths = map (package: "${lib.getDev package}/include") libraries;
 
-    gdal = "${targetPkgs.pkg-mod-gdal}";
     caBundle = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
     xkbData = "${targetPkgs.xkeyboard_config}/etc/X11/xkb";
     composeData = "${targetPkgs.libx11}/share/X11/locale";
@@ -105,7 +94,7 @@ pkgs.writeText "map-linux-package.json" (
       url = "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-${arch}";
       sha256 = artifacts.runtimeHash;
     }}";
-    runtimeClosure = "${pkgs.closureInfo { rootPaths = uiLibraries; }}/store-paths";
+    runtimeClosure = "${pkgs.closureInfo { rootPaths = libraries; }}/store-paths";
     runtimeLibraries = [
       "${targetPkgs.libxkbcommon}/lib/libxkbcommon.so.0"
       "${targetPkgs.libxkbcommon}/lib/libxkbcommon-x11.so.0"

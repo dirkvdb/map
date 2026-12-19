@@ -1,6 +1,24 @@
 use std::collections::HashSet;
 
 use super::*;
+use test_support::{GridCase, coordinate_grids, raster};
+
+#[test]
+fn ascii_grid_with_projection_uses_a_vrt_and_reads_tiles() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("grid.asc");
+    let dataset = test_support::test_dataset(4326, 1)?;
+    terrio::write_raster_dataset(&dataset, path_str(&path)?, &Default::default())?;
+
+    let sources = RasterSource::open(&path)?;
+    let [source] = sources.as_slice() else {
+        panic!("expected one ASCII grid band")
+    };
+    assert_eq!(source.metadata().source_format, LayerSourceType::ArcAscii);
+    let tile = source.numeric_tile(Tile::for_coordinate(geo::Coordinate::latlon(-1., 1.), source.metadata().max_zoom), 1)?;
+    assert!(tile.is_some_and(|tile| tile.values.iter().any(|value| value.is_finite())));
+    Ok(())
+}
 
 #[test]
 fn grouped_coordinate_grids_use_declared_epsg_and_preserve_pixel_locations() -> Result<()> {
@@ -16,13 +34,13 @@ fn grouped_coordinate_grids_use_declared_epsg_and_preserve_pixel_locations() -> 
     }
     let source = &sources[0];
     assert!(source.metadata().name.contains("/Surface/T2M"));
-    let dataset = gdal::Dataset::open(&source.metadata().path)?;
-    assert!(std::fs::read_to_string(&source.metadata().path)?.contains("VRTWarpedDataset"));
+    let mut dataset = raster(&source.metadata().path)?;
+    assert!(dataset.geotransform_present());
     for row in 0..3 {
         for column in 0..4 {
             let x = 339699.0 + column as f64 * 200.0;
             let y = 6166080.0 + row as f64 * 200.0;
-            assert_eq!(value_at_projected_coordinate(&dataset, 1, x, y)?, (10 + row * 4 + column) as f32);
+            assert_eq!(value_at_projected_coordinate(&mut dataset, 1, x, y)?, (10 + row * 4 + column) as f32);
         }
     }
     let [west, south, east, north] = source.metadata().bounds;
@@ -33,75 +51,46 @@ fn grouped_coordinate_grids_use_declared_epsg_and_preserve_pixel_locations() -> 
     Ok(())
 }
 
-fn value_at_projected_coordinate(dataset: &gdal::Dataset, band: usize, x: f64, y: f64) -> Result<f32> {
-    use gdal::GeoTransformEx as _;
-    let (column, row) = dataset.geo_transform()?.invert()?.apply(x, y);
-    Ok(dataset
-        .rasterband(band)?
-        .read_as::<f32>((column.floor() as isize, row.floor() as isize), (1, 1), (1, 1), None)?
-        .data()[0])
+fn value_at_projected_coordinate(dataset: &mut LazyRaster, band: usize, x: f64, y: f64) -> Result<f32> {
+    let [left, dx, _, top, _, dy] = dataset.geo_transform();
+    let origin = (((x - left) / dx).floor() as usize, ((y - top) / dy).floor() as usize);
+    Ok(test_support::values(dataset, band, origin, (1, 1))?[0])
 }
 
 #[test]
-fn cf_geolocation_discovered_by_gdal_needs_no_named_xy_fallback() -> Result<()> {
+fn cf_geolocation_discovered_by_terrio_needs_no_named_xy_fallback() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("cf.nc");
-    write_modified_coordinate_grids(
-        &path,
-        &[
-            ("<Array name=\"X\">", "<Array name=\"unused_easting\">"),
-            ("<Array name=\"Y\">", "<Array name=\"unused_northing\">"),
-            (
-                "<Array name=\"T2M\">",
-                "<Array name=\"T2M\"><Attribute name=\"coordinates\"><DataType>String</DataType><Value>/Parameters/LAT /Parameters/LON</Value></Attribute>",
-            ),
-            ("<Value>Degrees</Value>", "<Value>degrees_north</Value>"),
-            (
-                "<Array name=\"LON\"><DataType>Float32</DataType><DimensionRef ref=\"/nx\"/><DimensionRef ref=\"/ny\"/><Attribute name=\"units\"><DataType>String</DataType><Value>degrees_north</Value>",
-                "<Array name=\"LON\"><DataType>Float32</DataType><DimensionRef ref=\"/nx\"/><DimensionRef ref=\"/ny\"/><Attribute name=\"units\"><DataType>String</DataType><Value>degrees_east</Value>",
-            ),
-            ("name=\"nx\"", "name=\"y\""),
-            ("ref=\"/nx\"", "ref=\"/y\""),
-            ("name=\"ny\"", "name=\"x\""),
-            ("ref=\"/ny\"", "ref=\"/x\""),
-        ],
-    )?;
-    let grid = gdal::Dataset::open(format!("NETCDF:\"{}\":/Surface/T2M", path.display()))?;
-    assert!(grid.geo_transform().is_err());
-    assert!(grid.metadata_item("X_BAND", "GEOLOCATION").is_some());
-    let output = directory.path().join("cf.vrt");
-    let layers = netcdf_grid_metadata(&grid, &path, &output, "cf", &TileProviderOptions::default(), None)?;
+    coordinate_grids(&path, Some(32633), GridCase::Cf)?;
+    let dataset = terrio::multidim::open(path_str(&path)?)?;
+    let variable = dataset.array("/Surface/T2M")?;
+    let raw = LazyRaster::open(&format!("NETCDF:\"{}\":/Surface/T2M", path.display()))?;
+    assert!(!raw.geotransform_present());
+    assert!(raw.header().geolocation.is_some());
+    let grid = netcdf::Grid {
+        dataset: &dataset,
+        path: &path,
+        options: &TileProviderOptions::default(),
+        epsg: None,
+    };
+    let layers = grid.layers(&variable, &directory.path().join("cf.vrt"))?;
     assert_eq!(layers.len(), 1);
-    let warped = gdal::Dataset::open(&layers[0].path)?;
-    for row in 0..3 {
-        for column in 0..4 {
-            assert_eq!(
-                value_at_projected_coordinate(&warped, 1, 12.0 + column as f64, 55.0 + row as f64)?,
-                (10 + row * 4 + column) as f32
-            );
-        }
-    }
-    Ok(())
+    let mut warped = raster(&layers[0].path)?;
+    assert_projected_grid_values(&mut warped, [12.0; 3], [55.0, 56.0, 57.0], 1.0)
 }
 
 #[test]
 fn grouped_coordinate_grids_with_non_affine_eastings_preserve_pixel_locations() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("curved.nc");
-    write_modified_coordinate_grids(
-        &path,
-        &[(
-            "339699 339899 340099 340299 339699 339899 340099 340299 339699 339899 340099 340299",
-            "339699 339899 340099 340299 339739 339939 340139 340339 339699 339899 340099 340299",
-        )],
-    )?;
+    coordinate_grids(&path, Some(32633), GridCase::Curved)?;
     let sources = RasterSource::open(&path)?;
     let source = sources
         .iter()
         .find(|source| source.metadata().name.contains("/Surface/T2M"))
         .context("Missing T2M layer")?;
-    let dataset = gdal::Dataset::open(&source.metadata().path)?;
-    assert_projected_grid_values(&dataset, [339699.0, 339739.0, 339699.0], [6166080.0, 6166280.0, 6166480.0])?;
+    let mut dataset = raster(&source.metadata().path)?;
+    assert_projected_grid_values(&mut dataset, [339699.0, 339739.0, 339699.0], [6166080.0, 6166280.0, 6166480.0], 200.0)?;
     Ok(())
 }
 
@@ -109,20 +98,14 @@ fn grouped_coordinate_grids_with_non_affine_eastings_preserve_pixel_locations() 
 fn grouped_coordinate_grids_with_descending_northings_preserve_pixel_locations() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("descending.nc");
-    write_modified_coordinate_grids(
-        &path,
-        &[(
-            "6166080 6166080 6166080 6166080 6166280 6166280 6166280 6166280 6166480 6166480 6166480 6166480",
-            "6166480 6166480 6166480 6166480 6166280 6166280 6166280 6166280 6166080 6166080 6166080 6166080",
-        )],
-    )?;
+    coordinate_grids(&path, Some(32633), GridCase::Descending)?;
     let sources = RasterSource::open(&path)?;
     let source = sources
         .iter()
         .find(|source| source.metadata().name.contains("/Surface/T2M"))
         .context("Missing T2M layer")?;
-    let dataset = gdal::Dataset::open(&source.metadata().path)?;
-    assert_projected_grid_values(&dataset, [339699.0; 3], [6166480.0, 6166280.0, 6166080.0])?;
+    let mut dataset = raster(&source.metadata().path)?;
+    assert_projected_grid_values(&mut dataset, [339699.0; 3], [6166480.0, 6166280.0, 6166080.0], 200.0)?;
     Ok(())
 }
 
@@ -130,13 +113,7 @@ fn grouped_coordinate_grids_with_descending_northings_preserve_pixel_locations()
 fn grouped_coordinate_grids_with_mismatched_shapes_report_georeferencing_not_missing_projection() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("mismatched.nc");
-    write_modified_coordinate_grids(
-        &path,
-        &[(
-            "<DataType>Float32</DataType><DimensionRef ref=\"/nx\"/><DimensionRef ref=\"/ny\"/>",
-            "<DataType>Float32</DataType><DimensionRef ref=\"/ny\"/><DimensionRef ref=\"/nx\"/>",
-        )],
-    )?;
+    coordinate_grids(&path, Some(32633), GridCase::Mismatched)?;
     let error = RasterSource::open(&path).err().context("Mismatched coordinate dimensions should be rejected")?;
     assert!(
         !error.is::<MissingProjection>(),
@@ -155,13 +132,7 @@ fn grouped_coordinate_grids_with_mismatched_shapes_report_georeferencing_not_mis
 fn geolocation_warp_preserves_raw_samples_scale_offset_and_nodata() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("scaled.nc");
-    write_modified_coordinate_grids(
-        &path,
-        &[(
-            "<Array name=\"T2M\">",
-            "<Array name=\"T2M\"><Scale>0.5</Scale><Offset>-7</Offset><NoDataValue>21</NoDataValue>",
-        )],
-    )?;
+    coordinate_grids(&path, Some(32633), GridCase::Scaled)?;
     let sources = RasterSource::open(&path)?;
     let source = sources
         .iter()
@@ -169,18 +140,18 @@ fn geolocation_warp_preserves_raw_samples_scale_offset_and_nodata() -> Result<()
         .context("Missing T2M layer")?;
     assert!(source.unscaling_enabled());
     assert_eq!(source.range(), (-2.0, 3.0));
-    let dataset = gdal::Dataset::open(&source.metadata().path)?;
-    let band = dataset.rasterband(1)?;
-    assert_eq!(band.scale(), Some(0.5));
-    assert_eq!(band.offset(), Some(-7.0));
-    assert_eq!(band.no_data_value(), Some(21.0));
-    assert_eq!(value_at_projected_coordinate(&dataset, 1, 339699.0, 6166080.0)?, 10.0);
-    assert_eq!(value_at_projected_coordinate(&dataset, 1, 340299.0, 6166480.0)?, 21.0);
+    let mut dataset = raster(&source.metadata().path)?;
+    let band = &dataset.band_metadata()[0];
+    assert_eq!(band.scale, Some(0.5));
+    assert_eq!(band.offset, Some(-7.));
+    assert_eq!(dataset.band_nodata(1), Some(21.));
+    assert_eq!(value_at_projected_coordinate(&mut dataset, 1, 339699., 6166080.)?, 10.);
+    assert_eq!(value_at_projected_coordinate(&mut dataset, 1, 340299.0, 6166480.0)?, 21.0);
     Ok(())
 }
 
 #[test]
-fn grouped_coordinate_grids_restyled_sources_retain_lazy_geolocation_dependencies() -> Result<()> {
+fn grouped_coordinate_grids_restyled_sources_retain_temporary_geolocation_raster() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("restyled.nc");
     super::test_support::write_netcdf_coordinate_grids(&path, Some(32633))?;
@@ -190,53 +161,27 @@ fn grouped_coordinate_grids_restyled_sources_retain_lazy_geolocation_dependencie
         .find(|source| source.metadata().name.contains("/Surface/T2M"))
         .context("Missing T2M layer")?;
     let restyled = source.restyled(ColorMapPreset::Gray, (10.0, 21.0))?;
-    let vrt_path = restyled.metadata().path.clone();
+    let raster_path = restyled.metadata().path.clone();
     drop(sources);
-    let dataset = gdal::Dataset::open(&vrt_path)?;
-    assert_projected_grid_values(&dataset, [339699.0; 3], [6166080.0, 6166280.0, 6166480.0])?;
+    let mut dataset = raster(&raster_path)?;
+    assert_projected_grid_values(&mut dataset, [339699.0; 3], [6166080.0, 6166280.0, 6166480.0], 200.0)?;
     assert_tile_contains_band_values(&restyled)?;
     drop(dataset);
     drop(restyled);
-    assert!(!vrt_path.exists(), "Lazy dependencies must be released with the last source snapshot");
+    assert!(!raster_path.exists(), "Temporary rasters must be released with the last source snapshot");
     Ok(())
 }
 
-fn assert_projected_grid_values(dataset: &gdal::Dataset, eastings: [f64; 3], northings: [f64; 3]) -> Result<()> {
+fn assert_projected_grid_values(dataset: &mut LazyRaster, eastings: [f64; 3], northings: [f64; 3], step: f64) -> Result<()> {
     for (row, (x, y)) in eastings.into_iter().zip(northings).enumerate() {
         for column in 0..4 {
             assert_eq!(
-                value_at_projected_coordinate(dataset, 1, x + column as f64 * 200.0, y)?,
+                value_at_projected_coordinate(dataset, 1, x + column as f64 * step, y)?,
                 (10 + row * 4 + column) as f32,
                 "Wrong raw value at source row {row}, column {column}"
             );
         }
     }
-    Ok(())
-}
-
-fn write_modified_coordinate_grids(path: &Path, replacements: &[(&str, &str)]) -> Result<()> {
-    super::test_support::write_netcdf_coordinate_grids(path, Some(32633))?;
-    let fixture = path.with_extension("fixture.vrt");
-    let mut xml = std::fs::read_to_string(&fixture)?;
-    for (original, replacement) in replacements {
-        assert!(xml.contains(original), "Fixture XML no longer contains {original}");
-        xml = xml.replace(original, replacement);
-    }
-    std::fs::write(&fixture, xml)?;
-    let dataset = gdal::Dataset::open_ex(
-        &fixture,
-        gdal::DatasetOptions {
-            open_flags: gdal::GdalOpenFlags::GDAL_OF_MULTIDIM_RASTER,
-            ..Default::default()
-        },
-    )?;
-    dataset
-        .create_copy(
-            &gdal::DriverManager::get_driver_by_name("netCDF")?,
-            path,
-            &gdal::raster::RasterCreationOptions::from_iter(["FORMAT=NC4"]),
-        )?
-        .close()?;
     Ok(())
 }
 
@@ -257,16 +202,9 @@ fn grouped_coordinate_grids_without_crs_request_projection_and_accept_supplied_e
 fn supplied_epsg_3035_uses_easting_northing_order_for_plain_rasters() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("lisbon.tif");
-    super::test_support::write_raster(&path, 0, 1)?;
-    let mut dataset = gdal::Dataset::open_ex(
-        &path,
-        gdal::DatasetOptions {
-            open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE,
-            ..Default::default()
-        },
-    )?;
-    dataset.set_geo_transform(&[2_635_554.0, 300.0, 0.0, 1_997_575.0, 0.0, -300.0])?;
-    dataset.close()?;
+    let mut dataset = test_support::test_dataset(0, 1)?;
+    dataset.set_geo_transform([2_635_554., 300., 0., 1_997_575., 0., -300.]);
+    test_support::save(&path, &dataset)?;
     let source = RasterSource::open_with_epsg(&path, Some(3035))?.remove(0);
     let [west, south, _, _] = source.metadata().bounds;
     assert_tile_contains_band_values(&source)?;
@@ -295,10 +233,7 @@ fn projected_netcdf_time_series_retains_all_bands_and_cached_or_sampled_ranges()
     assert_eq!(sources[127].range(), (128.0, 128.5));
     assert_eq!(sources[63].range(), (64.0, 64.5), "Cached per-band statistics must remain independent");
     assert_eq!(sources[64].range(), (1.0, 128.5), "Unscanned frames use the sampled time-series range");
-    assert!(
-        gdal::Dataset::open(&path)?.spatial_ref().is_err(),
-        "The source CRS must not be written to the file"
-    );
+    assert!(raster(&path)?.crs().is_unknown(), "The source CRS must not be written to the file");
     Ok(())
 }
 
@@ -329,23 +264,8 @@ fn assert_tile_contains_band_values(source: &RasterSource) -> Result<()> {
 }
 
 fn write_netcdf_series(path: &Path, bands: usize) -> Result<()> {
-    let mut dataset = gdal::DriverManager::get_driver_by_name("MEM")?.create_with_band_type::<f32, _>("", 16, 16, bands)?;
-    dataset.set_geo_transform(&[2_635_554.0, 300.0, 0.0, 1_997_575.0, 0.0, -300.0])?;
-    configure_time_dimension(&mut dataset, bands)?;
-    for band_nr in 1..=bands {
-        write_time_slice(&dataset, band_nr)?;
-    }
-    save_time_series_fixture(&dataset, path, bands / 2)
-}
-
-fn save_time_series_fixture(dataset: &gdal::Dataset, path: &Path, cached: usize) -> Result<()> {
-    dataset
-        .create_copy(
-            &gdal::DriverManager::get_driver_by_name("netCDF")?,
-            path,
-            &gdal::raster::RasterCreationOptions::from_iter(["FORMAT=NC", "WRITE_BOTTOMUP=NO"]),
-        )?
-        .close()?;
+    test_support::series(path, bands)?;
+    let cached = bands / 2;
     std::fs::write(
         path.with_extension("nc.aux.xml"),
         format!(
@@ -355,27 +275,5 @@ fn save_time_series_fixture(dataset: &gdal::Dataset, path: &Path, cached: usize)
              </Metadata></PAMRasterBand></PAMDataset>"
         ),
     )?;
-    Ok(())
-}
-
-fn configure_time_dimension(dataset: &mut gdal::Dataset, bands: usize) -> Result<()> {
-    let values = (0..bands).map(|band| band.to_string()).collect::<Vec<_>>().join(",");
-    for (name, value) in [
-        ("NETCDF_DIM_EXTRA", "{time}".to_owned()),
-        ("NETCDF_DIM_time_DEF", format!("{{{bands},6}}")),
-        ("NETCDF_DIM_time_VALUES", format!("{{{values}}}")),
-        ("time#units", "hours since 2020-01-01 00:00:00".to_owned()),
-    ] {
-        dataset.set_metadata_item(name, &value, "")?;
-    }
-    Ok(())
-}
-
-fn write_time_slice(dataset: &gdal::Dataset, band_nr: usize) -> Result<()> {
-    let mut band = dataset.rasterband(band_nr)?;
-    band.set_metadata_item("NETCDF_VARNAME", "LST", "")?;
-    band.set_metadata_item("NETCDF_DIM_time", &(band_nr - 1).to_string(), "")?;
-    let values = (0..256).map(|pixel| band_nr as f32 + (pixel % 2) as f32 * 0.5).collect();
-    band.write((0, 0), (16, 16), &mut gdal::raster::Buffer::new((16, 16), values))?;
     Ok(())
 }

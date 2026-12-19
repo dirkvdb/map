@@ -1,10 +1,8 @@
 # Packaging
 
-Packaging builds the Rust application with Cargo and uses devenv to provide
-static GDAL and its dependencies from the geo overlay, along with platform-specific
-GPUI libraries and distribution tools. Linux and Windows packaging use their own
-target libraries. CMake and the build-host `sqlite3` CLI are available for
-`proj-sys` to build its bundled PROJ when the overlay's version is too old.
+Packaging uses Cargo to build Map with `terrio` for pure Rust raster I/O.
+Devenv supplies platform-specific GPUI libraries and distribution tools.
+Linux and Windows packaging use their own target libraries.
 
 - macOS app: `dist/build/devenv/release/bundle/osx/Map.app`
 - macOS DMG: `dist/build/devenv/release/bundle/dmg/Map.dmg`
@@ -49,12 +47,10 @@ verifies the DMG. CI uses the same entry point.
 
 The build uses:
 
-- **Devenv:** Rust, cargo-bundle, Python, and the overlay's static geospatial
-  libraries. Packaging artifacts are isolated under `dist/build/devenv`.
+- **Devenv:** Rust, cargo-bundle, and Python. Packaging artifacts are isolated
+  under `dist/build/devenv`.
 - **Apple:** the native SDK, C/C++ compilers, linker, signing, and disk-image
   tools. This avoids Nix compiler wrappers injecting Nix-store runtime libraries.
-- **Explicit dependency selection:** isolated pkg-config paths and Rust library
-  search paths select the overlay's archives for GDAL and its dependencies.
 
 `CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none` prevents malformed proc-macro
 dylibs with the Rust/Apple-linker combination. It changes only build-time
@@ -102,22 +98,14 @@ without compiling Map:
 devenv shell -- python3 scripts/package_linux.py --check
 ```
 
-The build uses stock Rust with pkgs-mod's Zig linker targeting glibc 2.28 and
-static geospatial dependencies, in `dist/build/appimage/target`. The pkgs-mod pin
-`90cb6215` fixes the old PROJ/GDAL pkg-config metadata blocker involving temporary
-Zig-cache paths and host glibc paths. Release-only pkg-config metadata retains
-GDAL's private `libcurl` dependency so static linking includes curl's transitive
-dependencies and Brotli search paths. These adjustments do not affect ordinary
-development builds.
-
-Geospatial dependencies use explicit static link mode. No host development
-packages are needed for this pipeline.
+The build uses stock Rust with pkgs-mod’s Zig linker targeting glibc 2.28.
+Build artifacts are isolated under `dist/build/appimage/target`.
 
 After linking, `scripts/appimage_bundle.py` uses linuxdeploy and hash-pinned
 AppImageKit 12 to create the AppDir and image. A separate hash-pinned **static
 type2 runtime `20251108`** is supplied with `--runtime-file`, avoiding the old
 AppImageKit bootstrap's dependency on host zlib. The AppDir includes UI loaders,
-keyboard/Compose data and a fallback CA bundle; no external GDAL/PROJ data is shipped. ELF guards reject newer
+keyboard/Compose data and a fallback CA bundle. ELF guards reject newer
 glibc requirements, Nix interpreter/dependency paths, unresolved shared libraries,
 and bundled host glibc or GPU drivers. Host GPU drivers remain external.
 
@@ -147,39 +135,17 @@ inputs do not affect ordinary development builds.
 
 ### Runtime CA trust
 
-Linux libcurl is built with `CURL_CA_BUNDLE=none`, `CURL_CA_PATH=none`, and
-`CURL_CA_FALLBACK=ON`. It uses OpenSSL's standard `SSL_CERT_FILE` and
-`SSL_CERT_DIR` handling. GDAL also supports `SSL_CERT_FILE`. Certificate-chain
-and hostname verification remain enabled.
-OpenSSL may also trust certificates from `SSL_CERT_DIR` (or its default CA
-directory); an invalid CA file does not disable verification.
-
 `dist/AppRun` only sets `XKB_CONFIG_ROOT`, `XLOCALEDIR`, and `SSL_CERT_FILE`.
 The keyboard paths replace libxkbcommon's compiled-in Nix data paths. Relative
 ELF RPATHs handle shared libraries, so the launcher does not modify library,
-executable, or XDG search paths. It does not set GDAL data/plugin variables.
-
-PROJ embeds its database; GDAL's enabled raster paths do not require the copied
-GDAL data directory. These are separate resource mechanisms. The image ships
-built-in GDAL format drivers, not plugins; the launcher leaves plugin policy
-to GDAL rather than configuring a path for plugins we do not package.
+executable, or XDG search paths.
 
 The launcher uses an explicit `SSL_CERT_FILE`, or selects a readable standard
 host bundle, falling back to the PEM packaged under
 `usr/share/map/certs/ca-bundle.crt`. For compatibility, a nonempty
-`CURL_CA_BUNDLE` takes precedence and is copied into `SSL_CERT_FILE` for GDAL's
-curl requests. `SSL_CERT_DIR` is left unchanged.
-The fallback bundle must be updated with application releases. Ordinary
-devenv builds use the same unmodified pkgs-mod curl and OpenSSL trust handling.
-
-The offline CA tests check the libcurl trust settings used by GDAL. They
-exercise an unpatched libcurl client against a local HTTPS server, including
-handle resets and certificate rejection cases:
-
-```sh
-devenv shell -- env MAP_RUN_NATIVE_TESTS=1 python3 -B -m unittest discover -s scripts/tests -p test_ca_bundle.py -v
-```
-
+`CURL_CA_BUNDLE` takes precedence and is copied into `SSL_CERT_FILE`.
+`SSL_CERT_DIR` is left unchanged.
+The fallback bundle must be updated with application releases.
 Packaging/launcher regression tests do not require an application build:
 
 ```sh
@@ -230,16 +196,8 @@ rejects an executable without icon, icon-group, and manifest resources. The `.ic
 no separate icon file needs to be shipped beside `Map.exe`. The `--check`
 preflight also generates and compiles these resources.
 
-
-The static MinGW libraries include GDAL, PROJ, curl, and their dependencies;
-Windows system libraries remain dynamic. No GDAL/PROJ data directory is copied.
-The pkgs-mod pin includes the upstream fixes for PROJ's MinGW pkg-config
-archive name and C++ runtime flags; no local PROJ metadata rewrite is needed.
-The MinGW pthread archive is included for static linking. The final executable
-selects static libstdc++ with whole-archive retention before other native
-libraries, preventing later unqualified runtime requests from selecting DLL
-import thunks. Unused sections are still garbage-collected. It also resolves
-HDF5's zlib dependency after its consumers.
+The MinGW pthread archive is included for static linking. Windows system
+libraries remain dynamic.
 GPUI uses Windows' system `icuuc.dll` API for jump-list strings (Windows 10
 version 1703 or later).
 These distribution settings do not affect native development builds.

@@ -1,15 +1,12 @@
-use crate::map_renderer::FrameOutput;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use gdal::DriverManager;
-use gdal::spatial_ref::{AxisMappingStrategy, SpatialRef};
-use gdal::vector::{Feature, Geometry, Layer, LayerAccess as _, LayerOptions, OGRFieldType, OGRwkbGeometryType};
+use terrio::{FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
-use super::super::{BasemapStyle, MapRenderer, MapRequest, MapSource, Viewport};
+use super::super::{BasemapStyle, FrameOutput, MapRenderer, MapRequest, MapSource, Viewport};
 use crate::map_camera::MapCamera;
 use crate::vector_source::VectorSource;
 
@@ -25,47 +22,37 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 #[test]
 #[ignore = "requires a native graphics device"]
 fn vector_mbtiles_renders_and_queries() -> Result<()> {
-    assert_archive_renders_and_queries("MBTiles")
+    assert_archive_renders_and_queries("mbtiles")
 }
 
 #[test]
 #[ignore = "requires a native graphics device"]
 fn vector_pmtiles_renders_and_queries() -> Result<()> {
-    assert_archive_renders_and_queries("PMTiles")
+    assert_archive_renders_and_queries("pmtiles")
 }
 
-fn assert_archive_renders_and_queries(driver: &str) -> Result<()> {
+fn assert_archive_renders_and_queries(extension: &str) -> Result<()> {
     let directory = tempfile::tempdir()?;
     // Exercise URL encoding as well as tile loading, without changing the app's URL.
-    let path = directory.path().join(format!("vector # café.{}", driver.to_ascii_lowercase()));
-    write_archive(&path, driver).with_context(|| format!("Creating {driver} fixture"))?;
+    let path = directory.path().join(format!("vector # café.{extension}"));
+    write_archive(&path).with_context(|| format!("Creating {extension} fixture"))?;
     let source = VectorSource::open(&path)?
         .and_then(|sources| sources.into_iter().find(|source| source.name() == LAYER))
-        .with_context(|| format!("Expected {driver} layer {LAYER}"))?;
+        .with_context(|| format!("Expected {extension} layer {LAYER}"))?;
     let tile_url = source.tile_url().context("Archive fixture must stay tiled")?;
-    assert_render_and_query(&source).with_context(|| format!("{driver} ({tile_url})"))
+    assert_render_and_query(&source).with_context(|| format!("{extension} ({tile_url})"))
 }
 
-fn write_archive(path: &Path, driver: &str) -> Result<()> {
-    let mut dataset = DriverManager::get_driver_by_name(driver)?.create_vector_only(path)?;
-    let mut wgs84 = SpatialRef::from_epsg(4326)?;
-    wgs84.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
-    let layer = dataset.create_layer(LayerOptions {
-        name: LAYER,
-        srs: Some(&wgs84),
-        ty: OGRwkbGeometryType::wkbPolygon,
-        options: None,
-    })?;
-    write_landmark(&layer)?;
-    dataset.close().context("Finalizing vector archive")
-}
-
-fn write_landmark(layer: &Layer<'_>) -> Result<()> {
-    layer.create_defn_fields(&[("name", OGRFieldType::OFTString)])?;
-    let mut feature = Feature::new(layer.defn())?;
-    feature.set_field_string(layer.defn().field_index("name")?, LANDMARK)?;
-    feature.set_geometry(Geometry::from_wkt("POLYGON ((15 15, 25 15, 25 25, 15 25, 15 15))")?)?;
-    feature.create(layer).context("Writing landmark feature")
+fn write_archive(path: &Path) -> Result<()> {
+    let mut layer = Layer::new(LAYER).with_epsg(4326).with_geom_type(GeometryType::Polygon);
+    layer.add_field(FieldDef::new("name", FieldType::Text));
+    layer.add_feature(
+        Some(Geometry::from_wkt("POLYGON ((15 15, 25 15, 25 25, 15 25, 15 15))")?),
+        &[("name", FieldValue::Text(LANDMARK.into()))],
+    )?;
+    let path = path.to_str().context("Non-UTF-8 vector fixture path")?;
+    terrio::write_vector(&[layer], path, &Default::default())?;
+    Ok(())
 }
 
 fn assert_render_and_query(source: &Arc<VectorSource>) -> Result<()> {

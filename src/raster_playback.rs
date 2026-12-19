@@ -122,7 +122,7 @@ impl PlaybackStyle {
 }
 
 /// Playback reads one contiguous, 1-based band range of a single numeric raster file.
-/// Native COGs and GDAL sources (GeoTIFF, VRT, single-variable NetCDF, …) qualify.
+/// Native COGs and Terrio sources (GeoTIFF, VRT, single-variable NetCDF, …) qualify.
 pub fn validate_bands(bands: &[Arc<RasterSource>]) -> Result<()> {
     let Some(first) = bands.first() else { return Ok(()) };
     let metadata = first.metadata();

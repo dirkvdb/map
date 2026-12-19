@@ -75,6 +75,8 @@ fn epsg_input_accepts_codes_and_authority_prefixes() {
     for value in ["4326", " 4326 ", "EPSG:4326", "epsg: 4326"] {
         assert_eq!(parse_epsg(value), Ok(4326));
     }
+    assert_eq!(parse_epsg("3857"), Ok(3857));
+    assert_eq!(parse_epsg("4979"), Ok(4979));
 }
 
 #[test]
@@ -110,20 +112,51 @@ fn supplied_projection_keeps_original_bytes_bands_and_lazy_tile_reads() {
     assert!(crate::raster_playback::PlaybackRequest::for_dataset(&sources).is_some());
     let source = sources[1].restyled(inf::colormap::ColorMapPreset::Gray, (0., 200.)).unwrap();
     drop(sources);
-    assert_eq!(
-        gdal::Dataset::open(&source.metadata().path)
-            .unwrap()
-            .spatial_ref()
-            .unwrap()
-            .auth_code()
-            .unwrap(),
-        4326
-    );
+    assert_eq!(source.metadata().epsg, Some(geo::crs::epsg::WGS84));
     assert_eq!(source.metadata().bounds, [-10., -10., 10., 10.]);
     let tile = geo::Tile::for_coordinate(geo::Coordinate::latlon(0., 0.), source.metadata().max_zoom);
     assert!(source.numeric_tile(tile, 1).unwrap().unwrap().values.iter().any(|value| value.is_finite()));
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert!(gdal::Dataset::open(&path).unwrap().spatial_ref().is_err());
+    assert!(terrio::LazyRaster::open(path.to_str().unwrap()).unwrap().crs().is_unknown());
+}
+
+#[test]
+fn supplied_projection_preserves_band_description_and_packing_in_the_vrt() -> anyhow::Result<()> {
+    use crate::raster_source::test_support::{save, test_dataset};
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("scaled & unprojected.tif");
+    let mut dataset = test_dataset(0, 1)?;
+    dataset.band_metadata = vec![terrio::BandMetadata {
+        description: Some("Temperature & humidity".into()),
+        ..Default::default()
+    }];
+    save(&path, &dataset)?;
+    std::fs::write(
+        path.with_extension("tif.aux.xml"),
+        r#"<PAMDataset><PAMRasterBand band="1"><Scale>0.5</Scale><Offset>-7</Offset></PAMRasterBand></PAMDataset>"#,
+    )?;
+    let source = RasterSource::open_with_epsg(&path, Some(4326))?.remove(0);
+    assert_eq!(source.metadata().source_format, tiler::LayerSourceType::Vrt);
+    assert_eq!(source.metadata().description, "Temperature & humidity");
+    assert_eq!(source.metadata().scale, Some(geo::RasterScale { scale: 0.5, offset: -7.0 }));
+    assert_eq!(source.range(), (2.0, 61.0));
+    Ok(())
+}
+
+#[test]
+fn supplied_projection_preserves_an_explicit_identity_scale() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("identity.tif");
+    crate::raster_source::test_support::write_raster(&path, 0, 1)?;
+    std::fs::write(
+        path.with_extension("tif.aux.xml"),
+        r#"<PAMDataset><PAMRasterBand band="1"><Scale>1</Scale></PAMRasterBand></PAMDataset>"#,
+    )?;
+    let source = RasterSource::open_with_epsg(&path, Some(4326))?.remove(0);
+    assert_eq!(source.metadata().scale, Some(geo::RasterScale::default()));
+    assert!(source.unscaling_enabled());
+    Ok(())
 }
 
 #[test]
@@ -145,15 +178,7 @@ fn netcdf_variables_without_projection_use_the_supplied_epsg() {
     let sources = RasterSource::open_with_epsg(&path, Some(4326)).unwrap();
     assert_eq!(sources.len(), 2);
     for source in sources {
-        assert_eq!(
-            gdal::Dataset::open(&source.metadata().path)
-                .unwrap()
-                .spatial_ref()
-                .unwrap()
-                .auth_code()
-                .unwrap(),
-            4326
-        );
+        assert_eq!(source.metadata().epsg, Some(geo::crs::epsg::WGS84));
     }
 }
 

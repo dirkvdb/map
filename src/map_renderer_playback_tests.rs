@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
-use gdal::Metadata as _;
 use gpui_kit::RenderImage;
 use inf::colormap::ColorMapPreset;
 
@@ -22,11 +21,8 @@ struct Fixture {
 impl Fixture {
     fn new() -> Result<Self> {
         let directory = tempfile::tempdir()?;
-        let input = directory.path().join("input.tif");
         let output = directory.path().join("playback.tif");
-        crate::raster_source::test_support::write_raster(&input, 3857, 43)?;
-        write_cog(&input, &output)?;
-        pad_header(&output)?;
+        crate::raster_fixture::write_playback(&output, 43, |_| None)?;
         let bands = RasterSource::open(&output)?
             .iter()
             .map(|band| band.restyled(ColorMapPreset::Gray, (0.0, 600.0)))
@@ -72,32 +68,6 @@ impl Fixture {
             target: super::MapRenderTarget::ExtentPreview,
         }
     }
-}
-
-fn write_cog(input: &std::path::Path, output: &std::path::Path) -> Result<()> {
-    let dataset = gdal::Dataset::open(input)?;
-    for band in 1..=43 {
-        dataset.rasterband(band)?.set_description(&format!("Frame {band}"))?;
-    }
-    let options = gdal::raster::RasterCreationOptions::from_iter([
-        "TILING_SCHEME=GoogleMapsCompatible",
-        "ZOOM_LEVEL=3",
-        "BLOCKSIZE=256",
-        "OVERVIEWS=NONE",
-        "COMPRESS=DEFLATE",
-        "INTERLEAVE=BAND",
-        "ADD_ALPHA=NO",
-    ]);
-    dataset
-        .create_copy(&gdal::DriverManager::get_driver_by_name("COG")?, output, &options)?
-        .close()?;
-    Ok(())
-}
-
-fn pad_header(output: &std::path::Path) -> Result<()> {
-    let file = std::fs::OpenOptions::new().write(true).open(output)?;
-    file.set_len(file.metadata()?.len().max(16 * 1024))?;
-    Ok(())
 }
 
 fn send(renderer: &MapRenderer, map: MapRequest, command: PlaybackRequest) -> Result<()> {

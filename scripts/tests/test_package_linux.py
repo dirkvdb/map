@@ -27,9 +27,8 @@ CONFIG = {
     "cc": "/nix/store/portable-toolchain/bin/cc",
     "cxx": "/nix/store/portable-toolchain/bin/c++",
     "ar": "/nix/store/portable-toolchain/bin/ar",
-    "pkgConfigPath": "/nix/store/portable-gdal/lib/pkgconfig:/nix/store/portable-ui/lib/pkgconfig",
-    "libraryPath": "/nix/store/portable-gdal/lib:/nix/store/portable-ui/lib",
-    "gdal": "/nix/store/portable-gdal",
+    "pkgConfigPath": "/nix/store/portable-ui/lib/pkgconfig",
+    "libraryPath": "/nix/store/portable-ui/lib",
     "glibc": "2.28",
 
 }
@@ -57,8 +56,6 @@ class PackageEnvironmentTests(unittest.TestCase):
             "PKG_CONFIG_LIBDIR": CONFIG["pkgConfigPath"],
             "PKG_CONFIG_ALL_STATIC": "1",
             "PKG_CONFIG_ALLOW_CROSS": "1",
-            "GDAL_HOME": CONFIG["gdal"],
-            "GDAL_STATIC": "1",
 
             "CARGO_TARGET_DIR": str(work / "target"),
             "TMPDIR": str(work / "tmp"),
@@ -97,7 +94,7 @@ class PackageEnvironmentTests(unittest.TestCase):
         }
         replaced = {
             "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_ALL_STATIC",
-            "PKG_CONFIG_ALLOW_CROSS", "GDAL_HOME", "GDAL_STATIC", "CARGO_TARGET_DIR",
+            "PKG_CONFIG_ALLOW_CROSS", "CARGO_TARGET_DIR",
             "TMPDIR", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "CFLAGS", "CXXFLAGS", "ARCH",
         }
         inherited = {name: "/native/should-not-leak" for name in removed | replaced}
@@ -328,19 +325,10 @@ class BuildInputsTests(unittest.TestCase):
             ["devenv", "build", "outputs.linux-package"], cwd=self.root, env=env,
             check=True, capture_output=False, stdout=subprocess.PIPE, text=True)
 
-    def test_prepares_isolated_tmp_for_static_gdal_build(self):
+    def test_prepares_isolated_tmp_for_appimage_build(self):
         tmp = self.root / "dist/build/appimage/tmp"
-        gdal = self.root / "portable-gdal"
-        (gdal / "lib").mkdir(parents=True)
-        (gdal / "lib/libgdal.a").touch()
-        packaging.prepare_build({"TMPDIR": str(tmp), "GDAL_HOME": str(gdal)})
+        packaging.prepare_build({"TMPDIR": str(tmp)})
         self.assertTrue(tmp.is_dir())
-
-    def test_missing_portable_static_gdal_is_actionable(self):
-        with self.assertRaisesRegex(ValueError, "Portable GDAL static archive is missing"):
-            packaging.prepare_build({
-                "TMPDIR": str(self.root / "tmp"), "GDAL_HOME": str(self.root / "missing"),
-            })
 
 
 class MainTests(unittest.TestCase):
@@ -366,7 +354,7 @@ class MainTests(unittest.TestCase):
         self.assertEqual(env["RUSTC_WRAPPER"], "")
         self.assertEqual(env["RUSTC_WORKSPACE_WRAPPER"], "")
         lines = output.getvalue().splitlines()
-        for name in ("CC", "CXX", "GDAL_HOME", "CARGO_TARGET_DIR",
+        for name in ("CC", "CXX", "CARGO_TARGET_DIR",
                      "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
             self.assertIn(f"{name}={env[name]}", lines)
         self.run.assert_not_called()
@@ -396,7 +384,7 @@ class MainTests(unittest.TestCase):
 
     def test_errors_exit_nonzero_with_linux_packaging_context(self):
         errors = (
-            ValueError("Portable GDAL static archive is missing"),
+            ValueError("Missing Linux package configuration: cc"),
             RuntimeError("AppImage audit rejected nonportable dependency"),
             FileNotFoundError("missing packaging tool"),
             subprocess.CalledProcessError(2, ["cargo", "build"]),

@@ -11,9 +11,9 @@ use gpui_kit::{
     div,
 };
 use raster_tile::RasterTileIO;
-use tiler::{DynamicTileProvider, LayerId, LayerSourceType, TileFormat, TileRequest, WarpingTileProvider};
+use tiler::{LayerId, TileFormat, TileRequest};
 
-use crate::raster_source::RasterSource;
+use crate::raster_source::{RasterSource, read_numeric_tile};
 
 const MAX_CACHED_TILES: usize = 16;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -91,15 +91,7 @@ impl CachedTile {
     }
 
     fn read(source: &RasterSource, request: &TileRequest) -> Result<Option<AnyDenseArray>> {
-        let metadata = source.metadata();
-        // Use the same native COG reader/GDAL fallback as the map tiles.
-        let raw = DynamicTileProvider::get_tile_for_layer(metadata, request).or_else(|error| {
-            if metadata.source_format == LayerSourceType::CloudOptimizedGeoTiff {
-                WarpingTileProvider::tile(metadata, request)
-            } else {
-                Err(error)
-            }
-        })?;
+        let raw = read_numeric_tile(source.metadata(), request)?;
         if raw.data.is_empty() {
             Ok(None)
         } else {
@@ -107,23 +99,31 @@ impl CachedTile {
         }
     }
 
+    fn sample_cell(&self, coordinate: Coordinate) -> Option<geo::Cell> {
+        let point = crs::lat_lon_to_web_mercator(coordinate);
+        let top_left = self.reference.top_left();
+        let bottom_right = self.reference.bottom_right();
+        // Tile selection and projection can round opposite ways at an edge.
+        // Clamp only within floating-point roundoff at world scale.
+        let tolerance = geo::constants::EARTH_CIRCUMFERENCE_M * f64::EPSILON * 8.0;
+        if !(top_left.x() - tolerance..=bottom_right.x() + tolerance).contains(&point.x())
+            || !(bottom_right.y() - tolerance..=top_left.y() + tolerance).contains(&point.y())
+        {
+            return None;
+        }
+        let mut cell = self.reference.point_to_cell(point);
+        cell.row = cell.row.clamp(0, self.reference.rows().0 - 1);
+        cell.col = cell.col.clamp(0, self.reference.columns().0 - 1);
+        Some(cell)
+    }
+
     fn value(&self, coordinate: Coordinate) -> PixelValue {
         match &self.data {
-            Ok(Some(data)) => {
-                let point = crs::lat_lon_to_web_mercator(coordinate);
-                if !point.x().is_finite() || !point.y().is_finite() {
-                    return PixelValue::NoData;
-                }
-                let cell = self.reference.point_to_cell(point);
-                // Tile selection and projection can round opposite ways at an
-                // edge. Check each axis before flattening the cell to an index.
-                if !(0..data.rows().0).contains(&cell.row) || !(0..data.columns().0).contains(&cell.col) {
-                    return PixelValue::NoData;
-                }
-                data.cell_value::<f64>(cell)
-                    .filter(|value| value.is_finite())
-                    .map_or(PixelValue::NoData, PixelValue::Data)
-            }
+            Ok(Some(data)) => self
+                .sample_cell(coordinate)
+                .and_then(|cell| data.cell_value::<f64>(cell))
+                .filter(|value| value.is_finite())
+                .map_or(PixelValue::NoData, PixelValue::Data),
             Ok(None) => PixelValue::NoData,
             Err(_) => PixelValue::Unavailable,
         }
@@ -136,8 +136,8 @@ impl CachedTile {
         };
         // Sample at the first pixel's center like the shader. An empty tile has no grid.
         let center = if matches!(self.data, Ok(Some(_))) {
-            let cell = self.reference.point_to_cell(crs::lat_lon_to_web_mercator(request.coordinate));
-            crs::web_mercator_to_lat_lon(self.reference.cell_center(cell))
+            self.sample_cell(request.coordinate)
+                .map_or(request.coordinate, |cell| crs::web_mercator_to_lat_lon(self.reference.cell_center(cell)))
         } else {
             request.coordinate
         };
@@ -550,6 +550,24 @@ mod tests {
         assert_eq!(sample.value, PixelValue::NoData);
     }
 
+    fn write_sample_raster(path: &std::path::Path, coefficients: &[(f64, f64)], zero_center: bool) -> Result<()> {
+        use crate::raster_source::test_support::{save, test_dataset};
+
+        let mut dataset = test_dataset(4326, coefficients.len().max(1))?;
+        dataset.band_metadata = coefficients
+            .iter()
+            .map(|&(scale, offset)| terrio::BandMetadata {
+                scale: Some(scale),
+                offset: Some(offset),
+                ..Default::default()
+            })
+            .collect();
+        if zero_center {
+            dataset.raster.set(0, 32, 32, 0.0)?;
+        }
+        save(path, &dataset)
+    }
+
     #[test]
     fn diff_cursor_switches_bands_with_a_fixed_first_raster() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -572,15 +590,7 @@ mod tests {
         let first = dir.path().join("first.tif");
         let second = dir.path().join("second.tif");
         for (path, offset) in [(&first, 3.0), (&second, 10.0)] {
-            crate::raster_source::test_support::write_raster(path, 4326, 1)?;
-            let dataset = gdal::Dataset::open_ex(
-                path,
-                gdal::DatasetOptions {
-                    open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE | gdal::GdalOpenFlags::GDAL_OF_RASTER,
-                    ..Default::default()
-                },
-            )?;
-            dataset.rasterband(1)?.set_offset(offset)?;
+            write_sample_raster(path, &[(1.0, offset)], false)?;
         }
         let bands = RasterSource::open_diff(&first, &second)?;
         let diff = &bands[0];
@@ -640,6 +650,8 @@ mod tests {
         };
         let inside = crs::web_mercator_to_lat_lon(tile.reference.cell_center(geo::Cell::from_row_col(1, 1)));
         assert_eq!(tile.value(inside), PixelValue::Data(42.0));
+        let near_edge = crs::web_mercator_to_lat_lon(geo::Point::new(-1.0e-9, 1000.0 + 1.0e-9));
+        assert_eq!(tile.value(near_edge), PixelValue::Data(42.0));
         for (row, col) in [(-1, 1), (4, 1), (1, -1), (1, 4)] {
             let coordinate = crs::web_mercator_to_lat_lon(tile.reference.cell_center(geo::Cell::from_row_col(row, col)));
             assert_eq!(tile.value(coordinate), PixelValue::NoData, "Cell ({row}, {col})");
@@ -657,21 +669,7 @@ mod tests {
     fn sampling_applies_per_band_scale_and_offset_without_changing_cached_raw_values_or_style_identity() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("scaled.tif");
-        crate::raster_source::test_support::write_raster(&path, 4326, 2).unwrap();
-        let dataset = gdal::Dataset::open_ex(
-            &path,
-            gdal::DatasetOptions {
-                open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE | gdal::GdalOpenFlags::GDAL_OF_RASTER,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        for (band_nr, scale, offset) in [(1, 2.5, -11.0), (2, -0.5, 7.0)] {
-            let mut band = dataset.rasterband(band_nr).unwrap();
-            band.set_scale(scale).unwrap();
-            band.set_offset(offset).unwrap();
-        }
-        drop(dataset);
+        write_sample_raster(&path, &[(2.5, -11.0), (-0.5, 7.0)], false).unwrap();
         let sources = RasterSource::open(&path).unwrap();
         let coordinate = Coordinate::latlon(-0.15625, 0.15625);
         let mut cache = PixelValueCache::default();
@@ -709,19 +707,7 @@ mod tests {
     fn sampling_rejects_nonfinite_physical_values_without_changing_the_cached_raw_sample() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("scaled.tif");
-        crate::raster_source::test_support::write_raster(&path, 4326, 1).unwrap();
-        let dataset = gdal::Dataset::open_ex(
-            &path,
-            gdal::DatasetOptions {
-                open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE | gdal::GdalOpenFlags::GDAL_OF_RASTER,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let mut band = dataset.rasterband(1).unwrap();
-        band.set_scale(2.0).unwrap();
-        band.set_offset(17.0).unwrap();
-        drop(dataset);
+        write_sample_raster(&path, &[(2.0, 17.0)], false).unwrap();
         let source = RasterSource::open(&path).unwrap().remove(0);
         let coordinate = Coordinate::latlon(-0.15625, 0.15625);
         let request = SampleRequest {
@@ -746,20 +732,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for scale in [0.0, 2.5, -0.5] {
             let path = dir.path().join(format!("scaled-{scale}.tif"));
-            crate::raster_source::test_support::write_raster(&path, 4326, 1).unwrap();
-            let dataset = gdal::Dataset::open_ex(
-                &path,
-                gdal::DatasetOptions {
-                    open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE | gdal::GdalOpenFlags::GDAL_OF_RASTER,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            let mut band = dataset.rasterband(1).unwrap();
-            band.set_scale(scale).unwrap();
-            band.set_offset(17.0).unwrap();
-            band.write((32, 32), (1, 1), &mut gdal::raster::Buffer::new((1, 1), vec![0.0_f32])).unwrap();
-            drop(dataset);
+            write_sample_raster(&path, &[(scale, 17.0)], true).unwrap();
             let source = RasterSource::open(&path).unwrap().remove(0);
             let mut cache = PixelValueCache::default();
             assert_eq!(
@@ -776,21 +749,7 @@ mod tests {
     fn nodata_and_outside_extent_return_no_value_but_zero_is_data() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("raster.tif");
-        crate::raster_source::test_support::write_raster(&path, 4326, 1).unwrap();
-        let dataset = gdal::Dataset::open_ex(
-            &path,
-            gdal::DatasetOptions {
-                open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE | gdal::GdalOpenFlags::GDAL_OF_RASTER,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        dataset
-            .rasterband(1)
-            .unwrap()
-            .write((32, 32), (1, 1), &mut gdal::raster::Buffer::new((1, 1), vec![0.0_f32]))
-            .unwrap();
-        drop(dataset);
+        write_sample_raster(&path, &[], true).unwrap();
         let source = RasterSource::open(&path).unwrap().remove(0);
         let mut cache = PixelValueCache::default();
         assert_eq!(cache.sample(&source, Coordinate::latlon(-0.15625, 0.15625), 1).unwrap(), Some(0.0));
@@ -875,19 +834,7 @@ mod tests {
     fn assert_same_point_unscaling_change(cx: &mut TestAppContext, scale: f64, offset: f64, physical: f64) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("scaled.tif");
-        crate::raster_source::test_support::write_raster(&path, 4326, 1).unwrap();
-        let dataset = gdal::Dataset::open_ex(
-            &path,
-            gdal::DatasetOptions {
-                open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE | gdal::GdalOpenFlags::GDAL_OF_RASTER,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let mut band = dataset.rasterband(1).unwrap();
-        band.set_scale(scale).unwrap();
-        band.set_offset(offset).unwrap();
-        dataset.close().unwrap();
+        write_sample_raster(&path, &[(scale, offset)], false).unwrap();
         let source = RasterSource::open(&path).unwrap().remove(0);
         let raw = source.with_unscaling(false).unwrap();
         let coordinate = Coordinate::latlon(-0.15625, 0.15625);

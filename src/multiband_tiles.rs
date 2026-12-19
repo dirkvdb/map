@@ -328,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn workers_read_gdal_multiband_windows_like_single_band_tiles() -> Result<()> {
+    fn workers_read_multiband_windows_like_single_band_tiles() -> Result<()> {
         let (directory, _cog) = cog_fixture(3)?;
         let netcdf = directory.path().join("time.nc");
         crate::raster_source::test_support::write_netcdf(&netcdf, true, false)?;
@@ -346,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn gdal_multiband_reads_reject_invalid_ranges_and_honor_cancellation() -> Result<()> {
+    fn multiband_reads_reject_invalid_ranges_and_honor_cancellation() -> Result<()> {
         let (directory, _cog) = cog_fixture(3)?;
         let sources = RasterSource::open(&directory.path().join("input.tif"))?;
         let tile = Tile { z: 3, x: 3, y: 3 };

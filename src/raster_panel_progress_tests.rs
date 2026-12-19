@@ -6,7 +6,7 @@ use gpui_kit::{TestAppContext, px, size};
 use super::*;
 
 /// Gates completion so UI tests exercise the production updater without timing
-/// their assertions against a particular machine's GDAL throughput.
+/// their assertions against a particular machine's loading throughput.
 pub(crate) struct ControlledLoad {
     progress: async_channel::Sender<LoadProgress>,
     completion: async_channel::Sender<LoadedDatasets>,
@@ -121,7 +121,7 @@ fn progress_coalesces_to_the_latest_sample_and_throttles_notifications(cx: &mut 
     for step in 0..=10_000 {
         load.report_conversion(step as f64 / 20_000.0);
     }
-    assert_eq!(load.progress.len(), 1, "GDAL must never enqueue an unbounded update backlog");
+    assert_eq!(load.progress.len(), 1, "Progress callbacks must never enqueue an unbounded update backlog");
     cx.run_until_parked();
     assert_eq!(cx.update(|cx| panel.read(cx).load_progress), Some(LoadProgress::Converting(0.5)));
     assert_eq!(notifications.get(), 1);
@@ -510,7 +510,7 @@ fn progress_loader_aggregates_real_vector_callbacks_with_raster_paths_and_errors
     crate::raster_source::test_support::write_raster(&raster, 4326, 2).unwrap();
     let (progress, receiver) = async_channel::bounded(1);
     // Deliberately never drain during loading: progress delivery cannot block
-    // either a GDAL callback or processing the remaining paths.
+    // either a progress callback or processing the remaining paths.
     let loaded = load_paths(vec![directory.path().join("missing.tif").into(), vector.into(), raster.into()], progress);
     assert_eq!(loaded.errors.len(), 1);
     assert_eq!(loaded.vectors.len(), 1);

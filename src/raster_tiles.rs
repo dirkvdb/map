@@ -497,17 +497,8 @@ mod tests {
         eprintln!("{label}: {} tiles, median {:?}, p90 {:?}", expected.len(), times[15], times[27]);
     }
 
-    pub(super) fn coverage_source(path: &Path, [west, south, east, north]: [f64; 4]) -> Result<Arc<RasterSource>> {
-        crate::raster_source::test_support::write_raster(path, 4326, 1)?;
-        let mut dataset = gdal::Dataset::open_ex(
-            path,
-            gdal::DatasetOptions {
-                open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE | gdal::GdalOpenFlags::GDAL_OF_RASTER,
-                ..Default::default()
-            },
-        )?;
-        dataset.set_geo_transform(&[west, (east - west) / 64.0, 0.0, north, 0.0, (south - north) / 64.0])?;
-        dataset.close()?;
+    pub(super) fn coverage_source(path: &Path, bounds: [f64; 4]) -> Result<Arc<RasterSource>> {
+        crate::raster_fixture::write(path, &crate::raster_fixture::geographic(bounds, 1)?)?;
         Ok(RasterSource::open(path)?.remove(0))
     }
 

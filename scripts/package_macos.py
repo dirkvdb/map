@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and verify Map's macOS app and DMG using devenv's static libraries."""
+"""Build and verify Map's macOS app and DMG using the Apple toolchain."""
 
 import argparse
 import os
@@ -14,7 +14,7 @@ from xml.parsers.expat import ExpatError
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SETUP_VARIABLES = (
-    "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "GDAL_HOME", "CARGO_TARGET_DIR", "CC", "CXX", "SDKROOT",
+    "CARGO_TARGET_DIR", "CC", "CXX", "SDKROOT",
 )
 DEPENDENCY = re.compile(
     r"[ \t]+(.+?) \(compatibility version [0-9]+(?:\.[0-9]+)*, "
@@ -33,20 +33,9 @@ def capture(command, env, root):
 def package_environment(environ, root):
     if platform.system() != "Darwin":
         raise ValueError("macOS packaging requires Darwin")
-    required = ("MAP_PACKAGE_PKG_CONFIG_PATH", "MAP_PACKAGE_GDAL_HOME", "MAP_PACKAGE_LIBRARY_PATH")
-    missing = [name for name in required if not environ.get(name, "").strip()]
-    if missing:
-        raise ValueError("Missing devenv configuration: " + ", ".join(missing) + "; run just dmg")
-
     root = Path(root).resolve()
     env = dict(environ)
     env.update({
-        "PKG_CONFIG_PATH": env["MAP_PACKAGE_PKG_CONFIG_PATH"],
-        "PKG_CONFIG_LIBDIR": env["MAP_PACKAGE_PKG_CONFIG_PATH"],
-        "PKG_CONFIG_ALL_STATIC": "1",
-        "GDAL_HOME": env["MAP_PACKAGE_GDAL_HOME"],
-        "GDAL_STATIC": "1",
-
         "CARGO_TARGET_DIR": str(root / "dist/build/devenv"),
 
         # Stripped release proc-macros fail to load with this Rust/Apple linker combination.
@@ -93,20 +82,17 @@ def configure_rustflags(env, native_linker):
         flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f") if env["CARGO_ENCODED_RUSTFLAGS"] else []
     else:
         flags = shlex.split(env.get("RUSTFLAGS", ""))
-    flags.extend(f"-Lnative={path}" for path in env["MAP_PACKAGE_LIBRARY_PATH"].split(":") if path)
     flags.append(f"-Clink-arg=-fuse-ld={native_linker}")
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
     env.pop("RUSTFLAGS", None)
 
 
-def check_environment(env, root):
+def check_environment(env):
     for name in SETUP_VARIABLES:
         print(f"{name}={env.get(name, '<unset>')}")
     for name in sorted(env):
         if name.startswith("CARGO_TARGET_") and name.endswith("_LINKER"):
             print(f"{name}={env[name]}")
-    command = ["pkg-config", "--static", "--libs", "gdal"]
-    print(f"{' '.join(command)}:\n{capture(command, env, root)}")
 
 
 def parse_dependencies(output, binary):
@@ -202,7 +188,7 @@ def main():
     try:
         env = package_environment(os.environ, PROJECT_ROOT)
         if args.check:
-            check_environment(env, PROJECT_ROOT)
+            check_environment(env)
         else:
             build_dmg(env, PROJECT_ROOT)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
