@@ -56,6 +56,8 @@ class PackageEnvironmentTests(unittest.TestCase):
             "PKG_CONFIG_LIBDIR": CONFIG["pkgConfigPath"],
             "PKG_CONFIG_ALL_STATIC": "1",
             "PKG_CONFIG_ALLOW_CROSS": "1",
+            "RUST_FONTCONFIG_DLOPEN": "1",
+            "FREETYPE2_NO_PKG_CONFIG": "1",
 
             "CARGO_TARGET_DIR": str(work / "target"),
             "TMPDIR": str(work / "tmp"),

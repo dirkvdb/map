@@ -33,9 +33,6 @@ let
   libraryPath = lib.makeLibraryPath (
     map (package: package // { outputSpecified = false; }) libraries
   );
-  # GPUI's unused font-kit backend still probes fontconfig at build time. Its
-  # native metadata is sufficient; the ELF guard rejects any runtime leakage.
-  pkgConfigInputs = libraries ++ lib.closePropagation [ pkgs.fontconfig ];
   compiler = targetPkgs.stdenv.cc;
   prefix = compiler.targetPrefix;
   # rustc passes this erratum workaround to AArch64 linkers, but Zig's driver
@@ -80,13 +77,11 @@ pkgs.writeText "map-linux-package.json" (
     cc = "${compiler}/bin/${prefix}cc";
     cxx = "${compiler}/bin/${prefix}c++";
     ar = "${compiler}/bin/${prefix}ar";
-    # Some dependencies (including zlib 1.4) install metadata under share.
-    pkgConfigPath =
-      lib.concatMapStringsSep ":" (dir: lib.makeSearchPathOutput "dev" dir pkgConfigInputs)
-        [
-          "lib/pkgconfig"
-          "share/pkgconfig"
-        ];
+
+    pkgConfigPath = lib.concatMapStringsSep ":" (dir: lib.makeSearchPathOutput "dev" dir libraries) [
+      "lib/pkgconfig"
+      "share/pkgconfig"
+    ];
     inherit libraryPath;
     includePaths = map (package: "${lib.getDev package}/include") libraries;
 

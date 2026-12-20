@@ -82,6 +82,10 @@ def package_environment(config, environ, root):
         "PKG_CONFIG_LIBDIR": config["pkgConfigPath"],
         "PKG_CONFIG_ALL_STATIC": "1",
         "PKG_CONFIG_ALLOW_CROSS": "1",
+        # GPUI uses Cosmic Text; font-kit's matching code needs no native font libraries.
+        # Skip the Fontconfig link and build FreeType's bundled sources with Zig.
+        "RUST_FONTCONFIG_DLOPEN": "1",
+        "FREETYPE2_NO_PKG_CONFIG": "1",
 
         "CARGO_TARGET_DIR": str(work / "target"),
         # nixpkgs' Zig wrapper places its cache under TMPDIR, not XDG_CACHE_HOME.
