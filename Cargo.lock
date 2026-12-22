@@ -2595,12 +2595,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "geo-straight-skeleton"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fa81297af607f4dfc27767c772b82022282574b739bcf126751a568ff50db56"
-
-[[package]]
 name = "geo-traits"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5499,9 +5493,9 @@ dependencies = [
 
 [[package]]
 name = "mln-rs"
-version = "0.0.27"
+version = "0.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "480d8d027163f53481d46b482014d7c2c187e93c005fc56c9147846ddcdaeeba"
+checksum = "cf2c01ba10c7147b0387946d92d550fc444043cc9a53351b8bd3eb6969dbdf75"
 dependencies = [
  "geo-types",
  "geojson",
@@ -5517,35 +5511,52 @@ dependencies = [
 
 [[package]]
 name = "mln-rs-builtins"
-version = "0.0.27"
+version = "0.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85f6864c1b99eaedd5b8b7caa50dcf3ace7cd86c3979c2c4027acadbcf7e044c"
+checksum = "8e5dec5b15cc384bbb57ef54760a1eb18ab402078728b8c593295c83d0c409b9"
 dependencies = [
+ "block2 0.6.2",
  "bytemuck",
+ "dispatch2",
  "earcut",
  "geo-index",
- "geo-straight-skeleton",
  "geo-types",
  "geojson",
  "glam",
  "half",
  "js-sys",
+ "libc",
+ "libloading",
  "mln-rs-engine",
  "mln-rs-gfx",
  "mln-rs-style",
  "mln-rs-wire",
+ "objc2 0.6.5",
+ "objc2-av-foundation",
+ "objc2-core-foundation",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-io-surface",
+ "ohos-media-sys",
+ "ohos-sys-opaque-types",
+ "ohos-window-sys",
  "parking_lot",
  "serde_json",
  "smallvec",
  "thiserror 2.0.21",
  "tracing",
+ "wasm-bindgen",
+ "web-sys",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
 name = "mln-rs-engine"
-version = "0.0.27"
+version = "0.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a576b366cb72074e25b0a6ea58cabd51ff5b431afd3d27b4a69e84e25a6cc2ca"
+checksum = "9d9790839ef12b1c6e93bf2661f36b7b37363b5f0a76501d0e5127a7705b6c18"
 dependencies = [
  "ab_glyph_rasterizer",
  "block2 0.6.2",
@@ -5612,13 +5623,15 @@ dependencies = [
 
 [[package]]
 name = "mln-rs-gfx"
-version = "0.0.27"
+version = "0.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c86aa9364911038d02c9a447c9d1a9e795616145796364dac48a8640cab528f9"
+checksum = "c91a4ef3cb5adb62b6518b4d960a8eeb7ceb5dc5f80ac599d836d6255b4192be"
 dependencies = [
  "bytemuck",
  "foldhash 0.2.0",
  "js-sys",
+ "libloading",
+ "ohos-window-sys",
  "parking_lot",
  "raw-window-handle",
  "slotmap",
@@ -5629,15 +5642,15 @@ dependencies = [
 
 [[package]]
 name = "mln-rs-plugin"
-version = "0.0.27"
+version = "0.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ade4569bb361375e5c1edfd306e78baf38d08f2cc5448c554b96e9f4c9887db5"
+checksum = "fae64d955ebf70f058171c2dae85ce2558162a8d70c2551284a5ad62c4c801fd"
 
 [[package]]
 name = "mln-rs-style"
-version = "0.0.27"
+version = "0.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfb752a8de17a7c904d526185277ee6e9bfbe4cf66c3a182d96deb6c8209e1df"
+checksum = "f927dbc54b808862513270ebcd7f50db0b8e77bd32cb28b057b99f642a0c3361"
 dependencies = [
  "cheap-ruler",
  "fixed_decimal",
@@ -5672,9 +5685,9 @@ dependencies = [
 
 [[package]]
 name = "mln-rs-style-derive"
-version = "0.0.27"
+version = "0.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08e9ffa321d485a72f95bca7f2f832e785fb7490a95e388b249cc152c33b51f0"
+checksum = "8b761b1e803fdaf134b71b73f41a97a7049afe544d3ff249316dbcd7c2f7f318"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -5684,9 +5697,9 @@ dependencies = [
 
 [[package]]
 name = "mln-rs-webgpu"
-version = "0.0.27"
+version = "0.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac07fe0f0f7b9e646767dee2aa8bfabd5975fd5e756e9a764612276926afacfe"
+checksum = "2434c195f264a4c8e633cf5516fbae78f47e81ed16d190674c6237a314ef05b6"
 dependencies = [
  "js-sys",
  "mln-rs-gfx",
@@ -5698,9 +5711,9 @@ dependencies = [
 
 [[package]]
 name = "mln-rs-wgpu"
-version = "0.0.27"
+version = "0.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3caa8575e3d27d573db889c48d5215169197788ef7aa870e770640d9fd92238e"
+checksum = "5d0449c2dc20af52a8a7c3f0495742620f8c206f1b54995668d7a6ef2622dbe3"
 dependencies = [
  "mln-rs-gfx",
  "parking_lot",
@@ -5711,9 +5724,9 @@ dependencies = [
 
 [[package]]
 name = "mln-rs-wire"
-version = "0.0.27"
+version = "0.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "850e15274bb65733ca9e6e9da46f5d14126e9576f0049d7152083cd8fd0c83b2"
+checksum = "57f40e871b6598f34396cc8cc07796f274c0c9efe9f0d452101df0798fb75c86"
 dependencies = [
  "bytemuck",
  "foldhash 0.2.0",
@@ -5727,9 +5740,9 @@ dependencies = [
 
 [[package]]
 name = "mln-rs-wire-derive"
-version = "0.0.27"
+version = "0.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49aaaadc37da9cb197a339e49eeb5c7e43aaf582b6a9a4cb55e4d8d0542ecda7"
+checksum = "c61db78c22534ad2f556996cc70c988aac66969029297949bb35ae60522ce65b"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -6176,6 +6189,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-av-foundation"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "478ae33fcac9df0a18db8302387c666b8ef08a3e2d62b510ca4fc278a384b6c0"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-cloud-kit"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6184,6 +6212,28 @@ dependencies = [
  "bitflags 2.13.2",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-core-audio"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1eebcea8b0dbff5f7c8504f3107c68fc061a3eb44932051c8cf8a68d969c3b2"
+dependencies = [
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-core-audio-types"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a89f2ec274a0cf4a32642b2991e8b351a404d290da87bb6a9a9d8632490bd1c"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
 ]
 
 [[package]]
@@ -6255,6 +6305,21 @@ checksum = "e5d563b38d2b97209f8e861173de434bd0214cf020e3423a52624cd1d989f006"
 dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-core-media"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05ec576860167a15dd9fce7fbee7512beb4e31f532159d3482d1f9c6caedf31d"
+dependencies = [
+ "bitflags 2.13.2",
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-core-audio",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-core-video",
 ]
 
 [[package]]
@@ -6450,6 +6515,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "ohos-media-sys"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9679c0e43cbdab8a67180faaffceaa6afdf8d514ce114279a047a4687fa084cf"
+dependencies = [
+ "ohos-sys-opaque-types",
+]
+
+[[package]]
+name = "ohos-sys-opaque-types"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9bcb2b286419c28f51401c39807cd035999472e8fd07b23878209eebd990851"
+
+[[package]]
+name = "ohos-window-sys"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6263766ab027f14250d6e8a42dd4686a6c22b23e9ca40a8c643837b137bb7b6f"
+dependencies = [
+ "ohos-sys-opaque-types",
 ]
 
 [[package]]

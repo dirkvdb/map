@@ -28,7 +28,7 @@ pub(super) fn registry() -> Result<Arc<Registry>> {
 pub(super) fn style_layer(id: &str, state: &NumericState, registry: &Registry) -> StyleLayer {
     let mut style = LayerStyle::<NumericStyle>::new(id.to_owned(), String::new());
     style.extra = Some(state.clone());
-    StyleLayer::from_style(Arc::new(style), registry.functions().clone())
+    StyleLayer::from_style(Arc::new(style), registry.style())
 }
 
 struct NumericStyle;
