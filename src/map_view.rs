@@ -113,7 +113,7 @@ impl MapDrag {
             return None;
         }
         self.prune(now);
-        let (first_time, first) = self.samples.front()?;
+        let (first_time, first) = self.coast_start()?;
         let (last_time, last) = self.samples.back()?;
         // Bound velocity for very short gestures and synthetic input bursts.
         let seconds = last_time.duration_since(*first_time).as_secs_f64().max(1.0 / 240.0);
@@ -128,6 +128,25 @@ impl MapDrag {
             velocity: (velocity.0 * scale, velocity.1 * scale),
             sampled_at: now,
         })
+    }
+
+    fn coast_start(&self) -> Option<&(Instant, Point<Pixels>)> {
+        let samples = self.samples.iter().rev();
+        let mut steps = samples.clone().zip(samples.skip(1));
+        let (_, last) = self.samples.back()?;
+        let (_, start) = steps.find(|(newer, older)| newer.1 != older.1)?;
+        let direction = *last - start.1;
+        // Smooth over the last run of motion, not over an earlier drag in the opposite direction.
+        Some(
+            steps
+                .take_while(|(newer, older)| {
+                    let delta = newer.1 - older.1;
+                    f32::from(delta.x) * f32::from(direction.x) + f32::from(delta.y) * f32::from(direction.y) >= 0.0
+                })
+                .map(|(_, older)| older)
+                .last()
+                .unwrap_or(start),
+        )
     }
 }
 
@@ -3757,6 +3776,17 @@ mod tests {
         drag.record(point(px(40.0), px(-20.0)), now + Duration::from_millis(50));
         let coast = drag.release(now + Duration::from_millis(60)).unwrap();
         assert_eq!(coast.velocity, (800.0, -400.0));
+    }
+
+    #[test]
+    fn release_after_reversing_follows_the_final_drag_direction() {
+        let now = Instant::now();
+        let mut drag = MapDrag::new(point(px(0.0), px(0.0)), now);
+        drag.record(point(px(60.0), px(0.0)), now + Duration::from_millis(40));
+        drag.record(point(px(50.0), px(0.0)), now + Duration::from_millis(60));
+        drag.record(point(px(40.0), px(0.0)), now + Duration::from_millis(80));
+        let coast = drag.release(now + Duration::from_millis(90)).unwrap();
+        assert_eq!(coast.velocity, (-500.0, 0.0));
     }
 
     #[test]

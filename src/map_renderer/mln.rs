@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, ensure};
 use image::RgbaImage;
 use mln_rs::mln_engine::RenderMode;
-use mln_rs::mln_engine::camera::{CameraSettingsOptions, ConstrainMode, PitchLimit};
+use mln_rs::mln_engine::camera::{BearingLimit, CameraSettingsOptions, ConstrainMode, PitchLimit};
 use mln_rs::mln_engine::geo::ScreenCoordinate;
 use mln_rs::mln_engine::map::MapEvent;
 use mln_rs::mln_style::bitmap::PremultipliedImage;
@@ -488,9 +488,10 @@ fn create_map(context: &MlnContext, viewport: Viewport, unconstrained: bool) -> 
         constrain_mode: constrain_mode(unconstrained),
         ..Default::default()
     })?;
-    // Keep the renderer's pitch limit in sync with MapCamera at every zoom.
+    // Match MapCamera: fixed pitch limit and no north-up lock at low zoom.
     map.set_camera_settings(&CameraSettingsOptions {
         max_pitch: Some(PitchLimit::Fixed(MAX_PITCH)),
+        bearing: Some(BearingLimit::Free),
         ..Default::default()
     })?;
     Ok(map)

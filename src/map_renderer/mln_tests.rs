@@ -51,6 +51,21 @@ fn map_accepts_tilt_when_zoomed_out_to_full_world_bounds() -> Result<()> {
 }
 
 #[test]
+fn map_accepts_rotation_when_zoomed_out_to_full_world_bounds() -> Result<()> {
+    let viewport = request().viewport;
+    let mut camera = MapCamera::fit_bounds([-180.0, -85.0, 180.0, 85.0], f64::from(viewport.width.get()), f64::from(viewport.height.get()));
+    let context = mln_rs::context(&Default::default())?;
+    let mut map = create_map(&context, viewport, false)?;
+    map.update_camera(&camera.mln_update()?);
+
+    camera.rotate(80.0);
+    map.update_camera(&camera.mln_update()?);
+    let bearing = map.camera().bearing;
+    assert!((bearing - 40.0).abs() < 1e-6, "Expected 40° bearing at world zoom, got {bearing}°");
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a native graphics device"]
 fn rust_worker_renders_and_recreates_for_viewport_scale() -> Result<()> {
     let mut renderer = worker()?;
