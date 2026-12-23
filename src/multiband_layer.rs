@@ -1050,7 +1050,7 @@ mod tests {
 
     fn gpu_device() -> Result<(wgpu::Device, wgpu::Queue)> {
         futures_lite::future::block_on(async {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
             let adapter = instance.request_adapter(&Default::default()).await?;
             adapter
                 .request_device(&Default::default())
@@ -1116,6 +1116,17 @@ mod tests {
             ensure!(Instant::now() < deadline, "Multiband layer did not finish loading before deadline");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn gpu_single_layer_fallback_binds_as_texture_array() -> Result<()> {
+        let (device, _) = gpu_device()?;
+        let pipeline = MultibandPipeline::new(&device, (wgpu::TextureFormat::Rgba8Unorm, None, false, false));
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _tile = pipeline.draw_tile(&device, [None; 3], [None; 3]);
+        let error = futures_lite::future::block_on(scope.pop());
+        ensure!(error.is_none(), "Single-layer fallback binding failed: {error:?}");
+        Ok(())
     }
 
     #[test]

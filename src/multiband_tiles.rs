@@ -205,7 +205,8 @@ pub(super) fn texture(device: &wgpu::Device, size: u32, layers: u32) -> wgpu::Te
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        texture_binding_view_dimension: None,
+        // OpenGL otherwise defaults single-layer textures to non-array bindings.
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
         format: wgpu::TextureFormat::R32Uint,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
