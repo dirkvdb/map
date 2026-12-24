@@ -89,6 +89,17 @@
           preCheck = ''
             # The build sandbox does not expose the host's trusted certificates.
             export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+          ''
+          + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            # Tests run before the installed wrapper can supply the Vulkan loader.
+            export LD_LIBRARY_PATH="${
+              pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ]
+            }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            export VK_DRIVER_FILES=${pkgs.mesa}/share/vulkan/icd.d
+            export VK_LOADER_DRIVERS_DISABLE='lvp*'
+            export WGPU_BACKEND=vulkan
+            XDG_RUNTIME_DIR=$(mktemp -d)
+            export XDG_RUNTIME_DIR
           '';
 
           postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
