@@ -42,7 +42,7 @@ fn fade_image(layer: &mut MultibandLayer, elapsed: Duration) -> Result<image::Rg
     let request = layer.request.clone().unwrap();
     let visible = visible_tiles(&parameters(0.0), &request.bands()[0]);
     let (device, queue) = (layer.device.clone(), layer.queue.clone());
-    paint(&device, &queue, |pass| layer.draw_frame(pass, &parameters(0.0), &request, &visible, frame))
+    paint(&device, &queue, |pass| layer.draw_frame(pass, &parameters(0.0), &request, visible, frame))
 }
 
 #[test]

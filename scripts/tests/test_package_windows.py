@@ -2,6 +2,7 @@
 
 import json
 import os
+import platform
 import struct
 import subprocess
 import sys
@@ -228,7 +229,10 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0], ["devenv", "build", "outputs.windows-package"])
 
 
-@unittest.skipUnless(os.environ.get("MAP_RUN_NATIVE_TESTS") == "1", "requires Nix/MinGW native tools")
+@unittest.skipUnless(
+    platform.system() == "Linux" and platform.machine() == "x86_64" and os.environ.get("MAP_RUN_NATIVE_TESTS") == "1",
+    "native MinGW checks require x86_64 Linux and MAP_RUN_NATIVE_TESTS=1",
+)
 class NativeIconTests(unittest.TestCase):
     def test_mingw_includes_static_pthread_archive(self):
         config = packaging.load_config(packaging.PROJECT_ROOT, packaging.tool_environment(os.environ))

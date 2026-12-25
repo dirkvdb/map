@@ -66,6 +66,36 @@ fn gpu_sparse_window_fades_in_the_correct_band_after_a_gap() -> Result<()> {
     }
     let result = image(&mut layer, 0.0)?;
     assert_eq!(result.get_pixel(32, 32).0, [64; 4]);
+    layer.set_playback(tests::request(&bands, 1.0, 2).with_style(style), 1.0);
+    assert_eq!(image(&mut layer, 0.0)?, result, "The outgoing fractional endpoint alone can supply pixels");
+    layer.set_reduce_motion(true);
+    let writes = layer.uniform_writes;
+    assert!(image(&mut layer, 0.0)?.pixels().all(|pixel| pixel[3] == 0));
+    assert_eq!(layer.uniform_writes, writes, "An absent band needs no GPU draw");
+    layer.set_debug(true);
+    image(&mut layer, 0.0)?;
+    assert!(layer.uniform_writes > writes, "Empty tiles still draw debug boundaries");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a native graphics device"]
+fn gpu_window_eviction_preserves_bindings_for_other_tiles() -> Result<()> {
+    let (_directory, bands) = tiles::cog_fixture(3)?;
+    let (device, queue) = device()?;
+    let mut layer = MultibandLayer::new(device, queue)?;
+    layer.set_playback(command(&bands, 1), 1.0);
+    let visible = visible_tiles(&parameters(0.0), &bands[0]);
+    seed(&mut layer, &visible, Some(80.0))?;
+    image(&mut layer, 0.0)?;
+    let victim = visible[0].canonical();
+    layer.coverage.remove(&victim);
+    layer.make_room(MAX_GRID_BYTES - layer.cache_bytes + 1);
+    assert!(!layer.cache.contains_key(&WindowKey { tile: victim, start: 0 }));
+    assert!(!layer.draws.is_empty());
+    for tile in visible {
+        assert_eq!(layer.draws.contains_key(&tile), tile.canonical() != victim);
+    }
     Ok(())
 }
 

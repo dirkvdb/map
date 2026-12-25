@@ -671,6 +671,17 @@ fn gpu_extrusion_height_clamps_or_omits_and_zero_maximum_matches_flat_rendering(
 }
 
 #[test]
+fn extrusion_triangles_select_their_flat_lighting_corner() {
+    let [top, north, east, south, west] = EXTRUSION_INDICES.as_chunks::<6>().0 else {
+        panic!("Expected five faces");
+    };
+    assert!(top[0] >= 4 && top[3] >= 4);
+    for (wall, corner) in [(north, 1), (east, 3), (south, 2), (west, 0)] {
+        assert_eq!([wall[0], wall[3]], [corner; 2]);
+    }
+}
+
+#[test]
 fn extrusion_indices_wind_top_and_four_walls_outward() {
     assert_eq!(EXTRUSION_INDICES.len(), 30, "Five faces, two triangles per face");
     let corners: std::collections::BTreeSet<_> = EXTRUSION_INDICES.into_iter().collect();

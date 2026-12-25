@@ -14,8 +14,17 @@ test_release test_name='':
 
 test: test_release
 
+cargo_run := 'cargo run --locked --release --'
+runner := if env('WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER', '1') == '0' {
+    cargo_run
+} else if path_exists('/run/opengl-driver/share/vulkan/icd.d/aurora_icd.aarch64.json') == 'true' {
+    'python3 scripts/run_asahi.py'
+} else {
+    cargo_run
+}
+
 run args='':
-    cargo run --locked --release -- {{ args }}
+    {{ runner }} {{ args }}
 
 [windows]
 set shell := ["pwsh", "-NoLogo", "-NoProfile", "-Command"]

@@ -1,10 +1,7 @@
 struct Vertex {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
-    // Face coordinates only identify the normal. Perspective extrapolation in
-    // derivative helper lanes can flip it on subpixel triangles.
-    @location(1) @interpolate(linear) local_position: vec3<f32>,
-    @location(2) horizon: f32,
+    @location(1) horizon: f32,
 };
 
 fn cell_sample(cell: vec2<u32>, stride: vec2<u32>, grid: vec2<u32>) -> RasterSample {
@@ -47,10 +44,16 @@ fn extruded_vertex(@builtin(vertex_index) ix: u32, @builtin(instance_index) inst
     let end = vec2<f32>(min((cell + vec2(1u)) * stride, grid));
     let size = vec2<f32>(grid);
     // Bits 0/1 choose x/y; bit 2 chooses ground (0) or sampled height (1).
-    let local = vec3(f32(ix & 1u), f32((ix >> 1u) & 1u), f32((ix >> 2u) & 1u));
-    let uv = mix(start, end, local.xy) / size;
+    let corner = vec2<f32>(f32(ix & 1u), f32((ix >> 1u) & 1u));
+    let uv = mix(start, end, corner) / size;
     var height = sample.height;
+    out.color = sample.color;
     if ix < 4u {
+        // The index buffer selects one ground corner per wall for flat shading.
+        // Fixed northwest lighting (west, north, south, east) avoids unreliable
+        // screen derivatives on clipped triangles. Tops keep their palette color.
+        let illumination = array(0.78, 0.88, 0.32, 0.42);
+        out.color = vec4(sample.color.rgb * illumination[ix], sample.color.a);
         // A wall is hidden inside its neighbor's column below that column's top.
         // Lift each ground corner to the lowest of the four columns sharing it,
         // so walls cover only exposed height differences instead of rasterizing
@@ -65,33 +68,18 @@ fn extruded_vertex(@builtin(vertex_index) ix: u32, @builtin(instance_index) inst
     }
     out.position = project_volume(uv, height);
     out.horizon = globe_horizon(uv, height);
-    out.color = sample.color;
-    out.local_position = local;
     return out;
-}
-
-fn extruded_color(in: Vertex) -> vec4<f32> {
-    // Derivatives recover a constant face normal without duplicating the eight
-    // shared corners for per-face vertex normals. Evaluate before any discard.
-    let normal = normalize(cross(dpdx(in.local_position), dpdy(in.local_position)));
-    // Wrapped northwest light keeps every wall readable and distinct, including
-    // the sides facing away from the light. Upward faces retain exact LUT colors.
-    let light = vec3(-0.45, -0.7, 1.0);
-    let illumination = clamp(0.6 + 0.4 * dot(normal, light), 0.0, 1.0);
-    // Shade premultiplied RGB only; opacity and nodata depth behavior are unchanged.
-    return vec4(in.color.rgb * illumination, in.color.a);
 }
 
 // Mercator volumes never discard: transparent cells are already collapsed by
 // the vertex shader, and without discard early depth tests reject hidden walls.
 @fragment
 fn extruded_fragment(in: Vertex) -> @location(0) vec4<f32> {
-    return extruded_color(in);
+    return in.color;
 }
 
 @fragment
 fn extruded_globe_fragment(in: Vertex) -> @location(0) vec4<f32> {
-    let color = extruded_color(in);
     if globe_hidden(in.horizon) { discard; }
-    return color;
+    return in.color;
 }

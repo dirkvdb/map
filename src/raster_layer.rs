@@ -58,12 +58,13 @@ const BAND_FADE: Duration = Duration::from_millis(180);
 
 // Corner bits encode x/y/z, matching raster_extrusion.wgsl. No bottom face.
 // Outward faces project clockwise in the map's south-positive tile coordinates.
+// Both triangles of each wall start at the same ground corner for flat lighting.
 const EXTRUSION_INDICES: [u16; 30] = [
     4, 5, 6, 6, 5, 7, // top
-    0, 1, 4, 4, 1, 5, // north
-    1, 3, 5, 5, 3, 7, // east
-    3, 2, 7, 7, 2, 6, // south
-    2, 0, 6, 6, 0, 4, // west
+    1, 4, 0, 1, 5, 4, // north
+    3, 5, 1, 3, 7, 5, // east
+    2, 7, 3, 2, 6, 7, // south
+    0, 6, 2, 0, 4, 6, // west
 ];
 
 #[cfg(test)]
@@ -460,7 +461,7 @@ impl RasterLayer {
         // would double opacity and let old data show through new nodata.
         let ready = !self.waiting || self.previous.is_some();
         let visible = retained_zoom_tiles(&mut self.displayed, visible, ready);
-        self.draw_visible_tiles(pass, parameters, &source, &visible, blend);
+        self.draw_visible_tiles(pass, parameters, &source, visible, blend);
         self.evict();
     }
 
@@ -476,14 +477,13 @@ impl RasterLayer {
         }
     }
 
-    fn draw_tiles(&self, parameters: &RasterFrame, source: &RasterSource, visible: &[VisibleTile]) -> Vec<VisibleTile> {
+    fn draw_tiles(&self, parameters: &RasterFrame, source: &RasterSource, mut tiles: Vec<VisibleTile>) -> Vec<VisibleTile> {
         let height = self.extrusion_animation.height(effective_height(source));
         let previous = self
             .previous
             .as_ref()
             .map_or((source, height), |previous| (previous.source.as_ref(), effective_height(&previous.source)));
         let sources = [(source, height), previous];
-        let mut tiles = visible.to_vec();
         if sources.iter().any(|(_, height)| *height > 0.0) {
             let height = extrusion_view::maximum_height(parameters, &sources);
             tiles.retain(extrusion_view::visibility_filter(parameters, height));
@@ -549,10 +549,10 @@ impl RasterLayer {
             let tile = tile.canonical();
             if let Some(cached) = self.cache.get_mut(&tile) {
                 cached.used = self.frame;
+                continue;
             }
             self.request(tile);
             if !loading_replacement
-                && !self.cache.contains_key(&tile)
                 && self.cached_ancestor(tile).is_none()
                 && let Some(parent) = tile.parent()
             {
@@ -561,7 +561,7 @@ impl RasterLayer {
         }
     }
 
-    fn draw_visible_tiles(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame, source: &RasterSource, visible: &[VisibleTile], blend: f32) {
+    fn draw_visible_tiles(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame, source: &RasterSource, visible: Vec<VisibleTile>, blend: f32) {
         let Some(pipeline) = &mut self.pipeline else { return };
         let previous_source = self.previous.as_ref().map_or(source, |previous| &previous.source);
         for (ix, source) in [source, previous_source].into_iter().enumerate() {
@@ -572,18 +572,27 @@ impl RasterLayer {
                 pipeline.presets[ix] = Some(key);
             }
         }
-        pass.set_pipeline(&pipeline.pipeline);
+        let current_height = self.extrusion_animation.height(effective_height(source));
+        let previous_height = self.previous.as_ref().map_or(current_height, |previous| effective_height(&previous.source));
+        let height = previous_height * (1.0 - blend) + current_height * blend;
+        pass.set_pipeline(if height > 0.0 { &pipeline.extrusion_pipeline } else { &pipeline.pipeline });
         let visible_set: HashSet<_> = visible.iter().copied().collect();
         self.draws.retain(|tile, _| visible_set.contains(tile));
         for visible_tile in self.draw_tiles(parameters, source, visible) {
-            self.draw_visible_tile(pass, parameters, source, visible_tile, blend);
+            self.draw_visible_tile(pass, parameters, source, visible_tile, blend, [previous_height, current_height, height]);
         }
     }
 
-    fn draw_visible_tile(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame, source: &RasterSource, visible_tile: VisibleTile, blend: f32) {
+    fn draw_visible_tile(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        parameters: &RasterFrame,
+        source: &RasterSource,
+        visible_tile: VisibleTile,
+        blend: f32,
+        [previous_height, current_height, height]: [f32; 3],
+    ) {
         let opacity = self.draw_opacity();
-        let current_height = self.extrusion_animation.height(effective_height(source));
-        let previous_height = self.previous.as_ref().map_or(current_height, |previous| effective_height(&previous.source));
         let tile = visible_tile.canonical();
         let sampled = self.cached_ancestor(tile);
         let previous_sampled = self.previous.as_ref().and_then(|previous| previous.sampled(tile));
@@ -609,10 +618,8 @@ impl RasterLayer {
         let uv = sampled.map_or([0.0, 0.0, 1.0, 1.0], |sampled| parent_uv(tile, sampled));
         let previous_uv = previous_sampled.map_or([0.0, 0.0, 1.0, 1.0], |sampled| parent_uv(tile, sampled));
         let grid = extrusion_grid(texture.map(|t| t.size), uv, previous_texture.map(|t| t.size), previous_uv, blend);
-        let height = previous_height * (1.0 - blend) + current_height * blend;
         let mut extrusion = extrusion_uniform(parameters, source, grid, current_height);
         extrusion[3] = height;
-        pass.set_pipeline(if height > 0.0 { &pipeline.extrusion_pipeline } else { &pipeline.pipeline });
         let range = source.range();
         let previous_range = previous_source.range();
         let [scale_offset, previous_scale_offset] = [source, previous_source].map(|source| {
@@ -632,30 +639,27 @@ impl RasterLayer {
         let plan = geometry::projected_plan(parameters, &matrix, volume);
         let geometry = geometry::with_averaging(plan, flags, blend);
 
-        self.queue.write_buffer(
-            &draw.uniform,
-            0,
-            bytemuck::bytes_of(&DrawUniform {
-                matrix,
-                projection,
-                uv,
-                previous_uv,
-                range: [range.0, range.1],
-                previous_range: [previous_range.0, previous_range.1],
-                scale_offset,
-                previous_scale_offset,
-                diff: diff_uniform(source),
-                previous_diff: diff_uniform(previous_source),
-                opacity,
-                blend,
-                tile_size: (512.0 * parameters.zoom.exp2() / f64::from(1_u32 << tile.z)) as f32,
-                previous_extrusion_height: previous_height,
-                tile_id: [tile.z as u32, tile.x as u32, tile.y as u32, 0],
-                extrusion,
-                geometry,
-                clamp_colors: [u32::from(source.clamp_colors()), u32::from(previous_source.clamp_colors()), 0, 0],
-            }),
-        );
+        let uniform = DrawUniform {
+            matrix,
+            projection,
+            uv,
+            previous_uv,
+            range: [range.0, range.1],
+            previous_range: [previous_range.0, previous_range.1],
+            scale_offset,
+            previous_scale_offset,
+            diff: diff_uniform(source),
+            previous_diff: diff_uniform(previous_source),
+            opacity,
+            blend,
+            tile_size: (512.0 * parameters.zoom.exp2() / f64::from(1_u32 << tile.z)) as f32,
+            previous_extrusion_height: previous_height,
+            tile_id: [tile.z as u32, tile.x as u32, tile.y as u32, 0],
+            extrusion,
+            geometry,
+            clamp_colors: [u32::from(source.clamp_colors()), u32::from(previous_source.clamp_colors()), 0, 0],
+        };
+        self.queue.write_buffer(&draw.uniform, 0, bytemuck::bytes_of(&uniform));
         pass.set_bind_group(0, &draw.bindings, &[]);
         draw_pixels(pass, volume, geometry, &pipeline.extrusion_indices, projection, &matrix);
     }
@@ -989,11 +993,18 @@ pub(crate) fn extrusion_uniform(parameters: &RasterFrame, source: &RasterSource,
 }
 
 pub(crate) fn create_extrusion_indices(device: &wgpu::Device) -> wgpu::Buffer {
+    let mut faces = EXTRUSION_INDICES;
+    // OpenGL takes flat attributes from the last vertex instead of the first.
+    if device.adapter_info().backend == wgpu::Backend::Gl {
+        for triangle in faces.as_chunks_mut::<3>().0 {
+            triangle.rotate_left(1);
+        }
+    }
     // One fixed-size slot per hidden-wall mask. Preserve face order for depth ties.
     let mut slots = [[0u16; EXTRUSION_INDICES.len()]; 16];
     for (mask, slot) in slots.iter_mut().enumerate() {
         let mut offset = 0;
-        for (face, indices) in EXTRUSION_INDICES.as_chunks::<6>().0.iter().enumerate() {
+        for (face, indices) in faces.as_chunks::<6>().0.iter().enumerate() {
             if face == 0 || mask & (1 << (face - 1)) == 0 {
                 slot[offset..offset + 6].copy_from_slice(indices);
                 offset += 6;

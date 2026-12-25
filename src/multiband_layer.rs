@@ -106,7 +106,8 @@ pub struct MultibandLayer {
     workers: WindowWorkers<Option<WindowTexture>>,
     generation: u64,
     pending: HashSet<WindowKey>,
-    wanted: HashSet<WindowKey>,
+    // Every visible canonical tile needs the same small set of band windows.
+    wanted_starts: Vec<usize>,
     coverage: HashSet<Tile>,
     cache: HashMap<WindowKey, CachedWindow>,
     cache_bytes: usize,
@@ -151,7 +152,7 @@ impl MultibandLayer {
             workers,
             generation: 0,
             pending: HashSet::new(),
-            wanted: HashSet::new(),
+            wanted_starts: Vec::new(),
             coverage: HashSet::new(),
             cache: HashMap::new(),
             cache_bytes: 0,
@@ -276,7 +277,7 @@ impl MultibandLayer {
             if result.generation != self.generation || !self.pending.remove(&result.key) {
                 continue;
             }
-            if !self.wanted.contains(&result.key) {
+            if !self.wants_window(&result.key) {
                 continue;
             }
             let texture = match result.data {
@@ -304,7 +305,7 @@ impl MultibandLayer {
             && (self.band_fade.is_some()
                 || self.clock.is_buffering()
                 || !self.pending.is_empty()
-                || self.wanted.iter().any(|key| !self.cache.contains_key(key)))
+                || self.wanted_starts.iter().any(|&start| !self.window_ready(start)))
     }
 
     /// Feedback carries the accepted position, never the speculative buffered frame.
@@ -383,7 +384,7 @@ impl MultibandLayer {
         if self.retained.is_some() {
             self.draw_retained_frame(pass, parameters, request);
         } else {
-            self.draw_frame(pass, parameters, request, &visible, frame);
+            self.draw_frame(pass, parameters, request, visible, frame);
         }
         self.make_room(0);
     }
@@ -449,15 +450,14 @@ impl MultibandLayer {
     fn cancel_jobs(&mut self) {
         self.generation = self.workers.reset();
         self.pending.clear();
-        self.wanted.clear();
+        self.wanted_starts.clear();
     }
 
     fn update_coverage(&mut self, mut visible: Vec<VisibleTile>, now: Instant) -> Vec<VisibleTile> {
         let bytes_per_band = tiles::band_bytes(self.tile_size);
         // Reserve a third window for an accepted frame crossing into its prefetch.
         let tile_limit = (MAX_GRID_BYTES / (3 * bytes_per_band)).clamp(1, MAX_VISIBLE_TILES);
-        coarsen_coverage(&mut visible, tile_limit);
-        let coverage: HashSet<_> = visible.iter().map(|tile| tile.canonical()).collect();
+        let coverage = coarsen_coverage(&mut visible, tile_limit);
         let size = adaptive_window_size(self.window_size, self.max_window_size, bytes_per_band, coverage.len());
         let resized = size != self.window_size;
         let changed_zoom = self.coverage.iter().next().map(|tile| tile.z) != visible.first().map(|tile| tile.z);
@@ -493,62 +493,50 @@ impl MultibandLayer {
 
     fn frame_ready(&self, position: f64) -> bool {
         let frame = self.endpoints(position);
-        let starts = [window_start(frame.current, self.window_size), window_start(frame.next, self.window_size)];
-        self.coverage
-            .iter()
-            .all(|tile| starts.iter().all(|start| self.cache.contains_key(&WindowKey { tile: *tile, start: *start })))
+        let current = window_start(frame.current, self.window_size);
+        let next = window_start(frame.next, self.window_size);
+        self.window_ready(current) && (current == next || self.window_ready(next))
+    }
+
+    fn window_ready(&self, start: usize) -> bool {
+        self.coverage.iter().all(|&tile| self.cache.contains_key(&WindowKey { tile, start }))
+    }
+
+    fn wants_window(&self, key: &WindowKey) -> bool {
+        self.wanted_starts.contains(&key.start) && self.coverage.contains(&key.tile)
     }
 
     fn plan_windows(&mut self, proposed: f64) {
-        let Some(request) = &self.request else { return };
-        let count = request.bands().len();
-        let current = self.endpoints(self.clock.position());
-        let incoming = self.endpoints(proposed);
-        let start = window_start(incoming.current, self.window_size);
-        let mut starts = [
-            window_start(current.current, self.window_size),
-            window_start(current.next, self.window_size),
-            start,
-            window_start(incoming.next, self.window_size),
-            next_window(start, self.window_size, count),
-        ];
+        self.wanted_starts.clear();
+        let size = self.window_size;
         if let Some(fade) = &self.band_fade {
             // A fractional outgoing frame can span two windows. Reserve the
             // third for this fade's target; queued selections wait their turn.
-            starts = [
-                window_start(fade.from.current, self.window_size),
-                window_start(fade.from.next, self.window_size),
-                window_start(fade.to, self.window_size),
-                window_start(fade.from.current, self.window_size),
-                window_start(fade.to, self.window_size),
-            ];
-        }
-        self.wanted.clear();
-        for tile in &self.coverage {
-            for start in starts {
-                self.wanted.insert(WindowKey { tile: *tile, start });
-            }
-        }
-        for key in &self.wanted {
-            if let Some(cached) = self.cache.get_mut(key) {
-                cached.used = self.frame;
-            }
+            self.wanted_starts
+                .extend([fade.from.current, fade.from.next, fade.to].map(|band| window_start(band, size)));
+        } else if let Some(request) = &self.request {
+            let current = self.endpoints(self.clock.position());
+            let incoming = self.endpoints(proposed);
+            let start = window_start(incoming.current, size);
+            self.wanted_starts.extend([
+                window_start(current.current, size),
+                window_start(current.next, size),
+                start,
+                window_start(incoming.next, size),
+                next_window(start, size, request.bands().len()),
+            ]);
         }
     }
 
     fn schedule_windows(&mut self, request: &PlaybackRequest, visible: &[VisibleTile]) {
         let frame = self.endpoints(self.clock.position());
-        let mut starts: Vec<_> = self.wanted.iter().map(|key| key.start).collect();
-        starts.sort_unstable();
-        starts.dedup();
+        let current = window_start(frame.current, self.window_size);
+        let next = window_start(frame.next, self.window_size);
         // Finish the accepted frame everywhere before spending jobs on prefetch.
-        starts.sort_by_key(|start| {
-            (
-                *start != window_start(frame.current, self.window_size),
-                *start != window_start(frame.next, self.window_size),
-            )
-        });
-        for start in starts {
+        self.wanted_starts.sort_unstable_by_key(|&start| (start != current, start != next, start));
+        self.wanted_starts.dedup();
+        for index in 0..self.wanted_starts.len() {
+            let start = self.wanted_starts[index];
             for tile in visible {
                 self.request_window(request, WindowKey { tile: tile.canonical(), start });
             }
@@ -556,7 +544,11 @@ impl MultibandLayer {
     }
 
     fn request_window(&mut self, request: &PlaybackRequest, key: WindowKey) {
-        if self.cache.contains_key(&key) || self.pending.contains(&key) || self.pending.len() >= MAX_JOBS {
+        if let Some(cached) = self.cache.get_mut(&key) {
+            cached.used = self.frame;
+            return;
+        }
+        if self.pending.contains(&key) || self.pending.len() >= MAX_JOBS {
             return;
         }
         let Some(source) = request.bands().first() else { return };
@@ -586,15 +578,15 @@ impl MultibandLayer {
             let victim = self
                 .cache
                 .iter()
-                .filter(|(key, _)| !self.wanted.contains(key))
+                .filter(|(key, _)| !self.wants_window(key))
                 .min_by_key(|(_, cached)| cached.used)
                 .map(|(key, _)| *key);
             let Some(victim) = victim else { break };
             if let Some(cached) = self.cache.remove(&victim) {
                 self.cache_bytes -= cached.bytes();
             }
-            // Bind groups own texture references too; eviction must release them.
-            self.draws.clear();
+            // Only bindings that reference the evicted texture need rebuilding.
+            self.draws.retain(|_, draw| !draw.sampled.contains(&Some(victim)));
         }
     }
 
@@ -647,7 +639,14 @@ impl MultibandLayer {
         if self.debug { 1 + u32::from(self.clock.is_buffering()) } else { 0 }
     }
 
-    fn draw_frame(&mut self, pass: &mut wgpu::RenderPass<'_>, parameters: &RasterFrame, request: &PlaybackRequest, visible: &[VisibleTile], frame: Endpoints) {
+    fn draw_frame(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        parameters: &RasterFrame,
+        request: &PlaybackRequest,
+        mut tiles: Vec<VisibleTile>,
+        frame: Endpoints,
+    ) {
         let Some(source) = request.bands().get(frame.current) else { return };
         let Some(next) = request.bands().get(frame.next) else { return };
         let fade_from = self.band_fade.as_ref().map(|fade| fade.from);
@@ -663,27 +662,25 @@ impl MultibandLayer {
         } else {
             &pipeline.pipeline
         });
-        let mut tiles = visible.to_vec();
         if request.style().extrusion_for(source).0 {
             geometry::sort_tiles(parameters, &mut tiles);
         }
+        let starts = [frame.current, frame.next, fade_from.map_or(frame.current, |from| from.next)].map(|band| window_start(band, self.window_size));
         for tile in tiles {
-            let keys = [frame.current, frame.next, fade_from.map_or(frame.current, |from| from.next)].map(|band| WindowKey {
-                tile: tile.canonical(),
-                start: window_start(band, self.window_size),
-            });
-            let sampled = keys.map(|key| self.cache.get(&key).and_then(|cached| cached.texture.as_ref()).map(|_| key));
-            let textures = sampled.map(|key| key.and_then(|key| self.cache.get(&key)?.texture.as_ref()));
+            let canonical = tile.canonical();
+            let keys = starts.map(|start| WindowKey { tile: canonical, start });
+            let textures = keys.map(|key| self.cache.get(&key)?.texture.as_ref());
+            let sampled = std::array::from_fn(|i| textures[i].map(|_| keys[i]));
             let draw = self.draws.entry(tile).or_insert_with(|| pipeline.draw_tile(&self.device, sampled, textures));
             if draw.sampled != sampled {
                 *draw = pipeline.draw_tile(&self.device, sampled, textures);
             }
             let mut data = draw_uniform(parameters, tile, [source, next], frame, self.window_size, opacity, request.style());
             apply_band_fade(&mut data, fade_from, request, self.window_size);
-            paint_draw(&self.queue, pass, draw, data, debug_status, pipeline, parameters);
+            let _painted = paint_draw(&self.queue, pass, draw, data, debug_status, pipeline, parameters);
             #[cfg(test)]
             {
-                self.uniform_writes += 1;
+                self.uniform_writes += u64::from(_painted);
             }
         }
     }
@@ -725,16 +722,26 @@ fn paint_draw(
     debug_status: u32,
     pipeline: &MultibandPipeline,
     parameters: &RasterFrame,
-) {
-    data.layers[0] = u32::from(draw.layers[0][data.layers[0] as usize]);
-    data.layers[1] = u32::from(draw.layers[1][data.layers[1] as usize]);
-    data.outgoing[1] = f32::from(draw.layers[2][data.outgoing[1] as usize]);
+) -> bool {
+    let current = draw.layers[0][data.layers[0] as usize];
+    let next = draw.layers[1][data.layers[1] as usize];
+    let outgoing = draw.layers[2][data.outgoing[1] as usize];
+    // Missing slots contribute neither color nor depth, even for an entire
+    // extrusion grid. A fractional outgoing fade can still supply pixels.
+    let has_outgoing = data.outgoing[0] > 0.0 && outgoing != u8::MAX;
+    if debug_status == 0 && current == u8::MAX && next == u8::MAX && !has_outgoing {
+        return false;
+    }
+    data.layers[0] = u32::from(current);
+    data.layers[1] = u32::from(next);
+    data.outgoing[1] = f32::from(outgoing);
     data.layers[3] = debug_status;
     let plan = geometry::projected_plan(parameters, &data.matrix, data.extrusion);
     data.geometry = geometry::with_averaging(plan, data.geometry[3], data.parameters[0]);
     queue.write_buffer(&draw.uniform, 0, bytemuck::bytes_of(&data));
     pass.set_bind_group(0, &draw.bindings, &[]);
     crate::raster_layer::draw_pixels(pass, data.extrusion, data.geometry, &pipeline.extrusion_indices, data.projection, &data.matrix);
+    true
 }
 
 fn adaptive_window_size(current: usize, maximum: usize, bytes_per_band: usize, tile_count: usize) -> usize {
@@ -749,8 +756,12 @@ fn adaptive_window_size(current: usize, maximum: usize, bytes_per_band: usize, t
     }
 }
 
-fn coarsen_coverage(visible: &mut Vec<VisibleTile>, limit: usize) {
-    while visible.iter().map(|tile| tile.canonical()).collect::<HashSet<_>>().len() > limit {
+fn coarsen_coverage(visible: &mut Vec<VisibleTile>, limit: usize) -> HashSet<Tile> {
+    loop {
+        let coverage: HashSet<_> = visible.iter().map(|tile| tile.canonical()).collect();
+        if coverage.len() <= limit {
+            return coverage;
+        }
         for tile in visible.iter_mut() {
             if tile.z > 0 {
                 tile.z -= 1;
@@ -1227,6 +1238,7 @@ mod tests {
             }
             if position == 42.5 {
                 assert_eq!(layer.endpoints(position).next, 0);
+                assert_eq!(layer.wanted_starts, [40, 0], "The current window precedes the wrapped endpoint");
             }
             assert!(!layer.poll_tiles(), "Paused, cached playback must stop the repaint pump");
         }
@@ -1414,7 +1426,7 @@ mod tests {
         let second_key = WindowKey { tile: second, start: 0 };
         layer.cache.insert(first_key, CachedWindow { texture: None, used: 0 });
         assert!(!layer.frame_ready(0.0), "One tile cannot open the global barrier");
-        layer.wanted.insert(second_key);
+        layer.wanted_starts.push(second_key.start);
         layer.pending.insert(second_key);
         assert!(layer.workers.request(layer.generation, second_key, bands[0].clone(), 99..100));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1617,10 +1629,8 @@ mod tests {
     #[test]
     fn coarsening_bounds_residency_and_preserves_world_copies() {
         let mut visible: Vec<_> = (-8..8).map(|x| VisibleTile { z: 3, x, y: 3 }).collect();
-        coarsen_coverage(&mut visible, 2);
-        assert_eq!(
-            (visible.len(), visible.iter().map(|tile| tile.canonical()).collect::<HashSet<_>>().len()),
-            (4, 2)
-        );
+        let coverage = coarsen_coverage(&mut visible, 2);
+        assert_eq!((visible.len(), coverage.len()), (4, 2));
+        assert!(visible.iter().all(|tile| coverage.contains(&tile.canonical())));
     }
 }

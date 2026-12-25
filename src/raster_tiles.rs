@@ -211,7 +211,8 @@ fn tiles_at_zoom(parameters: &RasterFrame, z: i32, bounds: &[LatLonBounds]) -> V
     let center = normalized_mercator(Coordinate::latlon(parameters.latitude, parameters.longitude));
     let (center_x, center_y) = (center.x(), center.y());
     // Preserve bounded flat coverage when no invertible projection is available.
-    let [left, top, right, bottom] = crate::map_camera::projected_ground_bounds(&parameters.projection, parameters.zoom).unwrap_or([
+    let projected = crate::map_camera::projected_ground_bounds(&parameters.projection, parameters.zoom);
+    let [left, top, right, bottom] = projected.unwrap_or([
         center_x - parameters.width / (2.0 * world),
         center_y - parameters.height / (2.0 * world),
         center_x + parameters.width / (2.0 * world),
@@ -221,12 +222,19 @@ fn tiles_at_zoom(parameters: &RasterFrame, z: i32, bounds: &[LatLonBounds]) -> V
     let right = (right * n).ceil() as i64;
     let top = (top * n).floor().max(0.0) as i32;
     let bottom = (bottom * n).ceil().min(n) as i32;
+    // The projected rectangle also covers offscreen corners at pitch or bearing.
+    // Keep the entire fallback rectangle when the projection is unusable.
+    let visible = projected.map(|_| extrusion_view::visibility_filter(parameters, 0.0));
+    let degrees = 360.0 / n;
     let mut tiles = Vec::new();
     for y in top..bottom {
+        // All columns share the expensive inverse Mercator latitude conversion.
+        let row = Tile { z, x: 0, y }.bounds();
         for x in left..right {
             let tile = VisibleTile { z, x, y };
-            let tile_bounds = tile.canonical().bounds();
-            if bounds.iter().any(|bounds| intersects_bounds(tile_bounds, *bounds)) {
+            let west = f64::from(tile.canonical().x) * degrees - 180.0;
+            let tile_bounds = [west, row.south(), west + degrees, row.north()].into();
+            if bounds.iter().any(|bounds| intersects_bounds(tile_bounds, *bounds)) && visible.as_ref().is_none_or(|test| test(&tile)) {
                 tiles.push(tile);
             }
         }

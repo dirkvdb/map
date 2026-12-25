@@ -19,6 +19,43 @@ const LOGICAL: [f64; 2] = [1920.0, 1080.0];
 const PIXEL_RATIO: f32 = 2.0;
 const FRAMES: usize = 40;
 
+#[test]
+#[ignore = "cargo test --release cached_window_planning_bench -- --ignored --nocapture"]
+fn cached_window_planning_bench() -> Result<()> {
+    let (_directory, bands) = tiles::cog_fixture(43)?;
+    let (device, queue) = device()?;
+    let mut layer = MultibandLayer::new(device, queue)?;
+    let request = tests::request(&bands, 0.25, 1);
+    layer.set_playback(request.clone(), 1.0);
+    let visible: Vec<_> = (0..64)
+        .map(|i| VisibleTile {
+            z: 3,
+            x: i % 8,
+            y: (i / 8) as i32,
+        })
+        .collect();
+    let visible = layer.update_coverage(visible, Instant::now());
+    for &tile in &layer.coverage {
+        for start in [0, layer.window_size] {
+            layer.cache.insert(WindowKey { tile, start }, CachedWindow { texture: None, used: 0 });
+        }
+    }
+    let mut times = Vec::new();
+    for _ in 0..31 {
+        let start = Instant::now();
+        for _ in 0..200 {
+            layer.frame += 1;
+            layer.plan_windows(std::hint::black_box(0.75));
+            layer.schedule_windows(&request, &visible);
+        }
+        times.push(start.elapsed() / 200);
+    }
+    assert_eq!(layer.requests, 0);
+    times.sort();
+    eprintln!("64 cached tiles, window planning: median {:?}, p90 {:?}", times[15], times[27]);
+    Ok(())
+}
+
 fn bench_window(present: usize) -> Vec<Option<crate::raster_source::NumericTile>> {
     let values: Vec<_> = (0..256 * 256).map(|i| if i % 10 == 0 { f32::NAN } else { (i % 256) as f32 }).collect();
     (0..DEFAULT_WINDOW)

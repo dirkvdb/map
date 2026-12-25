@@ -10,6 +10,9 @@ use crate::raster_tiles::{test_support::parameters, tests::coverage_source};
 fn extrusion_coverage_bench() {
     let p = orthographic(6.0, 0.0, 0.0, 1536.0, 35.0);
     let bounds = [[-180.0, -85.0, 180.0, 85.0].into()];
+    super::super::tests::time_coverage("rotated flat coverage", 100, || {
+        super::super::tiles_at_zoom(std::hint::black_box(&p), 7, &bounds)
+    });
     let height = 1000.0;
     let coverage = || {
         let view = View::new(std::hint::black_box(&p), height);
@@ -56,10 +59,15 @@ fn diagonal_frustum_rejects_tiles_in_ground_bbox_corners() -> Result<()> {
     let corner = VisibleTile { z: 6, x: 34, y: 34 };
     let flat = super::super::tiles_at_zoom(&p, 6, &[wide.metadata().bounds.into()]);
     let tiles = visible_tiles(&p, &[(&wide, 0.001), (&fine, 0.001)], 1024);
-    assert!(flat.contains(&corner), "Regression fixture must be inside the old broad phase");
+    let [_, _, right, bottom] = crate::map_camera::projected_ground_bounds(&p.projection, p.zoom).unwrap();
+    assert!(right * 64.0 > 34.0 && bottom * 64.0 > 34.0, "Corner must be inside the ground bounding box");
+    assert!(!flat.contains(&corner));
+    assert!(
+        flat.contains(&VisibleTile { z: 6, x: 34, y: 32 }),
+        "Keep tiles intersecting only the tip of the rotated viewport"
+    );
     assert!(!tiles.contains(&corner));
-    assert!(!tiles.is_empty());
-    assert!(tiles.len() < flat.len());
+    assert!(flat.iter().all(|tile| tiles.contains(tile)));
     assert!(tiles.iter().all(|tile| tile.z == 6));
     Ok(())
 }

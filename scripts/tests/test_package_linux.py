@@ -543,7 +543,7 @@ class NativeLinkerTests(unittest.TestCase):
             env = packaging.package_environment(config, inherited, root)
             Path(env["TMPDIR"]).mkdir(parents=True)
             result = subprocess.run(
-                ["cargo", "build", "--release", "--offline", "--target", host],
+                ["cargo", "build", "--release", "--offline", "--target", host, "--message-format=json"],
                 cwd=root, env=env, capture_output=True, text=True, timeout=120,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -553,8 +553,10 @@ class NativeLinkerTests(unittest.TestCase):
             self.assertTrue(any("build_script_build" in arg for arg in native_args), native_args)
             self.assertFalse(any("build_script_build" in arg for arg in target_args), target_args)
             self.assertTrue(any("linker_probe" in arg for arg in target_args), target_args)
-            build_script, = Path(env["CARGO_TARGET_DIR"]).glob("release/build/*/build-script-build")
-            elf = subprocess.run(["readelf", "-l", str(build_script)], env=env,
+            messages = map(json.loads, result.stdout.splitlines())
+            build_script, = (msg["filenames"][0] for msg in messages
+                             if msg["reason"] == "compiler-artifact" and msg["target"]["kind"] == ["custom-build"])
+            elf = subprocess.run(["readelf", "-l", build_script], env=env,
                                  check=True, capture_output=True, text=True)
             self.assertRegex(elf.stdout, r"Requesting program interpreter: /nix/store/[^\s\]]+")
 

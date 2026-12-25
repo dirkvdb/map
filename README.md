@@ -14,7 +14,11 @@ A GPUI desktop geospatial viewer with a vector basemap rendered by `mln-rs` (Map
 ## Build and run
 
 Run these commands from the repository root inside the development shell.
-`just run` uses the same Cargo build.
+`just run` uses the same Cargo build except on NixOS with the Aurora Vulkan driver.
+There it builds a local copy of the pinned GPUI renderer under `target/` to allow
+Borealis, which reports no Vulkan conformance version. Otherwise wgpu hides the GPU
+and GPUI can fall back to CPU rendering. Use `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=0 just run`
+to opt out, or `RUST_LOG=gpui_renderer_wgpu=info just run` to check the selected adapter.
 
 ```sh
 cargo build --locked --release
