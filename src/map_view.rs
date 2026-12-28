@@ -2780,7 +2780,8 @@ mod tests {
             crate::appearance::setup_test(None, cx);
         });
         let (_, handle) = open_test_map(size(px(1200.), px(760.)), cx);
-        choose_background(26, handle.into(), cx);
+        let last = i32::try_from(crate::background::choices().len() - 1).unwrap();
+        choose_background(last, handle.into(), cx);
         cx.update_window(handle.into(), |_, window, cx| {
             window.scroll("background-layer", ScrollDelta::Lines(point(0.0, -6.0)), cx);
             assert_eq!(window.find("background-layer").value(), Some("CartoWeb topo"));

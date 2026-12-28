@@ -231,6 +231,34 @@ static TILE_SETS: &[TileSet] = &[
         true,
     ),
     TileSet::new(
+        "Flanders winter 2023",
+        "https://geo.api.vlaanderen.be/OMW/wmts?SERVICE=WMTS&REQUEST=GetTile&version=1.0.0&format=image/png&layer=omwrgb23vl&TILEMATRIXSET=GoogleMapsVL&TILEMATRIX={z}&TILECOL={x}&TILEROW={y}",
+        0,
+        21,
+        true,
+    ),
+    TileSet::new(
+        "Flanders winter 2024",
+        "https://geo.api.vlaanderen.be/OMW/wmts?SERVICE=WMTS&REQUEST=GetTile&version=1.0.0&format=image/png&layer=omwrgb24vl&TILEMATRIXSET=GoogleMapsVL&TILEMATRIX={z}&TILECOL={x}&TILEROW={y}",
+        0,
+        21,
+        true,
+    ),
+    TileSet::new(
+        "Flanders winter 2025",
+        "https://geo.api.vlaanderen.be/OMW/wmts?SERVICE=WMTS&REQUEST=GetTile&version=1.0.0&format=image/png&layer=omwrgb25vl&TILEMATRIXSET=GoogleMapsVL&TILEMATRIX={z}&TILECOL={x}&TILEROW={y}",
+        0,
+        21,
+        true,
+    ),
+    TileSet::new(
+        "Flanders winter 2026",
+        "https://geo.api.vlaanderen.be/OMW/wmts?SERVICE=WMTS&REQUEST=GetTile&version=1.0.0&format=image/png&layer=omwrgb26vl&TILEMATRIXSET=GoogleMapsVL&TILEMATRIX={z}&TILECOL={x}&TILEROW={y}",
+        0,
+        21,
+        true,
+    ),
+    TileSet::new(
         "GRB basemap",
         "https://geo.api.vlaanderen.be/GRB/wmts?SERVICE=WMTS&REQUEST=GetTile&version=1.0.0&format=image/png&layer=grb_bsk&TILEMATRIXSET=GoogleMapsVL&TILEMATRIX={z}&TILECOL={x}&TILEROW={y}",
         0,
@@ -282,12 +310,12 @@ mod tests {
         assert_eq!(BasemapStyle::OpenStreetMap.style_url(), Some("https://tiles.openfreemap.org/styles/bright"));
         assert!(BasemapStyle::OpenStreetMap.style_json().is_none());
         assert!(!TILE_SETS.iter().any(|tiles| tiles.url.contains("tile.openstreetmap.org")));
-        assert_eq!(choices.len(), 27);
+        assert_eq!(choices.len(), 31);
     }
 
     #[test]
     fn catalogue_has_all_distinct_sources_and_valid_raster_styles() {
-        assert_eq!(TILE_SETS.len(), 24);
+        assert_eq!(TILE_SETS.len(), 28);
         let mut urls = std::collections::HashSet::new();
         let registry = mln_builtins::registry();
         for tiles in TILE_SETS {
@@ -302,6 +330,21 @@ mod tests {
             let parsed = Style::from_json(registry.style(), &json).unwrap();
             assert!(parsed.source("background-tiles").is_some(), "Invalid source: {}", tiles.name);
             assert!(parsed.layer("background-tiles").is_some(), "Invalid layer: {}", tiles.name);
+        }
+    }
+
+    #[test]
+    fn recent_flanders_winter_choices_use_the_matching_wmts_layers() {
+        let choices = choices();
+        for year in 2023..=2026 {
+            let name = format!("Flanders winter {year}");
+            let choice = choices.iter().find(|choice| choice.name == name).unwrap();
+            let Some(BasemapStyle::Tiles(tiles)) = choice.style else {
+                panic!("{name} must be a raster background");
+            };
+            assert!(tiles.url.contains(&format!("&layer=omwrgb{}vl&TILEMATRIXSET=GoogleMapsVL&", year % 100)));
+            assert_eq!((tiles.min_zoom, tiles.max_zoom), (0, 21));
+            assert!(tiles.flanders);
         }
     }
 
