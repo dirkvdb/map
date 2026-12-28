@@ -21,11 +21,11 @@
     "infra-rs": {
       "flake": false,
       "locked": {
-        "lastModified": 1797710057,
-        "narHash": "sha256-6/4srTVZ5UrWkSAPFg3CF56zDQqboZqlBTl7WnWeg8Y=",
+        "lastModified": 1798497719,
+        "narHash": "sha256-HwnU9drK/T3w77JpHMQt7PerMZBqvYzlPWHOGMzfnbk=",
         "owner": "VITObelgium",
         "repo": "infra-rs",
-        "rev": "632270c1c0ddcd028030ade7a7c930d1f1770ec8",
+        "rev": "cceea5c4874b7b84bad144f7fe5af6ae8a3b116e",
         "type": "github"
       },
       "original": {

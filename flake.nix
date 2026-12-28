@@ -66,7 +66,7 @@
             lockFile = ./Cargo.lock;
             outputHashes = {
               # All gpui-fast patches share this Git revision and source hash.
-              "gpui-fast-0.1.23" = "sha256-6cAVaIWR0PR27cJ6j6R5Kx9Ia66uMClSV+S4Lik17X8=";
+              "gpui-fast-0.1.25" = "sha256-vPVJUhX9gn/tznyaLpWZMSeOwg/UzaO+LIN9lWZlshU=";
               "gpui_platform_web-0.3.0" = "sha256-PYTObTio+1Osfe7lsmfm1hibwTBSBDiY2nB6UbmSTSc=";
             };
           };
