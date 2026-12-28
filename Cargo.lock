@@ -7992,9 +7992,9 @@ dependencies = [
 
 [[package]]
 name = "rust-hdf5"
-version = "0.8.4"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d99fbda3a08597b27aa91e5e78d6f71a7eb406263bcee3f9b5521b2a39f9f20f"
+checksum = "378fc293e308396c94f64223ed0dfc58f206f2e8a509e4d87d5263f196e5b40a"
 dependencies = [
  "flate2",
  "libc",
@@ -8990,9 +8990,9 @@ dependencies = [
 
 [[package]]
 name = "terrio"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca98ee19375cd6422ab57210dd1eb73808f878866680f151a3578a32d0d89b0a"
+checksum = "6a6ebd1943be6c554bb6c9e786dffe5d0c7e76c990a6d2b7ea04f771a309a19b"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -9002,7 +9002,6 @@ dependencies = [
  "bytemuck",
  "bytes",
  "encoding_rs",
- "fdeflate",
  "flatbuffers 24.12.23",
  "flate2",
  "flatgeobuf",
@@ -9041,9 +9040,9 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20f9aad0009b900512da1f21d4eccd8a5b1b6400c559189074a6341bbc1f1880"
+checksum = "7250a4f351e4162cc5f0b725f8ca997a4f1b0ec204c4c7ba88dc401ddaddc844"
 dependencies = [
  "geographiclib-rs",
  "libc",
