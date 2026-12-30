@@ -28,7 +28,7 @@ raster-tile = { path = "infra-rs/crates/raster-tile" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-# Keep flatgeobuf at 6.0.0 in Cargo.lock: Terrio 0.15.0 does not build with 6.1.0.
+# Keep flatgeobuf at 6.0.0 in Cargo.lock: Terrio 0.16.1 uses the pre-6.1 PackedRTree::build API.
 terrio = { version = "0.16", default-features = false, features = ["flatgeobuf", "geotiff", "lerc", "netcdf-hdf5", "parquet", "tiles"] }
 tiler = { path = "infra-rs/crates/tiler", default-features = false, features = ["terrio"] }
 url = "2"
